@@ -3,7 +3,7 @@
   "private": true,
   "packageManager": "pnpm@12.26.0",
   "devDependencies": {
-    "oxfmt": "0.81.0"
+    "oxfmt": "0.82.0"
   },
   "scripts": {
     "fmt": "oxfmt --write .",
