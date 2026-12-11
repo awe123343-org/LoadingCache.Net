@@ -22,6 +22,8 @@
       Version="10.0.16"
     />
     <PackageVersion Include="Microsoft.Extensions.TimeProvider.Testing" Version="10.11.1" />
+    <!-- TUnit's coverage dependencies resolve vulnerable System.Text.Json 10.0.10 on net8.0. -->
+    <PackageVersion Include="System.Text.Json" Version="10.0.16" />
   </ItemGroup>
   <ItemGroup Condition="'$(TargetFramework)' != 'net8.0'">
     <PackageVersion Include="Microsoft.Extensions.Caching.Memory" Version="11.0.1" />
