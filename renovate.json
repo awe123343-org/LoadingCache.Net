@@ -52,13 +52,14 @@
       "rangeStrategy": "replace"
     },
     {
-      "description": "Keep the net8.0 Microsoft.Extensions dependencies on the compatible 10.x line; newer targets upgrade independently.",
+      "description": "Keep the centrally managed net8.0 dependencies on the compatible 10.x line; newer targets upgrade independently.",
       "matchManagers": ["nuget"],
       "matchPackageNames": [
         "Microsoft.Extensions.Caching.Memory",
         "Microsoft.Extensions.DependencyInjection",
         "Microsoft.Extensions.DependencyInjection.Abstractions",
-        "Microsoft.Extensions.TimeProvider.Testing"
+        "Microsoft.Extensions.TimeProvider.Testing",
+        "System.Text.Json"
       ],
       "matchCurrentVersion": "/^10\\./",
       "allowedVersions": "<11"
