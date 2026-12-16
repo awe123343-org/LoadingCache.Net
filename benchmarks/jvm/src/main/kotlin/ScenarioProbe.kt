@@ -130,6 +130,7 @@ object ScenarioProbe {
 
     private fun classHashes(location: Path): Map<String, String> {
         val hashes = sortedMapOf<String, String>()
+
         fun harnessClass(name: String) = name.startsWith("ScenarioProbe") && name.endsWith(".class")
         if (location.isDirectory()) {
             location.useDirectoryEntries { paths ->
