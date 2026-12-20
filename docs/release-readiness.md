@@ -8,8 +8,9 @@ and there is no support SLA. Release approval belongs to the owner.
 This working tree targets version `0.5.0` for both packages. The
 [breaking API](migration-0.5.md), [entry and flight model](adr/0018-entry-ownership.md)
 and [independent key mutations](adr/0019-independent-key-writes.md)
-are included in build P. See the [engineering handoff](benchmarks/redesign-20261219/README.md#handoff-for-050). Earlier approvals and hosted jobs apply only
-to their own revisions.
+are included in build P. See the
+[engineering handoff](benchmarks/redesign-20261219/README.md#handoff-for-050).
+Earlier approvals and hosted jobs apply only to their own revisions.
 
 | Check                 | Status for the 0.5.0 candidate                                                                                                                                                                                                                                                                                                            |
 | --------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -19,7 +20,7 @@ to their own revisions.
 | Performance           | All 48 [matched comparisons](benchmarks/redesign-20261219/parallel/paired.md) reduced elapsed and CPU cost versus the original checkout. Against the preceding candidate, mixed writes improved and single-writer insertion slowed down. [Comparisons and tradeoffs](benchmarks/redesign-20261219/parallel.md).                           |
 | Loading and admission | **Passed locally.** All 72,000 normal arrivals completed across 12 runs on .NET 8 and 10. Normal p99 ranged from 25.27 to 31.81 ms against a 250 ms limit. Both runtimes passed three fault controls each and rejected 23 mutated records each. [Results](benchmarks/redesign-20261219/parallel/services.md#loading-expiry-and-overload). |
 | Resident HTTP service | **Inconclusive on both runtimes.** All 3.6 million measured requests succeeded. Control p99 varied by up to 71.73% on .NET 8 and 50.16% on .NET 10. The [5% budget](v1-service-profile.md) remains open. [All arms and tail distributions](benchmarks/redesign-20261219/parallel/services.md).                                            |
-| Stability             | All 12 local 30-minute fixtures passed. Eight-hour endurance in progress. See [soak and endurance](benchmarks/redesign-20261219/stability.md).                                                                                                                                                                                            |
+| Stability             | **Passed locally.** Six 30-minute fixtures each on .NET 8 and 10, then eight uninterrupted hours on .NET 10. All 96 observations found zero old targets. Retention slope +12,286 B/hour. See [soak and endurance](benchmarks/redesign-20261219/stability.md).                                                                             |
 | Native AOT            | Eight trim and native jobs passed on macOS arm64. Other platforms **Not run**. Cross-platform native qualification is separate from managed publication.                                                                                                                                                                                  |
 | Hosted release checks | **Not run for this working tree.** Windows, Linux and macOS managed CI, immutable package checks and remote Source Link retrieval remain outstanding.                                                                                                                                                                                     |
 

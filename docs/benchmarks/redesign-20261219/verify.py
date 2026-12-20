@@ -1189,7 +1189,130 @@ def check_loading_controls():
         require(not expected, "missing fault control")
 
 
+def check_stability():
+    from statistics import linear_regression, mean
+
+    with (PARALLEL / "soak.csv").open() as stream:
+        fixtures = list(csv.DictReader(stream))
+    archived = {(r["runtime"], r["workload"], r["statistics"]): r for r in fixtures}
+    require(len(archived) == len(fixtures) == 12, "soak records")
+    expected = {8, 10}
+    for row in records("stability", PARALLEL):
+        t = row["t"]
+        expected.remove(t)
+        require(row["formal"] and row["status"] == "passed" and row["core"] == CURRENT, t)
+        require(
+            row["manifests"]["source"]
+            == "b50bdefa4c18236af795dfc78a2fcbe86737836db437c712b1739cc1f94ad801",
+            t,
+        )
+        steps = {"runtime-info", "runtime-list", "soak"}
+        if t == 10:
+            steps.add("endurance")
+        require(
+            set(row["commands"]) == steps and row["commands"]["soak"]["elapsedSeconds"] >= 1800, t
+        )
+        require(all(c["exitCode"] == 0 for c in row["commands"].values()), t)
+        cases = set(product(("access-only", "mixed", "features"), (False, True)))
+        for case in row["soaks"]:
+            s, w, end = case["start"], case["work"], case["end"]
+            workload = s.get("Scenario", "features")
+            cases.remove((workload, s["statistics"]))
+            proof = archived.pop((s["Runtime"], workload, str(s["statistics"])))
+            require(proof["rawSha256"] == case["fileSha"] and proof["result"] == end["Event"], t)
+            require(
+                int(proof["operations"]) == w["Operations"]
+                and float(proof["seconds"]) == w["ElapsedSeconds"],
+                t,
+            )
+            require(s["CoreModule"] == "7dc29c56-5ebf-45a3-80e5-ab7362beac02", t)
+            require(
+                s["Runtime"] == row["expectedRuntime"] == RUNTIMES[t] and s["seconds"] == 1800, t
+            )
+            require(
+                w["Operations"] > 0
+                and w["Event"] == "workload-complete"
+                and end["Event"] == "passed",
+                t,
+            )
+            require(end["ElapsedSeconds"] >= w["ElapsedSeconds"] >= 1800, t)
+        require(not cases, "missing fixture")
+        if t == 8:
+            continue
+        data = row["endurance"]
+        start, end = data["start"], data["terminal"]
+        require(
+            start["formal"]
+            and start["Runtime"] == RUNTIMES[10]
+            and start["CacheAssemblySha256"].lower() == CURRENT,
+            t,
+        )
+        require(row["commands"]["endurance"]["elapsedSeconds"] >= 28800, t)
+        require(
+            (
+                start["Profile"],
+                start["Seed"],
+                start["Capacity"],
+                start["Workers"],
+                start["BatchOperations"],
+            )
+            == ("v1-endurance-1", 20260916, 256, 8, 64),
+            t,
+        )
+        require(
+            (start["seconds"], start["warmupCycles"], start["cycleSeconds"]) == (28800, 4, 300), t
+        )
+        require(end["formal"] and end["Event"] == "passed" and end["ElapsedSeconds"] >= 28800, t)
+        require(data["maxPeak"] <= 4 and data["maxQueue"] <= 64, t)
+        samples = data["retention"]
+        require(len(data["cycles"]) == end["Cycles"] == len(samples), t)
+        total = old = elapsed = 0
+        for i, (cycle, sample) in enumerate(zip(data["cycles"], samples)):
+            require(
+                i == cycle["cycle"] == sample["cycle"]
+                and cycle["Operations"] == sample["Operations"] > total,
+                i,
+            )
+            require(elapsed < cycle["ElapsedSeconds"] <= sample["ElapsedSeconds"], i)
+            require(
+                sample["Event"] == "retention"
+                and sample["PostDisposeManagedBytes"] > 0
+                and sample["Clears"] > 0
+                and sample["Rejections"] >= 0,
+                i,
+            )
+            require(not (old and sample["OldTargetsAlive"]), "surviving roots")
+            total, old, elapsed = (
+                sample["Operations"],
+                sample["OldTargetsAlive"],
+                sample["ElapsedSeconds"],
+            )
+        samples = samples[4:]
+        require(end["Operations"] == total and end["RetentionSamples"] == len(samples) >= 60, t)
+        windows = [samples[i : i + 5] for i in range(0, len(samples) - 4, 5)]
+        retained = [median(x["PostDisposeManagedBytes"] for x in window) for window in windows]
+        times = [mean(x["ElapsedSeconds"] for x in window) for window in windows]
+        growth = max(retained) - retained[0]
+        slope = linear_regression(times, retained).slope * 3600
+        require(
+            retained[0] == end["baseline"]
+            and growth == end["maximumWindowGrowth"] <= max(16 * 1024**2, retained[0] * 0.25),
+            t,
+        )
+        # The log samples the monotonic clock again after storing each internal timestamp.
+        require(
+            math.isclose(slope, end["slopeBytesPerHour"], abs_tol=1)
+            and max(slope, end["slopeBytesPerHour"]) <= 1024**2,
+            t,
+        )
+        print(
+            f"Verified 12 soaks and {total:,} endurance operations with {len(windows)} full retention windows."
+        )
+    require(not expected and not archived, "missing soak runtime")
+
+
 def verify_parallel():
+    check_stability()
     check_control_tails(PARALLEL)
     check_loading_controls()
     check_simulation(PARALLEL)
