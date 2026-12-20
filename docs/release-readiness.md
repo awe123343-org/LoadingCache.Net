@@ -1,11 +1,11 @@
 # Release readiness
 
-**0.5.0 is unreleased and experimental.** Public APIs may still change
+**0.5.0 is experimental.** Public APIs may still change
 and there is no support SLA. Release approval belongs to the owner.
 
 ## 0.5.0 qualification
 
-This working tree targets version `0.5.0` for both packages. The
+Both managed packages use version `0.5.0`. The
 [breaking API](migration-0.5.md), [entry and flight model](adr/0018-entry-ownership.md)
 and [independent key mutations](adr/0019-independent-key-writes.md)
 are included in build P. See the
@@ -22,11 +22,12 @@ Earlier approvals and hosted jobs apply only to their own revisions.
 | Resident HTTP service | **Inconclusive on both runtimes.** All 3.6 million measured requests succeeded. Control p99 varied by up to 71.73% on .NET 8 and 50.16% on .NET 10. The [5% budget](v1-service-profile.md) remains open. [All arms and tail distributions](benchmarks/redesign-20261219/parallel/services.md).                                            |
 | Stability             | **Passed locally.** Six 30-minute fixtures each on .NET 8 and 10, then eight uninterrupted hours on .NET 10. All 96 observations found zero old targets. Retention slope +12,286 B/hour. See [soak and endurance](benchmarks/redesign-20261219/stability.md).                                                                             |
 | Native AOT            | Eight trim and native jobs passed on macOS arm64. Other platforms **Not run**. Cross-platform native qualification is separate from managed publication.                                                                                                                                                                                  |
-| Hosted release checks | **Not run for this working tree.** Windows, Linux and macOS managed CI, immutable package checks and remote Source Link retrieval remain outstanding.                                                                                                                                                                                     |
+| Hosted Correctness    | [All six jobs passed on `f5a005a`](https://github.com/awe123343-org/LoadingCache.Net/actions/runs/50686124442). Windows, Linux and macOS ran .NET 8, 10 and 11 tests, short stress and package consumers. The workflow also checked formatting, API baselines and both benchmark harnesses.                                               |
 
-**Publication requires owner approval.** No tag or publication was made.
-Pushing this version change to `main` triggers the [NuGet workflow](nuget-publishing.md).
-Review the gates before authorising that action.
+The [NuGet workflow](nuget-publishing.md) reserves the source tag before
+validation. Check the [release runs](https://github.com/awe123343-org/LoadingCache.Net/actions/workflows/publish-nuget.yml)
+for the merged commit and the [v0.5.0 release](https://github.com/awe123343-org/LoadingCache.Net/releases/tag/v0.5.0)
+for the package manifest and checksums.
 
 ## Earlier published artifacts
 

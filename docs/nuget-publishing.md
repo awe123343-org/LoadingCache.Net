@@ -4,10 +4,9 @@ One managed core package contains `lib/net8.0/LoadingCache.dll` for .NET 8, .NET
 
 ## Release triggers and versions
 
-The root `VERSION` file selects the official base version. The 0.5.0
-working tree advances it from 0.2.0 to 0.5.0. Landing that change on
-`main` starts the publishing workflow. Review [release readiness](release-readiness.md)
-before authorising this step.
+The root `VERSION` file selects the official base version for both packages.
+For 0.5.0 it advances from 0.2.0. Review [release readiness](release-readiness.md)
+before merging a version change into `main`.
 
 - Push a changed `VERSION` to `main` to publish that official version. It must increase over the previous value and must not precede existing official version tags. Adding the file starts the first release.
 - Run [NuGet release](https://github.com/awe123343-org/LoadingCache.Net/actions/workflows/publish-nuget.yml) manually on `main` to publish the next patch with `-alpha.<run_number>.<run_attempt>`. With a base of `0.5.0` the workflow selects `0.5.1-alpha.<run>.<attempt>` automatically.
@@ -86,4 +85,4 @@ The selection job reserves the tag while the source is still main HEAD, before l
 
 A failed test leaves a reserved tag but no package or Release. It does not certify a successful release. Retrying the same source may reuse that tag; different source cannot. Do not delete or move published tags. Partial NuGet publication still requires explicit recovery using the original immutable artifact, never a blind full rerun.
 
-Official 0.1.0 was recovered using the original CI artifact from run 35422080541 and source e4621223b5bd768b22cfd7a23752eefdc423f2ed. The exact tag and all five uploaded asset digests were verified before publishing the GitHub Release. NuGet was not republished. The early-reservation flow has local mocked regression coverage; a new hosted publishing run has not yet exercised it.
+Official 0.1.0 was recovered using the original CI artifact from run 35422080541 and source e4621223b5bd768b22cfd7a23752eefdc423f2ed. The exact tag and all five uploaded asset digests were verified before publishing the GitHub Release. NuGet was not republished.

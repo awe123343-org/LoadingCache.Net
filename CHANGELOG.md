@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.5.0 — unreleased, experimental
+## 0.5.0 — experimental
 
 This version breaks source and binary compatibility. Recompile
 consumers and follow the [migration guide](docs/migration-0.5.md). Review

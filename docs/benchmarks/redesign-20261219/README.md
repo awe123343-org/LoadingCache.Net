@@ -23,9 +23,9 @@ policy. The coordinated path still handles cross-key and lifetime rules.
   from the checkout. See [local tests and packages](parallel/validation.md).
   The [resident service](parallel/services.md) cannot resolve the 5%
   budget. Keep the failed precision controls and all original pairs.
-- **Before release.** Check [stability](stability.md) and the
-  [remaining gates](../../release-readiness.md). Publishing is unapproved.
-  Landing `VERSION` on `main` starts the release workflow.
+- **Qualification.** See [stability](stability.md) for the completed
+  eight-hour run and [release readiness](../../release-readiness.md)
+  for hosted checks and remaining 1.0 gates.
 
 ## Earlier integrated build I
 

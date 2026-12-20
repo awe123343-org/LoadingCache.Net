@@ -11,8 +11,8 @@ single-flight loading, expiration and refresh. The core uses only the BCL.
 One managed package targets `net8.0` and can be used by .NET 8, .NET 10 and .NET 11
 applications. DI integration is an optional separate package.
 
-**0.5.0 · Experimental.** This checkout contains breaking
-changes. [Migrate your code](docs/migration-0.5.md) and rebuild consumers.
+**0.5.0 · Experimental.** This version breaks source and binary compatibility.
+[Migrate your code](https://github.com/awe123343-org/LoadingCache.Net/blob/v0.5.0/docs/migration-0.5.md) and rebuild consumers.
 The full 1.0 release gates remain open. LoadingCache is an independent
 .NET implementation inspired by Caffeine.
 
@@ -22,17 +22,15 @@ The full 1.0 release gates remain open. LoadingCache is an independent
 
 ## Quick start
 
-For the API in this checkout, reference the core project from your application.
-Adjust the relative path to the repository.
+Install the [core package](https://www.nuget.org/packages/LoadingCache.Net/0.5.0).
 
 ```sh
-dotnet add reference ../LoadingCache.NET/src/LoadingCache/LoadingCache.csproj
+dotnet add package LoadingCache.Net --version 0.5.0
 ```
 
-For published packages, choose a version of
-[LoadingCache.Net](https://www.nuget.org/packages/LoadingCache.Net) and use
-the matching documentation. Add `LoadingCache.Net.Extensions.DependencyInjection`
-at the same version for [DI integration](docs/dependency-injection.md).
+For [DI integration](https://github.com/awe123343-org/LoadingCache.Net/blob/v0.5.0/docs/dependency-injection.md),
+install [LoadingCache.Net.Extensions.DependencyInjection](https://www.nuget.org/packages/LoadingCache.Net.Extensions.DependencyInjection/0.5.0)
+at the same version.
 
 ```csharp
 using LoadingCache;
