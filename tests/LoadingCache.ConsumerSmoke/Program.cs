@@ -12,8 +12,7 @@ return;
 static async Task SmokeAsync()
 {
     await using var documentedBuilder = CacheBuilder
-        .Create<string, string>()
-        .MaximumSize(1_000)
+        .Create<string, string>(1_000)
         .MaxConcurrentLoads(16)
         .ExpireAfterWrite(TimeSpan.FromMinutes(10))
         .ExpireAfterAccess(TimeSpan.FromMinutes(2))
@@ -26,20 +25,18 @@ static async Task SmokeAsync()
     documentedBuilder.Invalidate("configuration");
 
     await using var valueCache = CacheBuilder
-        .Create<int, int>()
-        .MaximumSize(16)
+        .Create<int, int>(16)
         .MaxConcurrentLoads(4)
         .BuildAsyncLoading(static (key, _) => Task.FromResult(key * 2));
 
     Assert(await valueCache.GetAsync(21) == 42, "value loader result");
-    valueCache.Set(21, 43);
+    valueCache.Put(21, 43);
     Assert(valueCache.TryGet(21, out int value) && value == 43, "value TryGet");
-    _ = valueCache.GetStatistics();
+    _ = valueCache.Statistics;
 
     int referenceLoads = 0;
     await using var referenceCache = CacheBuilder
-        .Create<string, string>()
-        .MaximumSize(1_000)
+        .Create<string, string>(1_000)
         .MaxConcurrentLoads(16)
         .ExpireAfterWrite(TimeSpan.FromMinutes(10))
         .ExpireAfterAccess(TimeSpan.FromMinutes(2))

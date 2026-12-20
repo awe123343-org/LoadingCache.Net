@@ -12,8 +12,6 @@ internal sealed partial class CacheEngine<TKey, TValue>
     }
 
     private static readonly AsyncLocal<DictionaryTransformNode?> TransformContext = new();
-    private long _dictionaryMutationSequence;
-    private object _dictionaryMutationEra = new();
 
     internal TValue DictionaryAddOrUpdate(
         TKey key,
@@ -93,17 +91,8 @@ internal sealed partial class CacheEngine<TKey, TValue>
         {
             while (true)
             {
-                DictionaryTransformState state = CaptureDictionaryTransformState(
-                    key,
-                    out Entry? expectedEntry,
-                    out long expectedEpoch,
-                    out long expectedRevision,
-                    out long expectedVariableRevision,
-                    out long expectedMutationSequence,
-                    out object expectedMutationEra,
-                    out TValue? currentValue,
-                    out TimeSpan currentDuration
-                );
+                MutationSnapshot snapshot = CaptureMutationSnapshot(key);
+                DictionaryTransformState state = snapshot.State;
                 if (
                     onlyIfPresent
                     && state is DictionaryTransformState.Missing or DictionaryTransformState.Pending
@@ -114,7 +103,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
 
                 CacheValue<TValue> current =
                     state == DictionaryTransformState.Present
-                        ? CacheValue.Present(currentValue!)
+                        ? CacheValue.Present(snapshot.Value!)
                         : CacheValue.Missing<TValue>();
                 CacheMutation<TValue> mutation = transform(key, current);
                 if (Volatile.Read(ref scope.SelfMutation) != 0)
@@ -133,7 +122,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
                     weight = ComputeWeight(key, nextValue);
                     duration =
                         state == DictionaryTransformState.Present
-                            ? ComputeUpdateDuration(key, nextValue, currentDuration)
+                            ? ComputeUpdateDuration(key, nextValue, snapshot.Duration)
                             : ComputeCreateDuration(key, nextValue);
                 }
 
@@ -144,32 +133,8 @@ internal sealed partial class CacheEngine<TKey, TValue>
                     );
                 }
 
-                if (
-                    TryApplyDictionaryMutation(
-                        key,
-                        expectedEntry,
-                        expectedEpoch,
-                        expectedRevision,
-                        expectedVariableRevision,
-                        expectedMutationSequence,
-                        expectedMutationEra,
-                        state,
-                        mutation,
-                        weight,
-                        duration,
-                        out bool retry
-                    )
-                )
-                {
+                if (TryApplyMutation(key, snapshot, mutation, weight, duration))
                     return mutation;
-                }
-
-                if (!retry)
-                {
-                    throw new InvalidOperationException(
-                        "The dictionary computation was not applied."
-                    );
-                }
             }
         }
         finally
@@ -180,136 +145,120 @@ internal sealed partial class CacheEngine<TKey, TValue>
         }
     }
 
-    private DictionaryTransformState CaptureDictionaryTransformState(
-        TKey key,
-        out Entry? expectedEntry,
-        out long expectedEpoch,
-        out long expectedRevision,
-        out long expectedVariableRevision,
-        out long expectedMutationSequence,
-        out object expectedMutationEra,
-        out TValue? currentValue,
-        out TimeSpan currentDuration
-    )
-    {
-        expectedEntry = null;
-        expectedEpoch = 0;
-        expectedRevision = 0;
-        expectedVariableRevision = 0;
-        expectedMutationSequence = 0;
-        expectedMutationEra = null!;
-        currentValue = default;
-        currentDuration = TimeSpan.MaxValue;
+    private readonly record struct MutationSnapshot(
+        DictionaryTransformState State,
+        Entry? Entry,
+        long Epoch,
+        long PublicationRevision,
+        long DeadlineRevision,
+        uint Hash,
+        object? MissingObservation,
+        TValue? Value,
+        TimeSpan Duration
+    );
 
+    // Capture an exact input for callbacks. The user code runs after both
+    // locks are released. A pending load is distinct from an absent key.
+    private MutationSnapshot CaptureMutationSnapshot(TKey key)
+    {
         ThrowIfDisposed();
-        lock (_gate)
+        uint hash = _entries.Hash(key);
+        using (EnterKey(hash))
         {
             ThrowIfDisposedLocked();
-            expectedEpoch = _epoch;
-            expectedMutationSequence = _dictionaryMutationSequence;
-            expectedMutationEra = _dictionaryMutationEra;
-            if (!_entries.TryGetValue(key, out Entry? current))
-            {
-                return DictionaryTransformState.Missing;
-            }
+            if (!_entries.TryGetValue(key, hash, out Entry? entry))
+                return Snapshot(DictionaryTransformState.Missing);
 
-            lock (current.Sync)
+            lock (entry.Sync)
             {
-                if (!Volatile.Read(ref current.IsReady))
-                {
-                    expectedEntry = current;
-                    expectedRevision = current.PublicationRevision;
-                    expectedVariableRevision = current.VariableRevision;
-                    return DictionaryTransformState.Pending;
-                }
+                if (!entry.IsReady)
+                    return Snapshot(DictionaryTransformState.Pending, entry);
 
                 long now = _timeProvider.GetTimestamp();
-                if (IsExpired(current, now))
+                if (IsExpired(entry, now))
                 {
                     if (
-                        current.RefreshFlight is not null
-                        && IsCurrentRefreshFlightLocked(current, current.RefreshFlight)
+                        entry.RefreshFlight is { } refresh
+                        && IsCurrentRefreshFlightLocked(entry, refresh)
                     )
-                    {
-                        expectedEntry = current;
-                        expectedRevision = current.PublicationRevision;
-                        expectedVariableRevision = current.VariableRevision;
-                        return DictionaryTransformState.Pending;
-                    }
+                        return Snapshot(DictionaryTransformState.Pending, entry);
 
-                    RemoveCurrentEntryLocked(current, RemovalCause.Expired);
-                    expectedMutationSequence = _dictionaryMutationSequence;
-                    expectedMutationEra = _dictionaryMutationEra;
-                    return DictionaryTransformState.Missing;
+                    RemoveCurrentEntryLocked(entry, RemovalCause.Expired);
+                    return Snapshot(DictionaryTransformState.Missing);
                 }
-
-                if (!current.TryGetValue(out TValue? liveValue))
+                if (!entry.TryGetValue(out TValue? value))
                 {
-                    RemoveCurrentEntryLocked(current, collected: true);
-                    expectedMutationSequence = _dictionaryMutationSequence;
-                    expectedMutationEra = _dictionaryMutationEra;
-                    return DictionaryTransformState.Missing;
+                    RemoveCurrentEntryLocked(entry, collected: true);
+                    return Snapshot(DictionaryTransformState.Missing);
                 }
-
-                expectedEntry = current;
-                expectedRevision = current.PublicationRevision;
-                expectedVariableRevision = current.VariableRevision;
-                currentValue = liveValue!;
-                currentDuration = _expiry is null
-                    ? TimeSpan.MaxValue
-                    : GetRemainingDuration(current, now, ExpirationKind.Variable);
-                return DictionaryTransformState.Present;
+                return Snapshot(
+                    DictionaryTransformState.Present,
+                    entry,
+                    value,
+                    _expiry is null
+                        ? TimeSpan.MaxValue
+                        : GetRemainingDuration(entry, now, ExpirationKind.Variable)
+                );
             }
         }
+
+        MutationSnapshot Snapshot(
+            DictionaryTransformState state,
+            Entry? entry = null,
+            TValue? value = default,
+            TimeSpan? duration = null
+        ) =>
+            new(
+                state,
+                entry,
+                _epoch,
+                entry?.PublicationRevision ?? 0,
+                entry?.DeadlineRevision ?? 0,
+                hash,
+                state == DictionaryTransformState.Missing
+                    ? ForHash(hash).MissingObservation ??= new object()
+                    : null,
+                value,
+                duration ?? TimeSpan.MaxValue
+            );
     }
 
-    private bool TryApplyDictionaryMutation(
+    private bool TryApplyMutation(
         TKey key,
-        Entry? expectedEntry,
-        long expectedEpoch,
-        long expectedRevision,
-        long expectedVariableRevision,
-        long expectedMutationSequence,
-        object expectedMutationEra,
-        DictionaryTransformState expectedState,
+        in MutationSnapshot snapshot,
         CacheMutation<TValue> mutation,
         long weight,
         TimeSpan duration,
-        out bool retry
+        bool requireMissingHistory = true
     )
     {
-        retry = false;
         bool scheduleExpiration = false;
-
-        lock (_gate)
+        uint hash = snapshot.Hash;
+        using (EnterKey(hash, 2))
         {
             ThrowIfDisposedLocked();
-            if (_epoch != expectedEpoch)
-            {
-                retry = true;
+            if (_epoch != snapshot.Epoch)
                 return false;
-            }
 
-            Entry? current = null;
-            if (expectedEntry is null)
+            Entry? current = snapshot.Entry;
+            if (current is null)
             {
+                // A map transform may depend on a missing key staying absent.
+                // A create duration is independent of unrelated key history.
                 if (
-                    _dictionaryMutationSequence != expectedMutationSequence
-                    || !ReferenceEquals(_dictionaryMutationEra, expectedMutationEra)
-                    || _entries.TryGetValue(key, out _)
+                    requireMissingHistory
+                    && !ReferenceEquals(
+                        ForHash(hash).MissingObservation,
+                        snapshot.MissingObservation
+                    )
                 )
-                {
-                    retry = true;
                     return false;
-                }
+                if (_entries.TryGetValue(key, hash, out _))
+                    return false;
             }
-            else if (
-                !_entries.TryGetValue(key, out current) || !ReferenceEquals(current, expectedEntry)
-            )
-            {
-                retry = true;
+            else if (!_entries.IsCurrent(current))
                 return false;
-            }
+
             bool entryLockTaken = false;
             try
             {
@@ -317,21 +266,17 @@ internal sealed partial class CacheEngine<TKey, TValue>
                 {
                     Monitor.Enter(current.Sync, ref entryLockTaken);
                     if (
-                        current.Epoch != expectedEpoch
-                        || current.PublicationRevision != expectedRevision
-                        || current.VariableRevision != expectedVariableRevision
+                        current.Epoch != snapshot.Epoch
+                        || current.PublicationRevision != snapshot.PublicationRevision
+                        || current.DeadlineRevision != snapshot.DeadlineRevision
                         || (
-                            expectedState == DictionaryTransformState.Present
+                            snapshot.State == DictionaryTransformState.Present
                             && (
-                                !Volatile.Read(ref current.IsReady)
-                                || IsExpired(current, _timeProvider.GetTimestamp())
+                                !current.IsReady || IsExpired(current, _timeProvider.GetTimestamp())
                             )
                         )
                     )
-                    {
-                        retry = true;
                         return false;
-                    }
 
                     _testHooks?.BeforeEntryMutationCommit?.Invoke(current.Sync);
                 }
@@ -341,11 +286,18 @@ internal sealed partial class CacheEngine<TKey, TValue>
                     case CacheMutationKind.Keep:
                         return true;
                     case CacheMutationKind.Set:
-                        PublishDictionaryEntryLocked(key, mutation.Value, weight, duration);
+                        PublishDictionaryEntryLocked(
+                            key,
+                            hash,
+                            mutation.Value,
+                            weight,
+                            duration,
+                            current
+                        );
                         scheduleExpiration = true;
                         break;
                     case CacheMutationKind.Remove:
-                        MarkDictionaryTransformMutation(key);
+                        MarkDictionaryTransformMutation(key, hash);
                         RecordBulkMutationLocked(key);
                         if (current is not null)
                         {
@@ -411,9 +363,9 @@ internal sealed partial class CacheEngine<TKey, TValue>
         return parent;
     }
 
-    private void MarkDictionaryTransformMutation(TKey key)
+    private void MarkDictionaryTransformMutation(TKey key, uint hash)
     {
-        RecordDictionaryMutationLocked();
+        RecordDictionaryMutationLocked(hash);
         MarkDictionaryTransformScopeMutation(key);
     }
 
@@ -436,24 +388,13 @@ internal sealed partial class CacheEngine<TKey, TValue>
         }
     }
 
-    private void RecordDictionaryMutationLocked()
+    // Only a missing transform allocates a receipt. Invalidating it
+    // fences insert/remove ABA without a global sequence on every write.
+    private void RecordDictionaryMutationLocked(uint hash)
     {
-        if (_dictionaryMutationSequence == long.MaxValue)
-        {
-            _dictionaryMutationEra = new object();
-            _dictionaryMutationSequence = 0;
-            return;
-        }
-
-        _dictionaryMutationSequence++;
-    }
-
-    internal void SetDictionaryMutationSequenceForTesting(long sequence)
-    {
-        lock (_gate)
-        {
-            _dictionaryMutationSequence = sequence;
-        }
+        var stripe = ForHash(hash);
+        if (stripe.MissingObservation is not null)
+            stripe.MissingObservation = null;
     }
 
     private void MarkAllDictionaryTransformsMutated()

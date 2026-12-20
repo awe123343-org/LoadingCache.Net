@@ -14,6 +14,8 @@
  * limitations under the License.
  */
 
+using System.Numerics;
+
 namespace LoadingCache.Expiration;
 
 internal static class TimerWheelMetadata
@@ -40,7 +42,7 @@ internal sealed class TimerWheel<T>
     // TimeProvider timestamp into this unit before crossing the module boundary.
     private readonly Bucket[] _buckets;
     private readonly Queue<BucketWork> _work = new();
-    private readonly bool[][] _queued;
+    private readonly Level[] _levels;
     private readonly long _ownerId = Interlocked.Increment(ref TimerWheelMetadata.NextOwnerId);
     internal ulong CurrentTime { get; private set; }
     private ulong _nextLinkSequence;
@@ -50,15 +52,15 @@ internal sealed class TimerWheel<T>
     {
         CurrentTime = initialTime;
         _buckets = new Bucket[TimerWheelMetadata.BucketCounts.Sum()];
-        _queued = new bool[TimerWheelMetadata.BucketCounts.Length][];
+        _levels = new Level[TimerWheelMetadata.BucketCounts.Length];
 
         int offset = 0;
         for (int level = 0; level < TimerWheelMetadata.BucketCounts.Length; level++)
         {
-            _queued[level] = new bool[TimerWheelMetadata.BucketCounts[level]];
+            _levels[level].Offset = offset;
             for (int index = 0; index < TimerWheelMetadata.BucketCounts[level]; index++)
             {
-                _buckets[offset + index] = new Bucket(level, index);
+                _buckets[offset + index] = new Bucket(offset + index, level, index);
             }
 
             offset += TimerWheelMetadata.BucketCounts[level];
@@ -133,18 +135,18 @@ internal sealed class TimerWheel<T>
     // Detached due nodes already belong to the caller and are not reachable through buckets.
     internal void RetireAll()
     {
-        foreach (Bucket bucket in _buckets)
+        for (int id = 0; id < _buckets.Length; id++)
         {
-            while (bucket.Head is { } node)
+            while (_buckets[id].Head is { } node)
             {
                 Retire(node);
             }
         }
 
         _work.Clear();
-        foreach (bool[] queued in _queued)
+        for (int level = 0; level < _levels.Length; level++)
         {
-            Array.Clear(queued);
+            _levels[level].Queued = 0;
         }
     }
 
@@ -170,20 +172,28 @@ internal sealed class TimerWheel<T>
 
         if (_work.Count == 0)
         {
-            Enqueue(0, BucketIndex(0, CurrentTime));
+            int current = BucketIndex(0, CurrentTime);
+            if (budget > 0 && (_levels[0].Occupied & (1UL << current)) == 0)
+            {
+                return new TimerAdvanceResult<T>(Array.Empty<IdentityTimerNode<T>>(), false);
+            }
+            Enqueue(0, current);
         }
 
-        List<IdentityTimerNode<T>> dueNodes = [];
-        int visited = 0;
+        List<IdentityTimerNode<T>>? dueNodes = null;
 
         while (budget > 0 && _work.Count != 0)
         {
             BucketWork work = _work.Dequeue();
-            _queued[work.Level][work.Index] = false;
-            ProcessBucket(work, ref budget, ref visited, dueNodes);
+            _levels[work.Level].Queued &= ~(1UL << work.Index);
+            ProcessBucket(work, ref budget, ref dueNodes);
         }
 
-        return new TimerAdvanceResult<T>(dueNodes, HasPendingWork);
+        // A non-empty result owns its list even if a later advance runs before enumeration.
+        return new TimerAdvanceResult<T>(
+            dueNodes is null ? Array.Empty<IdentityTimerNode<T>>() : dueNodes,
+            HasPendingWork
+        );
     }
 
     internal ulong GetNextDelay()
@@ -194,41 +204,30 @@ internal sealed class TimerWheel<T>
         }
 
         ulong minimum = ulong.MaxValue;
-        for (int level = 0; level < TimerWheelMetadata.BucketCounts.Length; level++)
+        for (int level = 0; level < _levels.Length; level++)
         {
-            ulong span = TimerWheelMetadata.BucketSpans[level];
-            ulong currentTick = CurrentTime / span;
-            ulong currentIndex = currentTick & (ulong)(TimerWheelMetadata.BucketCounts[level] - 1);
-
-            for (int index = 0; index < TimerWheelMetadata.BucketCounts[level]; index++)
+            ulong occupied = _levels[level].Occupied;
+            if (occupied == 0)
             {
-                if (GetBucket(level, index).Head is null)
-                {
-                    continue;
-                }
-
-                // A level-0 bucket represents one exact normalized tick. A node
-                // linked to the current level-0 bucket is therefore already due:
-                // future deadlines in the same wheel rotation are placed in a
-                // higher level. Avoid walking an unbounded bucket here.
-                if (level == 0 && index == (int)currentIndex)
-                {
-                    return 0;
-                }
-
-                ulong distance =
-                    ((ulong)index - currentIndex)
-                    & (ulong)(TimerWheelMetadata.BucketCounts[level] - 1);
-                ulong remainder = CurrentTime % span;
-                ulong delay =
-                    distance == 0 ? span - remainder : checked(distance * span) - remainder;
-                if (delay == 0)
-                {
-                    delay = span;
-                }
-
-                minimum = Math.Min(minimum, delay);
+                continue;
             }
+            ulong span = TimerWheelMetadata.BucketSpans[level];
+            int count = TimerWheelMetadata.BucketCounts[level];
+            int current = BucketIndex(level, CurrentTime);
+            // The first occupied bucket in cyclic order gives the minimum for this
+            // level. Wrap at the actual level width, including the single outer bucket.
+            ulong ahead = occupied >> current;
+            int distance =
+                ahead != 0
+                    ? BitOperations.TrailingZeroCount(ahead)
+                    : count - current + BitOperations.TrailingZeroCount(occupied);
+            if (distance == 0 && level == 0)
+            {
+                return 0;
+            }
+            // The current slot on a coarser level wakes at its next boundary.
+            ulong delay = (ulong)Math.Max(1, distance) * span - CurrentTime % span;
+            minimum = Math.Min(minimum, delay);
         }
 
         return minimum;
@@ -241,6 +240,11 @@ internal sealed class TimerWheel<T>
 
         foreach (Bucket bucket in _buckets)
         {
+            bool occupied = (_levels[bucket.Level].Occupied & (1UL << bucket.Index)) != 0;
+            if (occupied != (bucket.Head is not null))
+            {
+                throw new InvalidOperationException("Timer bucket occupancy is inconsistent.");
+            }
             IdentityTimerNode<T>? previous = null;
             ulong previousSequence = 0;
             for (IdentityTimerNode<T>? node = bucket.Head; node is not null; node = node.Next)
@@ -282,11 +286,10 @@ internal sealed class TimerWheel<T>
     private void ProcessBucket(
         BucketWork work,
         ref int budget,
-        ref int visited,
-        List<IdentityTimerNode<T>> dueNodes
+        ref List<IdentityTimerNode<T>>? dueNodes
     )
     {
-        Bucket bucket = GetBucket(work.Level, work.Index);
+        ref Bucket bucket = ref GetBucket(work.Level, work.Index);
         IdentityTimerNode<T>? node = bucket.Head;
         ulong frontier = work.FrontierSequence;
         if (frontier == 0)
@@ -313,9 +316,8 @@ internal sealed class TimerWheel<T>
             Unlink(node);
             Count--;
 
-            visited++;
             budget--;
-            Process(node, dueNodes);
+            Process(node, ref dueNodes);
 
             if (budget == 0)
             {
@@ -327,7 +329,7 @@ internal sealed class TimerWheel<T>
         }
     }
 
-    private void Process(IdentityTimerNode<T> node, List<IdentityTimerNode<T>> dueNodes)
+    private void Process(IdentityTimerNode<T> node, ref List<IdentityTimerNode<T>>? dueNodes)
     {
         if (node.IsRetired)
         {
@@ -340,7 +342,7 @@ internal sealed class TimerWheel<T>
             node.OwnerId = 0;
             node.Previous = null;
             node.Next = null;
-            dueNodes.Add(node);
+            (dueNodes ??= []).Add(node);
             return;
         }
 
@@ -381,12 +383,13 @@ internal sealed class TimerWheel<T>
 
     private void Enqueue(int level, int index, ulong frontierSequence = 0)
     {
-        if (_queued[level][index])
+        ulong mask = 1UL << index;
+        if ((_levels[level].Queued & mask) != 0)
         {
             return;
         }
 
-        _queued[level][index] = true;
+        _levels[level].Queued |= mask;
         _work.Enqueue(new BucketWork(level, index, frontierSequence));
     }
 
@@ -396,7 +399,7 @@ internal sealed class TimerWheel<T>
         int index = IsDue(node.Deadline, CurrentTime)
             ? BucketIndex(0, CurrentTime)
             : BucketIndex(level, node.Deadline);
-        Bucket bucket = GetBucket(level, index);
+        ref Bucket bucket = ref GetBucket(level, index);
 
         if (_nextLinkSequence == ulong.MaxValue)
         {
@@ -411,6 +414,7 @@ internal sealed class TimerWheel<T>
         if (bucket.Tail is null)
         {
             bucket.Head = node;
+            _levels[level].Occupied |= 1UL << index;
         }
         else
         {
@@ -427,12 +431,16 @@ internal sealed class TimerWheel<T>
             return;
         }
 
-        Bucket bucket = _buckets[node.BucketId];
+        ref Bucket bucket = ref _buckets[node.BucketId];
         IdentityTimerNode<T>? previousNode = node.Previous;
         IdentityTimerNode<T>? nextNode = node.Next;
         if (previousNode is null)
         {
             bucket.Head = nextNode;
+            if (nextNode is null)
+            {
+                _levels[bucket.Level].Occupied &= ~(1UL << bucket.Index);
+            }
         }
         else
         {
@@ -455,16 +463,8 @@ internal sealed class TimerWheel<T>
         node.Next = null;
     }
 
-    private Bucket GetBucket(int level, int index)
-    {
-        int offset = 0;
-        for (int i = 0; i < level; i++)
-        {
-            offset += TimerWheelMetadata.BucketCounts[i];
-        }
-
-        return _buckets[offset + index];
-    }
+    private ref Bucket GetBucket(int level, int index) =>
+        ref _buckets[_levels[level].Offset + index];
 
     private int FindLevel(ulong deadline)
     {
@@ -534,23 +534,21 @@ internal sealed class TimerWheel<T>
 
     private readonly record struct BucketWork(int Level, int Index, ulong FrontierSequence);
 
-    private sealed class Bucket(int level, int index)
+    // The wheel has at most 64 buckets at each level. Queued continuations
+    // outlive unlinks, so occupancy and the work queue need independent masks.
+    private struct Level
     {
-        internal int Id { get; } = GetBucketId(level, index);
-
-        internal IdentityTimerNode<T>? Head { get; set; }
-
-        internal IdentityTimerNode<T>? Tail { get; set; }
+        internal int Offset;
+        internal ulong Occupied;
+        internal ulong Queued;
     }
 
-    private static int GetBucketId(int level, int index)
+    private struct Bucket(int id, int level, int index)
     {
-        int offset = 0;
-        for (int i = 0; i < level; i++)
-        {
-            offset += TimerWheelMetadata.BucketCounts[i];
-        }
-
-        return offset + index;
+        internal readonly int Id = id;
+        internal readonly byte Level = checked((byte)level);
+        internal readonly byte Index = checked((byte)index);
+        internal IdentityTimerNode<T>? Head;
+        internal IdentityTimerNode<T>? Tail;
     }
 }

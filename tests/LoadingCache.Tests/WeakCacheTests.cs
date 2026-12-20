@@ -10,8 +10,7 @@ public sealed class WeakCacheTests
     public void WeakKeysUseReferenceIdentityInsteadOfKeyEquality()
     {
         using ICache<Key, Value> cache = CacheBuilder
-            .Create<Key, Value>()
-            .MaximumSize(8)
+            .Create<Key, Value>(8)
             .MaxConcurrentLoads(1)
             .WeakKeys()
             .Build();
@@ -32,8 +31,7 @@ public sealed class WeakCacheTests
     public void WeakKeyLookupDoesNotInvokeKeyEqualityOrHashCodeOverrides()
     {
         using ICache<ThrowingKey, Value> cache = CacheBuilder
-            .Create<ThrowingKey, Value>()
-            .MaximumSize(8)
+            .Create<ThrowingKey, Value>(8)
             .MaxConcurrentLoads(1)
             .WeakKeys()
             .Build();
@@ -48,8 +46,7 @@ public sealed class WeakCacheTests
     public void ReplacedWeakKeyEntryCanBeCollectedAfterLookupAndCleanup()
     {
         using ICache<Key, Value> cache = CacheBuilder
-            .Create<Key, Value>()
-            .MaximumSize(8)
+            .Create<Key, Value>(8)
             .MaxConcurrentLoads(1)
             .WeakKeys()
             .Build();
@@ -64,8 +61,7 @@ public sealed class WeakCacheTests
     public void WeakKeyIsCollectedAndRemovedByCleanup()
     {
         using ICache<Key, Value> cache = CacheBuilder
-            .Create<Key, Value>()
-            .MaximumSize(8)
+            .Create<Key, Value>(8)
             .MaxConcurrentLoads(1)
             .WeakKeys()
             .Build();
@@ -81,8 +77,7 @@ public sealed class WeakCacheTests
     public void WeakValuesDoNotKeepAValueAlive()
     {
         using ICache<Key, Value> cache = CacheBuilder
-            .Create<Key, Value>()
-            .MaximumSize(8)
+            .Create<Key, Value>(8)
             .MaxConcurrentLoads(1)
             .WeakValues()
             .Build();
@@ -100,8 +95,7 @@ public sealed class WeakCacheTests
     public void WeakValuesWorkWithSynchronousLoadingCaches()
     {
         using ILoadingCache<Key, Value> cache = CacheBuilder
-            .Create<Key, Value>()
-            .MaximumSize(8)
+            .Create<Key, Value>(8)
             .MaxConcurrentLoads(1)
             .WeakValues()
             .BuildLoading(static _ => new Value());
@@ -120,8 +114,7 @@ public sealed class WeakCacheTests
             TaskCreationOptions.RunContinuationsAsynchronously
         );
         await using IAsyncLoadingCache<Key, Value> cache = CacheBuilder
-            .Create<Key, Value>()
-            .MaximumSize(8)
+            .Create<Key, Value>(8)
             .MaxConcurrentLoads(1)
             .WeakKeys()
             .BuildAsyncLoading((_, _) => release.Task);
@@ -139,8 +132,7 @@ public sealed class WeakCacheTests
     public void CollectedWeakValueCannotRemoveItsSameKeyReplacement()
     {
         using ICache<Key, Value> cache = CacheBuilder
-            .Create<Key, Value>()
-            .MaximumSize(8)
+            .Create<Key, Value>(8)
             .MaxConcurrentLoads(1)
             .WeakValues()
             .Build();
@@ -162,8 +154,7 @@ public sealed class WeakCacheTests
     {
         var clock = new FakeTimeProvider();
         using ICache<Key, Value> cache = CacheBuilder
-            .Create<Key, Value>()
-            .MaximumSize(8)
+            .Create<Key, Value>(8)
             .MaxConcurrentLoads(1)
             .WeakValues()
             .TimeProvider(clock)
@@ -187,8 +178,7 @@ public sealed class WeakCacheTests
     public void StrongValueCanKeepAWeakKeyAliveThroughItsOwnObjectGraph()
     {
         using ICache<Key, Value> cache = CacheBuilder
-            .Create<Key, Value>()
-            .MaximumSize(8)
+            .Create<Key, Value>(8)
             .MaxConcurrentLoads(1)
             .WeakKeys()
             .Build();
@@ -203,8 +193,7 @@ public sealed class WeakCacheTests
     public void RepeatedWeakCollectionDoesNotLeaveGhostPolicyEntries()
     {
         using ICache<Key, Value> cache = CacheBuilder
-            .Create<Key, Value>()
-            .MaximumSize(64)
+            .Create<Key, Value>(64)
             .MaxConcurrentLoads(1)
             .WeakKeys()
             .WeakValues()
@@ -223,8 +212,7 @@ public sealed class WeakCacheTests
     public void LiveWeakLookupAndDictionarySnapshotNeverExposeCollectedTargets()
     {
         using ICache<Key, Value> cache = CacheBuilder
-            .Create<Key, Value>()
-            .MaximumSize(8)
+            .Create<Key, Value>(8)
             .MaxConcurrentLoads(1)
             .WeakKeys()
             .WeakValues()
@@ -251,8 +239,7 @@ public sealed class WeakCacheTests
     {
         int calls = 0;
         using ILoadingCache<Key, Value> cache = CacheBuilder
-            .Create<Key, Value>()
-            .MaximumSize(8)
+            .Create<Key, Value>(8)
             .MaxConcurrentLoads(1)
             .WeakValues()
             .RefreshAfterWrite(TimeSpan.FromHours(1))
@@ -277,8 +264,7 @@ public sealed class WeakCacheTests
     {
         Action build = () =>
             CacheBuilder
-                .Create<Key, Value>()
-                .MaximumSize(8)
+                .Create<Key, Value>(8)
                 .MaxConcurrentLoads(1)
                 .Comparer(EqualityComparer<Key>.Default)
                 .WeakKeys()
@@ -294,12 +280,7 @@ public sealed class WeakCacheTests
     public void WeakValuesRejectAsynchronousCachePersonalities()
     {
         Action build = () =>
-            CacheBuilder
-                .Create<Key, Value>()
-                .MaximumSize(8)
-                .MaxConcurrentLoads(1)
-                .WeakValues()
-                .BuildAsync();
+            CacheBuilder.Create<Key, Value>(8).MaxConcurrentLoads(1).WeakValues().BuildAsync();
         build
             .Should()
             .Throw<InvalidOperationException>()
@@ -310,10 +291,9 @@ public sealed class WeakCacheTests
     [Test]
     public void WeakReferenceModesRejectValueTypeArguments()
     {
-        Action weakKey = () =>
-            CacheBuilder.Create<int, Value>().MaximumSize(8).MaxConcurrentLoads(1).WeakKeys();
+        Action weakKey = () => CacheBuilder.Create<int, Value>(8).MaxConcurrentLoads(1).WeakKeys();
         Action weakValue = () =>
-            CacheBuilder.Create<Key, int>().MaximumSize(8).MaxConcurrentLoads(1).WeakValues();
+            CacheBuilder.Create<Key, int>(8).MaxConcurrentLoads(1).WeakValues();
         weakKey.Should().Throw<InvalidOperationException>();
         weakValue.Should().Throw<InvalidOperationException>();
     }

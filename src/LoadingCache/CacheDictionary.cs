@@ -342,6 +342,6 @@ public sealed class AsyncCacheDictionary<TKey, TValue> : CacheDictionary<TKey, T
     )
     {
         ArgumentNullException.ThrowIfNull(valueFactory);
-        return Engine.GetOrAddAsync(key, valueFactory, cancellationToken);
+        return Engine.GetAsync(key, valueFactory, cancellationToken);
     }
 }

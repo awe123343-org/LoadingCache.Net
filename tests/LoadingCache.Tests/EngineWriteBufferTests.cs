@@ -10,30 +10,436 @@ public sealed class EngineWriteBufferTests
     private static readonly TimeSpan Watchdog = TimeSpan.FromSeconds(10);
 
     [Test]
-    public void RejectsAnIndependentlyConstructedBuiltInPolicy()
+    [Arguments(false, false)]
+    [Arguments(false, true)]
+    [Arguments(true, false)]
+    [Arguments(true, true)]
+    public void FixedExpiryClearIsolatesReinsertedMappingsFromOldDeadlines(
+        bool access,
+        bool refresh
+    )
     {
+        var clock = new FakeTimeProvider(DateTimeOffset.UnixEpoch);
+        var scheduler = new ControlledScheduler();
+        var duration = TimeSpan.FromSeconds(10);
+        using var engine = new CacheEngine<int, int>(
+            new CacheEngineOptions<int, int>
+            {
+                MaximumSize = 512,
+                SupportsRefresh = refresh,
+                SupportsBulkLoading = refresh,
+                TimeProvider = clock,
+                ExpireAfterAccess = access ? duration : null,
+                ExpireAfterWrite = access ? null : duration,
+                RecordStatistics = true,
+                MaintenanceScheduler = scheduler,
+                MaintenanceWriteBufferCapacity = 512,
+            }
+        );
+        const int count = 300;
+        for (int i = 0; i < count; i++)
+            engine.Put(i, i);
+        scheduler.RunAll();
+        engine.AssertInvariants();
+        clock.Advance(TimeSpan.FromSeconds(6));
+
+        engine.Clear();
+        scheduler.RunAll();
+        engine.EstimatedCount.Should().Be(0);
+        engine.GetStatistics().ClearedRemovals.Should().Be(count);
+        engine.AssertInvariants();
+
+        // The old bucket becomes due before the replacement mapping.
+        engine.Put(0, 800);
+        scheduler.RunAll();
+        clock.Advance(TimeSpan.FromSeconds(4));
+        engine.CleanUp();
+        scheduler.RunAll();
+        engine.Policy.TryGetQuietly(0, out int value).Should().BeTrue();
+        value.Should().Be(800);
+        engine.AssertInvariants();
+        clock.Advance(TimeSpan.FromSeconds(6));
+        engine.CleanUp();
+        scheduler.RunAll();
+        engine.TryGet(0, out _).Should().BeFalse();
+        engine.EstimatedCount.Should().Be(0);
+        engine.GetStatistics().ClearedRemovals.Should().Be(count);
+        engine.GetStatistics().ExpiredRemovals.Should().Be(1);
+        engine.AssertInvariants();
+    }
+
+    [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public void ClearCountsEveryReadyMappingAndFencesPendingOperations(bool bulk)
+    {
+        var scheduler = new ControlledScheduler();
+        using var engine = new CacheEngine<int, int>(
+            new CacheEngineOptions<int, int>
+            {
+                MaximumSize = 512,
+                SupportsBulkLoading = bulk,
+                MaintenanceScheduler = scheduler,
+                MaintenanceReadStripeCount = 1,
+                MaintenanceReadStripeCapacity = 512,
+                MaintenanceWriteBufferCapacity = 512,
+                RecordStatistics = true,
+            }
+        );
+        for (int i = 0; i < 300; i++)
+            engine.Put(i, i);
+        scheduler.RunAll();
+        engine.Put(300, 300);
+        engine.Put(301, 301);
+        for (int i = 0; i < 330; i++)
+            engine.TryGet(i % 300, out _).Should().BeTrue();
+        engine.GetPolicyReadBufferStatistics().Queued.Should().Be(330);
+        engine.GetPolicyWriteBufferStatistics().Queued.Should().Be(2);
+
+        engine.Clear();
+        engine.EstimatedCount.Should().Be(0);
+        engine.GetPolicyWriteBufferStatistics().Queued.Should().Be(0);
+        engine.GetPolicyReadBufferStatistics().Queued.Should().Be(74);
+        engine.Put(0, 900);
+        engine.Put(300, 901);
+        scheduler.RunAll();
+        engine.CleanUp();
+        scheduler.RunAll();
+        engine.GetPolicyReadBufferStatistics().Queued.Should().Be(0);
+        engine.GetStatistics().ClearedRemovals.Should().Be(302);
+        engine.EstimatedCount.Should().Be(2);
+        engine.Policy.Eviction!.WeightedSize.Should().Be(2);
+        engine.TryGet(0, out int first).Should().BeTrue();
+        first.Should().Be(900);
+        engine.TryGet(300, out int last).Should().BeTrue();
+        last.Should().Be(901);
+        engine.AssertInvariants();
+        engine.Clear();
+        engine.Clear();
+        engine.GetStatistics().ClearedRemovals.Should().Be(304);
+    }
+
+    [Test]
+    [Arguments(3, false, false, 3)]
+    [Arguments(256, false, false, 256)]
+    [Arguments(300, false, false, 256)]
+    [Arguments(3, true, false, 0)]
+    [Arguments(3, false, true, 3)]
+    public void IsolatedAdmissionReplaysOnlyAnAvailableBoundedReadBatch(
+        int reads,
+        bool explicitDrain,
+        bool atSampleBoundary,
+        int expectedReplays
+    )
+    {
+        // Start at capacity after one overflow, with no background worker.
+        const int capacity = 1024;
+        var recent = new PolicyEntry(capacity);
+        var observations = new List<int>();
+        using var policy = new WindowTinyLfuEnginePolicy(
+            maximum: capacity,
+            maximumResidentCount: capacity,
+            _ => observations.Add(recent.Observed),
+            requestMaintenance: static () => false,
+            beforeMaintenance: null,
+            beforeMaintenanceSignalClear: null,
+            readStripeCount: 1,
+            readStripeCapacity: 512,
+            deferWriteMaintenance: true,
+            unitWeight: true
+        );
+        for (uint i = 0; i < capacity; i++)
+        {
+            policy.OnPublish(new PolicyEntry(i), 1);
+            if ((i + 1) % 128 == 0)
+                policy.FlushWrites();
+        }
+
+        policy.OnPublish(recent, 1);
+        policy.CleanUp();
+        observations.Should().Equal(0);
+        // Leave exactly this batch and the next miss in the sample.
+        int priorReads = atSampleBoundary ? 10 * capacity - (capacity + 1) - reads - 1 : 0;
+        for (int remaining = priorReads; remaining > 0; remaining -= 256)
+        {
+            for (int i = 0; i < Math.Min(256, remaining); i++)
+                policy.OnAccess(recent);
+            policy.CleanUp();
+        }
+        for (int i = 0; i < reads; i++)
+            policy.OnAccess(recent);
+        if (explicitDrain)
+            policy.RequestReadDrain();
+
+        policy.OnPublish(new PolicyEntry(capacity + 1), 1);
+        var snapshot = policy.GetReadBufferStatistics();
+        snapshot.Dequeued.Should().Be(priorReads + expectedReplays);
+        snapshot.Queued.Should().Be(reads - expectedReplays);
+        bool deferred = explicitDrain || reads >= 256 || atSampleBoundary;
+        policy.HasPendingWrites.Should().Be(deferred);
+        observations.Count.Should().Be(deferred ? 1 : 2);
+
+        policy.CleanUp();
+        observations.Should().HaveCount(2);
+        observations[1].Should().BePositive();
+        policy.GetReadBufferStatistics().Queued.Should().Be(0);
+        policy.ResidentCount.Should().Be(capacity);
+        policy.AssertInvariants();
+    }
+
+    [Test]
+    public void FullWriteQueueReplaysOneBoundedReadBatchBeforeChoosingVictims()
+    {
+        var first = new PolicyEntry(0);
+        int observedAtFirstEviction = -1;
         using var policy = new WindowTinyLfuEnginePolicy(
             maximum: 4,
             maximumResidentCount: 4,
-            static _ => { },
+            _ =>
+            {
+                if (observedAtFirstEviction == -1)
+                    observedAtFirstEviction = first.Observed;
+            },
+            requestMaintenance: static () => false,
+            beforeMaintenance: null,
+            beforeMaintenanceSignalClear: null,
+            readStripeCount: 1,
+            readStripeCapacity: 512,
+            writeBufferCapacity: 2,
+            unitWeight: true
+        );
+
+        policy.OnPublish(first, 1);
+        for (uint i = 1; i < 4; i++)
+            Add(i);
+        policy.FlushWrites();
+        for (int i = 0; i < 300; i++)
+            policy.OnAccess(first);
+        Add(4);
+        Add(5);
+        observedAtFirstEviction.Should().Be(-1);
+        policy.GetReadBufferStatistics().Queued.Should().Be(300);
+        Add(6);
+        observedAtFirstEviction.Should().BePositive();
+        policy.GetReadBufferStatistics().Dequeued.Should().Be(256);
+        policy.GetReadBufferStatistics().Queued.Should().Be(44);
+        policy.HasPendingWrites.Should().BeTrue();
+        policy.CleanUp();
+        policy.GetReadBufferStatistics().Queued.Should().Be(0);
+        policy.ResidentCount.Should().Be(4);
+        policy.AssertInvariants();
+        return;
+
+        void Add(uint hash) => policy.OnPublish(new PolicyEntry(hash), 1);
+    }
+
+    [Test]
+    [Arguments(false, false)]
+    [Arguments(true, false)]
+    [Arguments(false, true)]
+    public async Task AStableFillingWriterCanAssistAtTheThresholdUntilPressureChanges(
+        bool force,
+        bool handoff
+    )
+    {
+        var gate = new object();
+        int evictions = 0;
+        using var policy = new WindowTinyLfuEnginePolicy(
+            maximum: 320,
+            maximumResidentCount: 320,
+            _ => evictions++,
             requestMaintenance: static () => false,
             beforeMaintenance: null,
             beforeMaintenanceSignalClear: null,
             readStripeCount: 1,
             readStripeCapacity: 4,
-            writeBufferCapacity: 4
+            coordinationGate: gate,
+            deferWriteMaintenance: true,
+            unitWeight: true
         );
-        var options = new CacheEngineOptions<int, string>
+        lock (gate)
         {
-            MaximumSize = 4,
-            MaxConcurrentLoads = 1,
-            Policy = policy,
-        };
-        options
-            .Invoking(static o => _ = new CacheEngine<int, string>(o))
+            var first = Add(0);
+            for (uint i = 1; i < 256; i++)
+            {
+                Add(i);
+                if ((i + 1) % 64 == 0)
+                {
+                    policy.GetWriteBufferStatistics().Queued.Should().Be(64);
+                    policy.FlushWrites();
+                }
+            }
+            for (uint i = 256; i < 319; i++)
+                Add(i);
+            policy.GetWriteBufferStatistics().Queued.Should().Be(63);
+            policy.ShouldDeferWriteMaintenance.Should().BeTrue();
+            policy.OnAccess(first);
+            if (!handoff)
+                Add(319, force);
+        }
+        if (handoff)
+        {
+            await Task
+                .Factory.StartNew(
+                    () =>
+                    {
+                        lock (gate)
+                            Add(319);
+                    },
+                    CancellationToken.None,
+                    TaskCreationOptions.LongRunning,
+                    TaskScheduler.Default
+                )
+                .WaitAsync(Watchdog, CancellationToken.None);
+        }
+        lock (gate)
+        {
+            policy.GetWriteBufferStatistics().Queued.Should().Be(force || handoff ? 64 : 0);
+            policy.GetReadBufferStatistics().Queued.Should().Be(force || handoff ? 1 : 0);
+            if (force || handoff)
+                policy.CleanUp();
+            policy.ResidentCount.Should().Be(320);
+            evictions.Should().Be(0);
+            Add(320);
+            policy.ShouldDeferWriteMaintenance.Should().BeFalse();
+            policy.GetWriteBufferStatistics().Queued.Should().Be(1);
+            policy.FlushWrites();
+            evictions.Should().Be(1);
+            policy.AssertInvariants();
+        }
+        return;
+
+        PolicyEntry Add(uint i, bool forceMaintenance = false)
+        {
+            var token = new PolicyEntry(i);
+            policy.OnPublishLocked(token, 1);
+            policy.AssistSingleWriteLocked(forceMaintenance);
+            return token;
+        }
+    }
+
+    [Test]
+    public void SingleWriterAssistanceRespectsReadOrderingForcedRequestsAndClear()
+    {
+        var gate = new object();
+        int evictions = 0;
+        using var policy = new WindowTinyLfuEnginePolicy(
+            maximum: 4,
+            maximumResidentCount: 4,
+            _ => evictions++,
+            requestMaintenance: static () => false,
+            beforeMaintenance: null,
+            beforeMaintenanceSignalClear: null,
+            readStripeCount: 1,
+            readStripeCapacity: 4,
+            coordinationGate: gate,
+            deferWriteMaintenance: true
+        );
+        uint sequence = 0;
+        lock (gate)
+        {
+            for (int i = 0; i < 4; i++)
+                Add();
+            policy.FlushWrites();
+            for (int i = 0; i < 257; i++)
+            {
+                Add();
+                policy.HasPendingWrites.Should().BeTrue();
+                policy.FlushWrites();
+            }
+            var current = Add();
+            policy.HasPendingWrites.Should().BeFalse();
+            evictions.Should().Be(258);
+            policy.ResidentCount.Should().Be(4);
+            policy.OnAccess(current);
+            var next = Add();
+            // The writer must replay the observation before selecting a victim.
+            policy.HasPendingWrites.Should().BeFalse();
+            policy.GetReadBufferStatistics().Queued.Should().Be(0);
+            policy.GetReadBufferStatistics().Dequeued.Should().Be(1);
+            evictions.Should().Be(259);
+            // An explicit drain preempts this shortcut. A read-only pass
+            // then resets the consecutive single-writer pressure count.
+            policy.OnAccess(next);
+            policy.RequestReadDrain();
+            Add();
+            policy.HasPendingWrites.Should().BeTrue();
+            policy.GetReadBufferStatistics().Queued.Should().Be(1);
+            policy.CleanUp();
+            policy.GetReadBufferStatistics().Queued.Should().Be(0);
+            policy.OnAccess(next);
+            policy.CleanUp();
+            Add();
+            policy.HasPendingWrites.Should().BeTrue();
+            policy.FlushWrites();
+            for (int i = 0; i < 256; i++)
+            {
+                Add();
+                policy.FlushWrites();
+            }
+            Add();
+            policy.HasPendingWrites.Should().BeFalse();
+            Add(force: true);
+            policy.HasPendingWrites.Should().BeTrue();
+            policy.FlushWrites();
+            Add();
+            policy.HasPendingWrites.Should().BeTrue();
+            policy.FlushWrites();
+            for (int i = 0; i < 260; i++)
+            {
+                Add();
+                policy.FlushWrites();
+            }
+            Add();
+            policy.HasPendingWrites.Should().BeFalse();
+            policy.Clear();
+            for (int i = 0; i < 4; i++)
+                Add();
+            policy.FlushWrites();
+            Add();
+            policy.HasPendingWrites.Should().BeTrue();
+            policy.FlushWrites();
+            policy.ResidentCount.Should().Be(4);
+            policy.AssertInvariants();
+        }
+        return;
+
+        PolicyEntry Add(bool force = false)
+        {
+            var token = new PolicyEntry(sequence++);
+            policy.OnPublishLocked(token, 1);
+            policy.AssistSingleWriteLocked(force);
+            return token;
+        }
+    }
+
+    [Test]
+    public void FailedFallbackReleasesTheNewWriteReservation()
+    {
+        var incoming = new PolicyEntry(3);
+        using var policy = new WindowTinyLfuEnginePolicy(
+            maximum: 1,
+            maximumResidentCount: 1,
+            static _ => throw new InvalidOperationException("Controlled eviction failure."),
+            requestMaintenance: static () => false,
+            beforeMaintenance: null,
+            beforeMaintenanceSignalClear: null,
+            readStripeCount: 1,
+            readStripeCapacity: 4,
+            writeBufferCapacity: 1
+        );
+        policy.OnPublish(new PolicyEntry(1), 1);
+        policy.FlushWrites();
+        policy.OnPublish(new PolicyEntry(2), 1);
+        policy
+            .Invoking(owner => owner.OnPublish(incoming, 1))
             .Should()
-            .Throw<ArgumentException>()
-            .WithMessage("*built-in policy*custom test policy*");
+            .ThrowExactly<InvalidOperationException>()
+            .WithMessage("Controlled eviction failure.");
+        incoming.PendingPolicyWrites.Should().Be(0);
+        incoming.Node.Should().BeNull();
+        policy.FlushWrites();
+        policy.AssertInvariants();
     }
 
     [Test]

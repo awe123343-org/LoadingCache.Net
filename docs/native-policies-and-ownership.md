@@ -46,7 +46,7 @@ Manual `OwnedCache<TKey,TValue>` (`TValue : class`) requires an explicit sync `A
 - Objects whose disposal started/completed cannot be inserted again. Terminal markers use ConditionalWeakTable without strongly rooting historical values.
 - Explicit positive `MaximumActiveValues` bounds resident, retired-but-leased and pending/running disposal states. Leave replacement headroom. Rejection before registration/invalid parameters/closed registry leaves ownership with the caller. After registration, engine/weigher failure retires the transferred value for disposal.
 - Registration atomically acquires generation reference and operation lease before engine/weigher work; shutdown cannot dispose a value while its weigher uses it.
-- Disposers run outside locks in the background. Non-returning work retains its active slot. `GetDisposalStatistics` reports active/pending/error state even after shutdown.
+- Disposers run outside locks in the background. Non-returning work retains its active slot. `DisposalStatistics` reports active/pending/error state even after shutdown.
 - Scheduling failure retains bounded pending ownership. Cleanup/retry can reschedule only work not already scheduled; `RetryPendingDisposals` remains callable after shutdown. Do not falsely report disposal or free its slot early.
 - Cache/lease Dispose and DisposeAsync close/release their bookkeeping, not arbitrary user disposal completion. Provide an external signal in the disposer if strict completion is needed. Concurrent sync disposal guarantees closure; async disposal observes shared engine shutdown bookkeeping.
 

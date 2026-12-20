@@ -8,6 +8,60 @@ public sealed class BulkAllocationSemanticsTests
     private static readonly TimeSpan Watchdog = TimeSpan.FromSeconds(10);
 
     [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task ColdBatchReturnsOnlyOriginalKeysInOrderWithPrivateResults(
+        bool asynchronous,
+        CancellationToken cancellationToken
+    )
+    {
+        await using var engine = CreateEngine<string, int>(StringComparer.OrdinalIgnoreCase);
+        string[] requested = ["second", "First", "SECOND"];
+        var source = new Dictionary<string, int>(StringComparer.Ordinal)
+        {
+            ["extra"] = 30,
+            ["FIRST"] = 10,
+            ["SECOND"] = 20,
+        };
+        int calls = 0;
+        var results = asynchronous
+            ? await engine.GetAllAsync(
+                static (_, _) => throw new InvalidOperationException(),
+                null,
+                (keys, _) => Task.FromResult(LoadBatch(keys)),
+                requested,
+                cancellationToken
+            )
+            : engine.GetAll(
+                requested,
+                static _ => throw new InvalidOperationException(),
+                null,
+                LoadBatch
+            );
+        calls.Should().Be(1);
+        source.Clear();
+        results.Keys.Should().Equal("second", "First");
+        results.Keys.First().Should().BeSameAs(requested[0]);
+        results["FIRST"].Should().Be(10);
+        results["second"].Should().Be(20);
+        if (results is IDictionary<string, int> { IsReadOnly: false } mutable)
+            mutable.Clear();
+        engine.TryGet("SECOND", out int second).Should().BeTrue();
+        second.Should().Be(20);
+        engine.TryGet("extra", out int extra).Should().BeTrue();
+        extra.Should().Be(30);
+        engine.AssertInvariants();
+        return;
+
+        IReadOnlyDictionary<string, int> LoadBatch(IReadOnlyCollection<string> keys)
+        {
+            calls++;
+            keys.Should().Equal("second", "First");
+            return source;
+        }
+    }
+
+    [Test]
     public async Task SyncBulkResidentTaskViewsHaveStableIdentity(
         CancellationToken cancellationToken
     )
@@ -183,7 +237,7 @@ public sealed class BulkAllocationSemanticsTests
         var comparer = new FailingChainComparer();
         using var engine = CreateEngine<int, int>(comparer);
         LoadChainContext.Node? previous = LoadChainContext.Current;
-        var ambient = new LoadChainContext.Node(new WeakReference<object>(engine), 99, previous);
+        var ambient = new LoadChainContext.SingleNode<int>(engine.LoadChainIdentity, 99, previous);
         int loaderCalls = 0;
 
         LoadChainContext.Current = ambient;
@@ -215,6 +269,37 @@ public sealed class BulkAllocationSemanticsTests
             loaderCalls++;
             return keys.ToDictionary(static key => key, static key => key);
         }
+    }
+
+    [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task ReorderedOwnedKeysAndPrefetchesKeepIndependentResults(
+        bool asynchronous,
+        CancellationToken cancellationToken
+    )
+    {
+        // Use an odd limit to exercise the last growth step of a bounded result.
+        await using var engine = CreateEngine<int, int>(bulkLimit: 37);
+        int[] request = [1, 21, 37, 21];
+        var entries = Enumerable
+            .Range(1, 37)
+            .Reverse()
+            .Select(key => new KeyValuePair<int, int>(key, key * 10))
+            .ToArray();
+        var source = new GuardedResult(entries, false);
+        var result = await Load(engine, asynchronous, request, _ => source, cancellationToken)
+            .WaitAsync(Watchdog, cancellationToken);
+        result.Keys.Should().Equal(1, 21, 37);
+        result.Values.Should().Equal(10, 210, 370);
+        source.Enumerations.Should().Be(1);
+        engine.EstimatedCount.Should().Be(37);
+        foreach (var pair in entries)
+        {
+            engine.TryGet(pair.Key, out int value).Should().BeTrue();
+            value.Should().Be(pair.Value);
+        }
+        engine.AssertInvariants();
     }
 
     [Test]
@@ -361,6 +446,198 @@ public sealed class BulkAllocationSemanticsTests
         engine.AssertInvariants();
     }
 
+    [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task MixedBatchJoinsAlreadyCompletedKeysInOriginalOrder(
+        bool fail,
+        CancellationToken cancellationToken
+    )
+    {
+        await using var engine = CreateEngine<string, string>(StringComparer.OrdinalIgnoreCase);
+        engine.Put("ready", "cached");
+        string[] request = ["a", "B", "ready", "A", "c", "D", "C"];
+        var operation = engine
+            .GetAllAsync(
+                static (_, _) => throw new InvalidOperationException("Unexpected single load."),
+                null,
+                Load,
+                request,
+                cancellationToken
+            )
+            .AsTask();
+        if (fail)
+        {
+            await FluentActions
+                .Awaiting(() => operation.WaitAsync(Watchdog, cancellationToken))
+                .Should()
+                .ThrowExactlyAsync<FormatException>();
+            engine.EstimatedCount.Should().Be(1);
+        }
+        else
+        {
+            var values = await operation.WaitAsync(Watchdog, cancellationToken);
+            values.Keys.Should().Equal("a", "B", "ready", "c", "D");
+            values.Values.Should().Equal("one", "two", "cached", "three", "four");
+            engine.TryGetTask("c", out var first).Should().BeTrue();
+            engine.TryGetTask("C", out var second).Should().BeTrue();
+            second.Should().BeSameAs(first);
+            (await first!.WaitAsync(Watchdog, cancellationToken)).Should().Be("three");
+        }
+        engine.AssertInvariants();
+        return;
+
+        Task<IReadOnlyDictionary<string, string>> Load(
+            IReadOnlyCollection<string> keys,
+            CancellationToken token
+        )
+        {
+            keys.Should().Equal("a", "B", "c", "D");
+            token.ThrowIfCancellationRequested();
+            if (fail)
+                return Task.FromException<IReadOnlyDictionary<string, string>>(
+                    new FormatException("owner failed")
+                );
+            return Task.FromResult<IReadOnlyDictionary<string, string>>(
+                new Dictionary<string, string>
+                {
+                    ["D"] = "four",
+                    ["C"] = "three",
+                    ["b"] = "two",
+                    ["a"] = "one",
+                }
+            );
+        }
+    }
+
+    [Test]
+    public async Task PendingBulkTaskRemainsVisibleUntilReady(CancellationToken cancellationToken)
+    {
+        await using var publication = new BlockingTestHook(Watchdog);
+        await using var engine = new CacheEngine<int, string>(
+            new CacheEngineOptions<int, string>
+            {
+                MaximumSize = 8,
+                MaxPendingLoadKeys = 2,
+                MaximumBulkKeys = 2,
+                TestHooks = new LoadingCacheTestHooks { BeforeReadyPublish = publication.Invoke },
+            }
+        );
+        var loader = new TaskCompletionSource<IReadOnlyDictionary<int, string>>(
+            TaskCreationOptions.RunContinuationsAsynchronously
+        );
+        var owner = engine
+            .GetAllAsync(
+                static (_, _) => throw new InvalidOperationException(),
+                null,
+                (_, _) => loader.Task,
+                [1, 2],
+                cancellationToken
+            )
+            .AsTask();
+        try
+        {
+            engine.TryGetTask(2, out var pending).Should().BeTrue();
+            // Publish the non-leader first so a fallback to the owner's task
+            // would return the wrong key even if both promises succeed.
+            loader.SetResult(new Dictionary<int, string> { [2] = "two", [1] = "one" });
+            await publication.Entered.WaitAsync(Watchdog, cancellationToken);
+            engine.TryGet(2, out _).Should().BeFalse();
+            engine.TryGetTask(2, out var publishing).Should().BeTrue();
+            publishing.Should().BeSameAs(pending);
+            publishing!.IsCompleted.Should().BeFalse();
+            publication.Release();
+            (await publishing.WaitAsync(Watchdog, cancellationToken)).Should().Be("two");
+        }
+        finally
+        {
+            publication.Release();
+            loader.TrySetResult(new Dictionary<int, string> { [1] = "one", [2] = "two" });
+            await owner.WaitAsync(Watchdog, CancellationToken.None);
+        }
+        engine.AssertInvariants();
+    }
+
+    [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task OverlappingReadersShareOnePendingTaskPerEquivalentKey(
+        bool fail,
+        CancellationToken cancellationToken
+    )
+    {
+        await using var engine = CreateEngine<string, string>(StringComparer.OrdinalIgnoreCase);
+        var loader = new TaskCompletionSource<IReadOnlyDictionary<string, string>>(
+            TaskCreationOptions.RunContinuationsAsynchronously
+        );
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var owner = engine
+            .GetAllAsync(
+                static (_, _) => throw new InvalidOperationException(),
+                null,
+                (_, _) =>
+                {
+                    started.TrySetResult();
+                    return loader.Task;
+                },
+                ["key", "other", "untouched"],
+                cancellationToken
+            )
+            .AsTask();
+        await started.Task.WaitAsync(Watchdog, cancellationToken);
+
+        var reads = new Task<string>[16];
+        Parallel.For(0, reads.Length, i =>
+        {
+            // Parallel.For joins the readers before the awaited engine disposal.
+            // ReSharper disable once AccessToDisposedClosure
+            if (!engine.TryGetTask(i % 2 == 0 ? "OTHER" : "other", out var task))
+                throw new InvalidOperationException("Missing pending key.");
+            reads[i] = task;
+        });
+        engine.TryGetTask("key", out var leader).Should().BeTrue();
+        foreach (Task<string> read in reads)
+        {
+            read.Should().BeSameAs(reads[0]);
+            read.Should().NotBeSameAs(leader);
+            read.IsCompleted.Should().BeFalse();
+        }
+
+        if (fail)
+        {
+            loader.SetException(new FormatException("late failure"));
+            await FluentActions
+                .Awaiting(() => owner.WaitAsync(Watchdog, cancellationToken))
+                .Should()
+                .ThrowExactlyAsync<FormatException>();
+            await FluentActions
+                .Awaiting(() => reads[0].WaitAsync(Watchdog, cancellationToken))
+                .Should()
+                .ThrowExactlyAsync<FormatException>();
+            await FluentActions
+                .Awaiting(() => leader!.WaitAsync(Watchdog, cancellationToken))
+                .Should()
+                .ThrowExactlyAsync<FormatException>();
+            engine.EstimatedCount.Should().Be(0);
+        }
+        else
+        {
+            loader.SetResult(
+                new Dictionary<string, string>
+                {
+                    ["other"] = "two",
+                    ["KEY"] = "one",
+                    ["untouched"] = "three",
+                }
+            );
+            var result = await owner.WaitAsync(Watchdog, cancellationToken);
+            (await reads[0].WaitAsync(Watchdog, cancellationToken)).Should().Be("two");
+            (await leader!.WaitAsync(Watchdog, cancellationToken)).Should().Be("one");
+            result["UNTOUCHED"].Should().Be("three");
+        }
+        engine.AssertInvariants();
+    }
+
     private static CacheEngine<TKey, TValue> CreateEngine<TKey, TValue>(
         IEqualityComparer<TKey>? comparer = null,
         int bulkLimit = 128
@@ -414,9 +691,9 @@ public sealed class BulkAllocationSemanticsTests
 
         public bool Equals(int first, int second)
         {
-            // The owner is absent during initial request validation. Arm only once
-            // chain construction checks its first sibling, then fail on an ancestor.
-            if (first == 1 && second == 2)
+            // The request index checks the ancestor during initial validation.
+            // Arm when chain construction checks the second key against it.
+            if (first == 99 && second == 2)
             {
                 _firstSiblingChecked = true;
             }

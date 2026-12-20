@@ -166,8 +166,7 @@ internal static class Program
         where TKey : notnull
     {
         CacheBuilder<TKey, int> builder = CacheBuilder
-            .Create<TKey, int>()
-            .MaximumSize(options.Capacity)
+            .Create<TKey, int>(options.Capacity)
             .MaxConcurrentLoads(1);
         if (options.Statistics)
         {

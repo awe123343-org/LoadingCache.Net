@@ -1,5 +1,6 @@
 using FluentAssertions;
 using LoadingCache.Maintenance;
+using Microsoft.Extensions.Time.Testing;
 
 namespace LoadingCache.Tests;
 
@@ -7,6 +8,89 @@ namespace LoadingCache.Tests;
 public sealed class EngineMaintenanceTests
 {
     private static readonly TimeSpan Watchdog = TimeSpan.FromSeconds(10);
+    private const int QualificationBatches = 256;
+    private const int QualificationReads = 256 * QualificationBatches;
+
+    [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public void UnseenKeysWakeAPacedConsumerBeforeItsTimer(bool reject)
+    {
+        var clock = new FakeTimeProvider();
+        var scheduler = new ManualMaintenanceScheduler();
+        using var engine = StartReadBurst(clock, scheduler, includeOther: true);
+        FillReadBatch(engine, scheduler);
+        engine.GetPolicyReadBufferStatistics().Queued.Should().Be(256);
+        for (int i = 0; i < 512; i++)
+            engine.TryGet(1, out _).Should().BeTrue();
+        scheduler.Pending.Should().Be(0);
+
+        // Exercise a full cycle of producer sampling without advancing time.
+        scheduler.Reject = reject;
+        for (int i = 0; i < 256; i++)
+        {
+            engine.TryGet(2, out var value).Should().BeTrue();
+            value.Should().Be("other");
+        }
+        if (!reject)
+        {
+            scheduler.Pending.Should().Be(1);
+            scheduler.RunNext();
+        }
+        var reads = engine.GetPolicyReadBufferStatistics();
+        reads.Dequeued.Should().BeGreaterThanOrEqualTo(QualificationReads + 256);
+        (reads.Enqueued + reads.DroppedFull + reads.DroppedFailed)
+            .Should()
+            .Be(engine.GetStatistics().Hits);
+        scheduler.Reject = false;
+        clock.Advance(TimeSpan.FromMilliseconds(1));
+        if (scheduler.Pending > 0)
+            scheduler.RunNext();
+        engine.CleanUp();
+        reads = engine.GetPolicyReadBufferStatistics();
+        reads.Enqueued.Should().Be(reads.Dequeued);
+        reads.Queued.Should().Be(0);
+        engine.AssertInvariants();
+    }
+
+    [Test]
+    public void ANewRegionUsesSpareStripesWhileTheFirstWorkerIsPending()
+    {
+        var scheduler = new ManualMaintenanceScheduler();
+        ulong saved = ReadBufferThreadProbe.ExchangeForTesting(1UL << 32);
+        try
+        {
+            using var engine = CreateEngine(
+                scheduler,
+                new LoadingCacheTestHooks { ReadPacingClock = new FakeTimeProvider() },
+                readStripeCount: 8,
+                readStripeCapacity: 64
+            );
+            engine.Put(1, "original");
+            engine.Put(2, "other");
+            scheduler.RunNext();
+            for (int i = 0; i < 65; i++)
+                engine.TryGet(1, out _).Should().BeTrue();
+            scheduler.Pending.Should().Be(1);
+            for (int i = 0; i < 1024; i++)
+                engine.TryGet(2, out _).Should().BeTrue();
+            var pending = engine.GetPolicyReadBufferStatistics();
+            pending.Enqueued.Should().Be(4 * 64);
+            pending.Queued.Should().Be(pending.Enqueued);
+            (pending.Enqueued + pending.DroppedFull).Should().Be(65 + 1024);
+            scheduler.Pending.Should().Be(1);
+            scheduler.RunNext();
+            var drained = engine.GetPolicyReadBufferStatistics();
+            drained.Dequeued.Should().Be(pending.Enqueued);
+            drained.Queued.Should().Be(0);
+            scheduler.Pending.Should().Be(0);
+            engine.AssertInvariants();
+        }
+        finally
+        {
+            ReadBufferThreadProbe.ExchangeForTesting(saved);
+        }
+    }
 
     [Test]
     public void ReadMaintenanceIsDeferredUntilTheStripeIsFull()
@@ -80,6 +164,208 @@ public sealed class EngineMaintenanceTests
         scheduler.Pending.Should().Be(0);
         engine.GetMaintenanceStatistics().State.Should().Be(MaintenanceCoordinatorState.Idle);
         engine.AssertInvariants();
+    }
+
+    [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public void PacedReadBatchKeepsItsSignalAndDrainsWithoutFurtherTraffic(bool reject)
+    {
+        var clock = new FakeTimeProvider();
+        var scheduler = new ManualMaintenanceScheduler();
+        using var engine = StartReadBurst(clock, scheduler);
+        FillReadBatch(engine, scheduler);
+        ReadBufferStatistics pending = engine.GetPolicyReadBufferStatistics();
+        pending.Queued.Should().Be(256);
+        pending.Dequeued.Should().Be(QualificationReads);
+        pending.DroppedFull.Should().Be(QualificationBatches + 1);
+        scheduler.Pending.Should().Be(0);
+        clock.Advance(TimeSpan.FromTicks(TimeSpan.TicksPerMillisecond - 1));
+        engine.TryGet(1, out _).Should().BeTrue();
+        scheduler.Pending.Should().Be(0);
+        scheduler.Reject = reject;
+        clock.Advance(TimeSpan.FromTicks(1));
+        if (!reject)
+        {
+            scheduler.Pending.Should().Be(1);
+            scheduler.RunNext();
+        }
+
+        ReadBufferStatistics drained = engine.GetPolicyReadBufferStatistics();
+        drained.Queued.Should().Be(0);
+        drained.Enqueued.Should().Be(drained.Dequeued);
+        drained.DroppedFull.Should().Be(QualificationBatches + 2);
+        engine.GetStatistics().Hits.Should().Be(drained.Dequeued + drained.DroppedFull);
+        engine.GetMaintenanceStatistics().State.Should().Be(MaintenanceCoordinatorState.Idle);
+        scheduler.Reject = false;
+        FillReadBatch(engine, scheduler);
+        engine.GetPolicyReadBufferStatistics().Queued.Should().Be(0);
+        engine.AssertInvariants();
+    }
+
+    [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public void WriteOrExplicitDrainPreemptsAPacedReadBatch(bool write)
+    {
+        var clock = new FakeTimeProvider();
+        var scheduler = new ManualMaintenanceScheduler();
+        using var engine = StartReadBurst(clock, scheduler);
+        FillReadBatch(engine, scheduler);
+        engine.GetPolicyReadBufferStatistics().Queued.Should().Be(256);
+        if (write)
+        {
+            engine.Put(2, "new");
+            scheduler.Pending.Should().Be(1);
+            scheduler.RunNext();
+        }
+        else
+        {
+            engine.CleanUp();
+        }
+        engine.GetPolicyWriteBufferStatistics().Queued.Should().Be(0);
+        engine.GetPolicyReadBufferStatistics().Queued.Should().Be(0);
+        engine.Clear();
+        engine.Put(1, "new generation");
+        clock.Advance(TimeSpan.FromMilliseconds(1));
+        scheduler.Pending.Should().Be(1);
+        scheduler.RunNext();
+        engine.TryGet(1, out string? value).Should().BeTrue();
+        value.Should().Be("new generation");
+        engine.AssertInvariants();
+    }
+
+    [Test]
+    public void PacedReadTimerIsClosedOnDisposal()
+    {
+        var clock = new FakeTimeProvider();
+        var scheduler = new ManualMaintenanceScheduler();
+        var engine = StartReadBurst(clock, scheduler);
+        FillReadBatch(engine, scheduler);
+        engine.GetPolicyReadBufferStatistics().Queued.Should().Be(256);
+        engine.Dispose();
+        clock.Advance(TimeSpan.FromMilliseconds(1));
+        scheduler.Pending.Should().Be(0);
+        engine.GetPolicyReadBufferStatistics().IsDisposed.Should().BeTrue();
+    }
+
+    [Test]
+    public void ReadTimerFailureContinuesTheBoundedDrain()
+    {
+        var scheduler = new ManualMaintenanceScheduler();
+        using var engine = StartReadBurst(new RejectingTimerClock(), scheduler);
+        FillReadBatch(engine, scheduler);
+        engine.GetPolicyReadBufferStatistics().Dequeued.Should().Be(QualificationReads + 256);
+        engine.GetMaintenanceStatistics().State.Should().Be(MaintenanceCoordinatorState.Idle);
+        engine.AssertInvariants();
+    }
+
+    [Test]
+    [Arguments(4, 15)]
+    [Arguments(4, 30)]
+    [Arguments(8192, 16)]
+    public void ShortSlowOrIncompleteBurstsKeepDraining(int maximum, int elapsedMs)
+    {
+        var clock = new FakeTimeProvider();
+        var scheduler = new ManualMaintenanceScheduler();
+        using var engine = StartReadBurst(clock, scheduler, maximum, elapsedMs: elapsedMs);
+        FillReadBatch(engine, scheduler);
+        engine.GetPolicyReadBufferStatistics().Queued.Should().Be(0);
+        engine.AssertInvariants();
+    }
+
+    [Test]
+    [Arguments(12, false)]
+    [Arguments(16, true)]
+    [Arguments(20, false)]
+    public void LargeSketchUsesReplayRateOnlyAfterACompleteSample(int elapsedMs, bool paced)
+    {
+        var clock = new FakeTimeProvider();
+        var gate = new object();
+        using var policy = new WindowTinyLfuEnginePolicy(
+            maximum: 4096,
+            maximumResidentCount: 4096,
+            static _ => { },
+            requestMaintenance: static () => false,
+            beforeMaintenance: null,
+            beforeMaintenanceSignalClear: null,
+            readStripeCount: 1,
+            readStripeCapacity: 256,
+            coordinationGate: gate,
+            readPacingClock: clock
+        );
+        var token = new PolicyEntry(7);
+        policy.OnPublish(token, 1);
+        policy.FlushWrites();
+        lock (gate)
+        {
+            for (int pass = 0; pass < 160; pass++)
+            {
+                policy.ShouldPaceReadsLocked().Should().BeFalse();
+                for (int i = 0; i < 256; i++)
+                    policy.OnAccess(token);
+                policy.CleanUp();
+            }
+            policy.GetReadBufferStatistics().Dequeued.Should().Be(40_960);
+            clock.Advance(TimeSpan.FromMilliseconds(elapsedMs));
+            policy.ShouldPaceReadsLocked().Should().Be(paced);
+            policy.CleanUp();
+            policy.AssertInvariants();
+        }
+    }
+
+    private static CacheEngine<int, string> StartReadBurst(
+        FakeTimeProvider clock,
+        ManualMaintenanceScheduler scheduler,
+        int maximum = 4,
+        bool includeOther = false,
+        int elapsedMs = 16
+    )
+    {
+        var engine = CreateEngine(
+            scheduler,
+            new LoadingCacheTestHooks { ReadPacingClock = clock },
+            maximumSize: maximum,
+            readStripeCount: 1,
+            readStripeCapacity: 256
+        );
+        engine.Put(1, "ready");
+        if (includeOther)
+            engine.Put(2, "other");
+        scheduler.RunNext();
+        // Keep time frozen while the batches drain. Only a full, fast
+        // sample old enough to demonstrate sustained pressure can pause.
+        for (int batch = 0; batch < QualificationBatches; batch++)
+        {
+            FillReadBatch(engine, scheduler);
+            engine.GetPolicyReadBufferStatistics().Queued.Should().Be(0);
+        }
+        clock.Advance(TimeSpan.FromMilliseconds(elapsedMs));
+        return engine;
+    }
+
+    private static void FillReadBatch(
+        CacheEngine<int, string> engine,
+        ManualMaintenanceScheduler scheduler
+    )
+    {
+        int hits = 0;
+        for (int i = 0; i <= 256; i++)
+            if (engine.TryGet(1, out _))
+                hits++;
+        hits.Should().Be(257);
+        scheduler.Pending.Should().Be(1);
+        scheduler.RunNext();
+    }
+
+    private sealed class RejectingTimerClock : FakeTimeProvider
+    {
+        public override ITimer CreateTimer(
+            TimerCallback callback,
+            object? state,
+            TimeSpan dueTime,
+            TimeSpan period
+        ) => throw new InvalidOperationException("Timer creation rejected.");
     }
 
     [Test]

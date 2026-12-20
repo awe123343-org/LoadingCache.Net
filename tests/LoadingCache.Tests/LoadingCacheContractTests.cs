@@ -307,7 +307,7 @@ public sealed class LoadingCacheContractTests
         {
             await AwaitWithTestTimeout(publication.Entered, cancellationToken);
             set = Task.Factory.StartNew(
-                static state => ((IAsyncLoadingCache<int, int>)state!).Set(1, 101),
+                static state => ((IAsyncLoadingCache<int, int>)state!).Put(1, 101),
                 cache,
                 cancellationToken,
                 TaskCreationOptions.DenyChildAttach,
@@ -352,7 +352,7 @@ public sealed class LoadingCacheContractTests
         {
             await AwaitWithTestTimeout(completion.Entered, cancellationToken);
             set = Task.Factory.StartNew(
-                static state => ((IAsyncLoadingCache<int, int>)state!).Set(1, 111),
+                static state => ((IAsyncLoadingCache<int, int>)state!).Put(1, 111),
                 cache,
                 cancellationToken,
                 TaskCreationOptions.DenyChildAttach,
@@ -624,7 +624,7 @@ public sealed class LoadingCacheContractTests
             .Should()
             .ThrowAsync<OperationCanceledException>();
         calls.Should().Be(0);
-        cache.Set(1, 24);
+        cache.Put(1, 24);
         Task secondAttempt = Get(cache, 1, cancellation.Token).AsTask();
         await FluentActions
             .Awaiting(() => secondAttempt)
@@ -704,7 +704,7 @@ public sealed class LoadingCacheContractTests
         await using var cache = Create<int, int>((_, _) => FirstLoad(entered, load));
         var pending = Get(cache, 1, cancellationToken).AsTask();
         await AwaitWithTestTimeout(entered.Task, cancellationToken);
-        cache.Set(1, 35);
+        cache.Put(1, 35);
         load.TrySetResult(36);
         (await AwaitWithTestTimeout(pending, cancellationToken)).Should().Be(36);
         (await Get(cache, 1, cancellationToken)).Should().Be(35);
@@ -902,7 +902,7 @@ public sealed class LoadingCacheContractTests
         );
         for (int key = 0; key < 128; key++)
         {
-            cache.Set(key, key);
+            cache.Put(key, key);
         }
 
         cache.CleanUp();
@@ -1221,7 +1221,7 @@ public sealed class LoadingCacheContractTests
                     int value = random.Next();
                     trace.Add($"{step}: Set({key},{value})");
                     expected[key] = value;
-                    cache.Set(key, value);
+                    cache.Put(key, value);
                     break;
                 case 1:
                     trace.Add($"{step}: Invalidate({key})");

@@ -17,7 +17,7 @@ public sealed class CoarseExpirationTests
         [Matrix(false, true)] bool providerFirst
     )
     {
-        var builder = CacheBuilder.Create<string, string>().MaximumSize(8);
+        var builder = CacheBuilder.Create<string, string>(8);
         var clock = new FakeTimeProvider();
         if (providerFirst)
         {
@@ -111,7 +111,7 @@ public sealed class CoarseExpirationTests
             CreateEngine(clock, coarse),
             static (_, _) => throw new InvalidOperationException("Unexpected load.")
         );
-        cache.Set("key", "value");
+        cache.Put("key", "value");
         clock.Advance(Duration);
         cache.TryGet("key", out _).Should().BeTrue();
         cache.TryGetTask("key", out _).Should().BeFalse();
@@ -189,7 +189,7 @@ public sealed class CoarseExpirationTests
             CreateEngine(clock, coarse),
             static (_, _) => Task.FromResult("refreshed")
         );
-        cache.Set("key", "old");
+        cache.Put("key", "old");
         clock.Advance(TimeSpan.FromSeconds(3));
         (await cache.RefreshAsync("key")).Should().Be("refreshed");
         cache.Policy.ExpireAfterWrite!.AgeOf("key").Should().Be(TimeSpan.Zero);
@@ -238,14 +238,12 @@ public sealed class CoarseExpirationTests
     public void SharedTickerStaysMonotonicAndContinuesAfterOneCacheIsDisposed()
     {
         using ICache<int, string> first = CacheBuilder
-            .Create<int, string>()
-            .MaximumSize(4)
+            .Create<int, string>(4)
             .ExpireAfterWrite(TimeSpan.FromDays(1))
             .EnableCoarseExpirationChecks()
             .Build();
         using ICache<int, string> second = CacheBuilder
-            .Create<int, string>()
-            .MaximumSize(4)
+            .Create<int, string>(4)
             .TimeProvider(TimeProvider.System)
             .ExpireAfterWrite(TimeSpan.FromDays(1))
             .EnableCoarseExpirationChecks()

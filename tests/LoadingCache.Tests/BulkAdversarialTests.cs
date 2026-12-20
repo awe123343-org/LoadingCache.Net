@@ -14,7 +14,7 @@ public sealed class BulkAdversarialTests
         await using IAsyncLoadingCache<int, int> cache = CreateBuilder().BuildAsyncLoading(loader);
         Task<IReadOnlyDictionary<int, int>> pending = cache.GetAllAsync([1, 2]).AsTask();
         await loader.Started.Task.WaitAsync(TestTimeout);
-        cache.Set(1, 101);
+        cache.Put(1, 101);
         loader.Release.TrySetResult(new Dictionary<int, int> { [1] = 10, [2] = 20 });
         IReadOnlyDictionary<int, int> result = await pending.WaitAsync(TestTimeout);
         result[1].Should().Be(10, "the existing waiter may observe its original flight");
@@ -48,7 +48,7 @@ public sealed class BulkAdversarialTests
         Task<IReadOnlyDictionary<int, int>> pending = cache.GetAllAsync([1, 2]).AsTask();
         await loader.Started.Task.WaitAsync(TestTimeout);
         cache.Clear();
-        cache.Set(1, 101);
+        cache.Put(1, 101);
         loader.Release.TrySetResult(new Dictionary<int, int> { [1] = 10, [2] = 20 });
         IReadOnlyDictionary<int, int> result = await pending.WaitAsync(TestTimeout);
         result[1].Should().Be(10, "the original waiter may observe its old epoch");
@@ -84,7 +84,7 @@ public sealed class BulkAdversarialTests
         await using IAsyncLoadingCache<int, int> cache = CreateBuilder().BuildAsyncLoading(loader);
         Task<IReadOnlyDictionary<int, int>> pending = cache.GetAllAsync([1, 2]).AsTask();
         await loader.Started.Task.WaitAsync(TestTimeout);
-        cache.Set(77, 770);
+        cache.Put(77, 770);
         loader.Release.TrySetResult(
             new Dictionary<int, int>
             {
@@ -128,7 +128,7 @@ public sealed class BulkAdversarialTests
         await using IAsyncLoadingCache<int, int> cache = CreateBuilder().BuildAsyncLoading(loader);
         Task<IReadOnlyDictionary<int, int>> pending = cache.GetAllAsync([1, 2]).AsTask();
         await loader.Started.Task.WaitAsync(TestTimeout);
-        cache.Set(99, 991);
+        cache.Put(99, 991);
         cache.Invalidate(99).Should().BeTrue();
         loader.Release.TrySetResult(
             new Dictionary<int, int>
@@ -147,8 +147,7 @@ public sealed class BulkAdversarialTests
     {
         var loader = new MultiPhaseBulkLoader();
         await using IAsyncLoadingCache<int, int> cache = CacheBuilder
-            .Create<int, int>()
-            .MaximumSize(2048)
+            .Create<int, int>(2048)
             .MaxConcurrentLoads(2)
             .MaxPendingLoadKeys(4)
             .MaximumBulkKeys(4)
@@ -157,7 +156,7 @@ public sealed class BulkAdversarialTests
         await loader.FirstStarted.Task.WaitAsync(TestTimeout);
         for (int index = 0; index <= 1024; index++)
         {
-            cache.Set(1_000 + index, index);
+            cache.Put(1_000 + index, index);
         }
 
         Task<IReadOnlyDictionary<int, int>> second = cache.GetAllAsync([3, 4]).AsTask();
@@ -186,7 +185,7 @@ public sealed class BulkAdversarialTests
         );
         await first.WaitAsync(TestTimeout);
         cache.TryGet(98, out _).Should().BeFalse("the pre-rotation bulk must fail closed");
-        Func<CacheStatistics> readStatistics = cache.GetStatistics;
+        Func<CacheStatistics> readStatistics = () => cache.Statistics;
         SpinWait
             .SpinUntil(() => readStatistics().InFlightLoads == 0, TestTimeout)
             .Should()
@@ -211,8 +210,7 @@ public sealed class BulkAdversarialTests
     {
         var loader = new MultiPhaseBulkLoader();
         CacheBuilder<int, int> builder = CacheBuilder
-            .Create<int, int>()
-            .MaximumSize(32)
+            .Create<int, int>(32)
             .MaxConcurrentLoads(2)
             .MaxPendingLoadKeys(4)
             .MaximumBulkKeys(4);
@@ -225,7 +223,7 @@ public sealed class BulkAdversarialTests
         Task<IReadOnlyDictionary<int, int>> pending = cache.GetAllAsync([1, 2]).AsTask();
         await loader.FirstStarted.Task.WaitAsync(TestTimeout);
         engine.SetBulkMutationSequenceForTesting(long.MaxValue);
-        cache.Set(77, 770);
+        cache.Put(77, 770);
         loader.FirstRelease.TrySetResult(
             new Dictionary<int, int>
             {
@@ -246,8 +244,7 @@ public sealed class BulkAdversarialTests
     {
         var loader = new StringGatedBulkLoader();
         await using IAsyncLoadingCache<string, int> cache = CacheBuilder
-            .Create<string, int>()
-            .MaximumSize(32)
+            .Create<string, int>(32)
             .MaxConcurrentLoads(1)
             .MaxPendingLoadKeys(4)
             .MaximumBulkKeys(4)
@@ -273,8 +270,7 @@ public sealed class BulkAdversarialTests
     {
         var loader = new WeakKeyGatedBulkLoader();
         await using IAsyncLoadingCache<WeakBulkKey, int> cache = CacheBuilder
-            .Create<WeakBulkKey, int>()
-            .MaximumSize(32)
+            .Create<WeakBulkKey, int>(32)
             .MaxConcurrentLoads(1)
             .MaxPendingLoadKeys(2)
             .MaximumBulkKeys(2)
@@ -312,7 +308,7 @@ public sealed class BulkAdversarialTests
             clock.Advance(TimeSpan.FromSeconds(1));
             Func<Task> waitFirst = async () => await first.WaitAsync(TestTimeout);
             await waitFirst.Should().ThrowExactlyAsync<TimeoutException>();
-            cache.GetStatistics().InFlightLoads.Should().Be(1);
+            cache.Statistics.InFlightLoads.Should().Be(1);
             Func<Task> rejected = cache.Awaiting(static current =>
                 current.GetAllAsync([3, 4]).AsTask()
             );
@@ -327,7 +323,7 @@ public sealed class BulkAdversarialTests
                 }
             );
             await loader.Finished.Task.WaitAsync(TestTimeout);
-            Func<CacheStatistics> readStatistics = cache.GetStatistics;
+            Func<CacheStatistics> readStatistics = () => cache.Statistics;
             SpinWait
                 .SpinUntil(() => readStatistics().InFlightLoads == 0, TestTimeout)
                 .Should()
@@ -441,8 +437,7 @@ public sealed class BulkAdversarialTests
             [2] = null!,
         });
         await using IAsyncLoadingCache<int, string> cache = CacheBuilder
-            .Create<int, string>()
-            .MaximumSize(32)
+            .Create<int, string>(32)
             .MaxConcurrentLoads(4)
             .MaxPendingLoadKeys(8)
             .MaximumBulkKeys(4)
@@ -480,8 +475,7 @@ public sealed class BulkAdversarialTests
 
     private static CacheBuilder<int, int> CreateBuilder() =>
         CacheBuilder
-            .Create<int, int>()
-            .MaximumSize(32)
+            .Create<int, int>(32)
             .MaxConcurrentLoads(4)
             .MaxPendingLoadKeys(8)
             .MaximumBulkKeys(4);

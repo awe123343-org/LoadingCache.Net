@@ -15,7 +15,7 @@ public sealed class PolicyTests
         WindowTinyLfuPolicy<int> policy = new(capacity, seed: 7, maximumCount: capacity);
         for (int i = 0; i < capacity * 4; i++)
         {
-            PolicyNode<int> node = new(i, 1, Hash(i));
+            PolicyNode<int>.Standalone node = new(i, 1, Hash(i));
             policy.Add(node);
         }
 
@@ -30,7 +30,7 @@ public sealed class PolicyTests
     [Test]
     public void NegativeWeightIsRejectedBeforeNodeCanEnterPolicy()
     {
-        Action action = () => _ = new PolicyNode<string>("negative", -1, 1);
+        Action action = () => _ = new PolicyNode<string>.Standalone("negative", -1, 1);
         action.Should().Throw<ArgumentOutOfRangeException>();
     }
 
@@ -38,7 +38,7 @@ public sealed class PolicyTests
     public void NegativeWeightUpdateIsRejectedWithoutMutatingTheResident()
     {
         WindowTinyLfuPolicy<int> policy = new(4, seed: 5);
-        PolicyNode<int> node = new(1, 1, Hash(1));
+        PolicyNode<int>.Standalone node = new(1, 1, Hash(1));
         policy.Add(node);
         Action action = () => policy.UpdateWeight(node, -1);
         action.Should().Throw<ArgumentOutOfRangeException>();
@@ -51,8 +51,8 @@ public sealed class PolicyTests
     public void ZeroWeightDoesNotImplicitlyConsumeWeightCapacity()
     {
         WindowTinyLfuPolicy<string> policy = new(1, seed: 11);
-        PolicyNode<string> first = new("first", 0, 1);
-        PolicyNode<string> second = new("second", 0, 2);
+        PolicyNode<string>.Standalone first = new("first", 0, 1);
+        PolicyNode<string>.Standalone second = new("second", 0, 2);
         policy.Add(first);
         policy.Add(second);
         policy.WeightedSize.Should().Be(0);
@@ -69,7 +69,7 @@ public sealed class PolicyTests
     public void OversizedWeightIsReturnedAsExactRejectedNode()
     {
         WindowTinyLfuPolicy<int> policy = new(3, seed: 13);
-        PolicyNode<int> node = new(7, 4, Hash(7));
+        PolicyNode<int>.Standalone node = new(7, 4, Hash(7));
         IReadOnlyList<PolicyNode<int>> evicted = policy.Add(node);
         evicted.Should().ContainSingle().Which.Should().BeSameAs(node);
         node.IsAlive.Should().BeFalse();
@@ -82,8 +82,8 @@ public sealed class PolicyTests
     public void LongMaximumDoesNotOverflowWeightedAccounting()
     {
         WindowTinyLfuPolicy<int> policy = new(long.MaxValue, seed: 17);
-        PolicyNode<int> maximum = new(1, long.MaxValue, Hash(1));
-        PolicyNode<int> overflow = new(2, 1, Hash(2));
+        PolicyNode<int>.Standalone maximum = new(1, long.MaxValue, Hash(1));
+        PolicyNode<int>.Standalone overflow = new(2, 1, Hash(2));
         policy.Add(maximum);
         for (int i = 0; i < 15; i++)
         {
@@ -102,8 +102,8 @@ public sealed class PolicyTests
     public void WeightIncreaseNearLongMaximumEvictsAnExistingNodeBeforeAccounting()
     {
         WindowTinyLfuPolicy<int> policy = new(long.MaxValue, seed: 79);
-        PolicyNode<int> existing = new(1, long.MaxValue - 1, Hash(1));
-        PolicyNode<int> changing = new(2, 1, Hash(2));
+        PolicyNode<int>.Standalone existing = new(1, long.MaxValue - 1, Hash(1));
+        PolicyNode<int>.Standalone changing = new(2, 1, Hash(2));
         policy.Add(existing);
         policy.Add(changing);
         for (int i = 0; i < 3; i++)
@@ -123,8 +123,8 @@ public sealed class PolicyTests
     {
         WindowTinyLfuPolicy<int> policy = new(long.MaxValue, seed: 83);
         const long weight = long.MaxValue / 2 + 1;
-        PolicyNode<int> hot = new(1, weight, Hash(1));
-        PolicyNode<int> cold = new(2, weight, Hash(2));
+        PolicyNode<int>.Standalone hot = new(1, weight, Hash(1));
+        PolicyNode<int>.Standalone cold = new(2, weight, Hash(2));
         policy.Add(hot);
         for (int i = 0; i < 15; i++)
         {
@@ -141,8 +141,8 @@ public sealed class PolicyTests
     public void ColdTieRejectsCandidateAndKeepsExistingVictim()
     {
         WindowTinyLfuPolicy<int> policy = new(1, seed: 19);
-        PolicyNode<int> victim = new(1, 1, Hash(1));
-        PolicyNode<int> candidate = new(2, 1, Hash(2));
+        PolicyNode<int>.Standalone victim = new(1, 1, Hash(1));
+        PolicyNode<int>.Standalone candidate = new(2, 1, Hash(2));
         policy.Add(victim);
         IReadOnlyList<PolicyNode<int>> evicted = policy.Add(candidate);
         evicted.Should().ContainSingle().Which.Should().BeSameAs(victim);
@@ -155,8 +155,8 @@ public sealed class PolicyTests
     public void ColdFillClearsCandidateBeforeLaterHotVictimAdmission()
     {
         WindowTinyLfuPolicy<int> policy = new(2, seed: 53);
-        PolicyNode<int> hotVictim = new(1, 1, Hash(1));
-        PolicyNode<int> admitted = new(2, 1, Hash(2));
+        PolicyNode<int>.Standalone hotVictim = new(1, 1, Hash(1));
+        PolicyNode<int>.Standalone admitted = new(2, 1, Hash(2));
         policy.Add(hotVictim);
         policy.Add(admitted);
         hotVictim.Queue.Should().Be(PolicyQueue.Probation);
@@ -164,7 +164,7 @@ public sealed class PolicyTests
         policy.RecordAccess(hotVictim).Should().BeTrue();
         hotVictim.Queue.Should().Be(PolicyQueue.Probation);
         hotVictim.IsCandidate.Should().BeFalse();
-        PolicyNode<int> candidate = new(3, 1, Hash(3));
+        PolicyNode<int>.Standalone candidate = new(3, 1, Hash(3));
         IReadOnlyList<PolicyNode<int>> evicted = policy.Add(candidate);
         evicted.Should().ContainSingle().Which.Should().BeSameAs(admitted);
         hotVictim.IsAlive.Should().BeTrue();
@@ -176,9 +176,9 @@ public sealed class PolicyTests
     public void HotCandidateCanDisplaceColdVictim()
     {
         WindowTinyLfuPolicy<int> policy = new(3, seed: 23);
-        PolicyNode<int> coldVictim = new(1, 1, Hash(1));
-        PolicyNode<int> middle = new(2, 1, Hash(2));
-        PolicyNode<int> hotCandidate = new(3, 1, Hash(3));
+        PolicyNode<int>.Standalone coldVictim = new(1, 1, Hash(1));
+        PolicyNode<int>.Standalone middle = new(2, 1, Hash(2));
+        PolicyNode<int>.Standalone hotCandidate = new(3, 1, Hash(3));
         policy.Add(coldVictim);
         policy.Add(middle);
         policy.Add(hotCandidate);
@@ -187,7 +187,7 @@ public sealed class PolicyTests
             policy.RecordAccess(hotCandidate);
         }
 
-        PolicyNode<int> trigger = new(4, 1, Hash(4));
+        PolicyNode<int>.Standalone trigger = new(4, 1, Hash(4));
         policy.Add(trigger);
         coldVictim.IsAlive.Should().BeFalse();
         hotCandidate.IsAlive.Should().BeTrue();
@@ -198,8 +198,8 @@ public sealed class PolicyTests
     public void ProbationAccessPromotesAndProtectedOverflowDemotesOldest()
     {
         WindowTinyLfuPolicy<int> policy = new(10, seed: 29);
-        PolicyNode<int> first = new(1, 1, Hash(1));
-        PolicyNode<int> second = new(2, 1, Hash(2));
+        PolicyNode<int>.Standalone first = new(1, 1, Hash(1));
+        PolicyNode<int>.Standalone second = new(2, 1, Hash(2));
         policy.Add(first);
         policy.Add(second);
         first.Queue.Should().Be(PolicyQueue.Probation);
@@ -213,8 +213,8 @@ public sealed class PolicyTests
     public void RemovingStaleNodeDoesNotAffectAnotherGeneration()
     {
         WindowTinyLfuPolicy<int> policy = new(4, seed: 31);
-        PolicyNode<int> oldNode = new(1, 1, Hash(1));
-        PolicyNode<int> currentNode = new(2, 1, Hash(2));
+        PolicyNode<int>.Standalone oldNode = new(1, 1, Hash(1));
+        PolicyNode<int>.Standalone currentNode = new(2, 1, Hash(2));
         policy.Add(oldNode);
         policy.Remove(oldNode).Should().ContainSingle().Which.Should().BeSameAs(oldNode);
         policy.Add(currentNode);
@@ -232,7 +232,7 @@ public sealed class PolicyTests
         List<PolicyNode<int>> nodes = [];
         for (int i = 0; i < 16; i++)
         {
-            PolicyNode<int> node = new(i, 1, Hash(i));
+            PolicyNode<int>.Standalone node = new(i, 1, Hash(i));
             nodes.Add(node);
             policy.Add(node);
         }
@@ -249,7 +249,7 @@ public sealed class PolicyTests
     public void AdaptiveSamplingUsesMinimumProgressForTinyPolicy()
     {
         WindowTinyLfuPolicy<int> policy = new(3, seed: 41);
-        PolicyNode<int> node = new(1, 1, Hash(1));
+        PolicyNode<int>.Standalone node = new(1, 1, Hash(1));
         policy.Add(node);
         long sampleSize = policy.SketchSampleSize;
         for (long i = 0; i < sampleSize; i++)
@@ -261,6 +261,97 @@ public sealed class PolicyTests
         Math.Abs(policy.StepSize).Should().BeGreaterThanOrEqualTo(1);
         policy.WindowMaximum.Should().BeInRange(1, policy.Maximum);
         policy.ProtectedMaximum.Should().BeLessThanOrEqualTo(policy.MainMaximum);
+    }
+
+    [Test]
+    [Arguments(513)]
+    [Arguments(1024)]
+    [Arguments(4096)]
+    public void ARecentWorkingSetCanKeepItsWindowUntilTheDemandMovesToMain(int capacity)
+    {
+        var policy = new WindowTinyLfuPolicy<int>(
+            capacity,
+            seed: 59,
+            maximumCount: capacity,
+            unitWeight: true
+        );
+        var nodes = AddNodes(policy, capacity);
+        long initial = policy.WindowMaximum;
+        long sample = policy.SketchSampleSize;
+        for (long i = policy.MissesInSample; i < sample; i++)
+        {
+            int recent = 1 + (int)(i % (initial / 2));
+            policy.RecordAccess(nodes[^recent]);
+        }
+
+        policy.Maintain();
+        policy.WindowMaximum.Should().BeGreaterThan(initial);
+        // A lower hit rate on main reverses the probe. A second sample
+        // can reclaim the rest of the window except for its last slot.
+        for (int pass = 0; pass < 2; pass++)
+        {
+            for (long i = 0; i < sample / 2; i++)
+                policy.RecordAccess(nodes[capacity / 2]);
+            for (long i = sample / 2; i < sample; i++)
+                policy.RecordMiss(Hash((int)i));
+            policy.Maintain();
+        }
+        policy.WindowMaximum.Should().Be(1);
+        policy.AssertInvariants();
+    }
+
+    [Test]
+    [Arguments(4, true)]
+    [Arguments(100, false)]
+    public void AnOversizedContractionUsesTheHitsEarnedPerUnitOfCapacity(int interval, bool expand)
+    {
+        const int capacity = 1024;
+        var policy = new WindowTinyLfuPolicy<int>(
+            capacity,
+            seed: 71,
+            maximumCount: capacity,
+            unitWeight: true
+        );
+        var nodes = AddNodes(policy, capacity);
+        long initial = policy.WindowMaximum;
+        // A quarter of hits easily covers the 11 + 64 units an expansion
+        // would use. A one-percent share leaves the capacity to main.
+        for (long i = policy.MissesInSample; i < policy.SketchSampleSize; i++)
+            policy.RecordAccess(i % interval == 0 ? nodes[^1] : nodes[capacity / 2]);
+        policy.Maintain();
+        policy.WindowMaximum.Should().Be(expand ? initial + 64 : 1);
+        policy.AssertInvariants();
+    }
+
+    [Test]
+    public void ZeroWeightWindowHitsCannotClaimAWeightReservation()
+    {
+        var policy = new WindowTinyLfuPolicy<int>(1024, seed: 19, maximumCount: 1024);
+        AddNodes(policy, 1023);
+        var free = new PolicyNode<int>.Standalone(-1, 0, Hash(-1));
+        policy.Add(free);
+        for (long i = policy.MissesInSample; i < policy.SketchSampleSize; i++)
+            policy.RecordAccess(free);
+
+        policy.Maintain();
+        policy.WindowMaximum.Should().Be(1);
+        policy.AssertInvariants();
+    }
+
+    [Test]
+    public void ResizingClearsTheWindowEvidenceOfThePreviousSample()
+    {
+        var policy = new WindowTinyLfuPolicy<int>(1024, seed: 71);
+        var nodes = AddNodes(policy, 1024);
+        for (int i = 0; i < 8192; i++)
+            policy.RecordAccess(nodes[^1]);
+
+        policy.SetMaximum(1200);
+        for (long i = 0; i < policy.SketchSampleSize; i++)
+            policy.RecordAccess(nodes[0]);
+        policy.Maintain();
+        policy.WindowMaximum.Should().Be(1);
+        policy.AssertInvariants();
     }
 
     [Test]
@@ -373,7 +464,7 @@ public sealed class PolicyTests
         WindowTinyLfuPolicy<int> policy = new(10, seed: 47);
         for (int i = 0; i < 5; i++)
         {
-            policy.Add(new PolicyNode<int>(i, 0, Hash(i)));
+            policy.Add(new PolicyNode<int>.Standalone(i, 0, Hash(i)));
         }
 
         IReadOnlyList<PolicyNode<int>> evicted = policy.SetMaximumCount(2);
@@ -392,8 +483,8 @@ public sealed class PolicyTests
         for (int i = 0; i < 32; i++)
         {
             long weight = i % 4 == 0 ? 2 : 1;
-            PolicyNode<int> firstNode = new(i, weight, Hash(i));
-            PolicyNode<int> secondNode = new(i, weight, Hash(i));
+            PolicyNode<int>.Standalone firstNode = new(i, weight, Hash(i));
+            PolicyNode<int>.Standalone secondNode = new(i, weight, Hash(i));
             RemoveMapped(firstLive, first.Add(firstNode));
             RemoveMapped(secondLive, second.Add(secondNode));
             if (firstNode.IsAlive)
@@ -430,11 +521,11 @@ public sealed class PolicyTests
         policy.Remove(nodes[4]);
         policy.SetMaximum(6);
         policy.SetMaximumCount(4);
-        PolicyNode<int> added = new(99, 1, Hash(99));
+        PolicyNode<int>.Standalone added = new(99, 1, Hash(99));
         policy.Add(added);
         int aliveCount = 0;
         long weightedSize = 0;
-        foreach (PolicyNode<int> node in nodes)
+        foreach (PolicyNode<int>.Standalone node in nodes)
         {
             if (node.IsAlive)
             {
@@ -450,12 +541,10 @@ public sealed class PolicyTests
                 node.Next.Should().BeNull();
                 node.PositivePrevious.Should().BeNull();
                 node.PositiveNext.Should().BeNull();
-                node.EligiblePrevious.Should().BeNull();
-                node.EligibleNext.Should().BeNull();
+                node.SelectionPrevious.Should().BeNull();
+                node.SelectionNext.Should().BeNull();
                 node.EligiblePositivePrevious.Should().BeNull();
                 node.EligiblePositiveNext.Should().BeNull();
-                node.CandidatePrevious.Should().BeNull();
-                node.CandidateNext.Should().BeNull();
             }
         }
 
@@ -465,18 +554,16 @@ public sealed class PolicyTests
         weightedSize.Should().Be(policy.WeightedSize - externalWeight);
     }
 
-    private static void AssertLinks(PolicyNode<int> node)
+    private static void AssertLinks(PolicyNode<int>.Standalone node)
     {
         node.Previous?.Next.Should().BeSameAs(node);
         node.Next?.Previous.Should().BeSameAs(node);
         node.PositivePrevious?.PositiveNext.Should().BeSameAs(node);
         node.PositiveNext?.PositivePrevious.Should().BeSameAs(node);
-        node.EligiblePrevious?.EligibleNext.Should().BeSameAs(node);
-        node.EligibleNext?.EligiblePrevious.Should().BeSameAs(node);
+        node.SelectionPrevious?.SelectionNext.Should().BeSameAs(node);
+        node.SelectionNext?.SelectionPrevious.Should().BeSameAs(node);
         node.EligiblePositivePrevious?.EligiblePositiveNext.Should().BeSameAs(node);
         node.EligiblePositiveNext?.EligiblePositivePrevious.Should().BeSameAs(node);
-        node.CandidatePrevious?.CandidateNext.Should().BeSameAs(node);
-        node.CandidateNext?.CandidatePrevious.Should().BeSameAs(node);
     }
 
     private static List<PolicyNode<int>> AddNodes(WindowTinyLfuPolicy<int> policy, int count)
@@ -484,7 +571,7 @@ public sealed class PolicyTests
         List<PolicyNode<int>> nodes = new(count);
         for (int i = 0; i < count; i++)
         {
-            PolicyNode<int> node = new(i, 1, Hash(i));
+            PolicyNode<int>.Standalone node = new(i, 1, Hash(i));
             policy.Add(node);
             nodes.Add(node);
         }

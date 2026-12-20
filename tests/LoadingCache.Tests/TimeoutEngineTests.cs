@@ -1,6 +1,5 @@
 using FluentAssertions;
 using FluentAssertions.Execution;
-using LoadingCache.Maintenance;
 using Microsoft.Extensions.Time.Testing;
 
 namespace LoadingCache.Tests;
@@ -30,8 +29,7 @@ public sealed class TimeoutEngineTests
             }
         );
         await using IAsyncLoadingCache<int, string> cache = CacheBuilder
-            .Create<int, string>()
-            .MaximumSize(4)
+            .Create<int, string>(4)
             .MaxConcurrentLoads(1)
             .LoadTimeout(TimeSpan.FromSeconds(1))
             .RecordStatistics()
@@ -41,8 +39,8 @@ public sealed class TimeoutEngineTests
         await entered.Task.WaitAsync(Watchdog);
         clock.Advance(TimeSpan.FromSeconds(1));
         await FluentActions.Awaiting(() => first).Should().ThrowExactlyAsync<TimeoutException>();
-        cache.GetStatistics().InFlightLoads.Should().Be(1);
-        cache.GetStatistics().LoadTimeouts.Should().Be(1);
+        cache.Statistics.InFlightLoads.Should().Be(1);
+        cache.Statistics.LoadTimeouts.Should().Be(1);
         Exception? rejection = null;
         try
         {
@@ -55,7 +53,7 @@ public sealed class TimeoutEngineTests
 
         rejection.Should().BeOfType<CacheLoadRejectedException>();
         releaseLate.SetResult("late");
-        await Eventually(() => cache.GetStatistics().InFlightLoads == 0);
+        await Eventually(() => cache.Statistics.InFlightLoads == 0);
         cache.TryGet(1, out _).Should().BeFalse();
         (await cache.GetAsync(1)).Should().Be("fresh");
         Volatile.Read(ref loads.Value).Should().Be(2);
@@ -83,8 +81,7 @@ public sealed class TimeoutEngineTests
             }
         );
         await using IAsyncLoadingCache<int, string> cache = CacheBuilder
-            .Create<int, string>()
-            .MaximumSize(4)
+            .Create<int, string>(4)
             .MaxConcurrentLoads(1)
             .RefreshAfterWrite(TimeSpan.FromSeconds(1))
             .LoadTimeout(TimeSpan.FromSeconds(1))
@@ -109,7 +106,7 @@ public sealed class TimeoutEngineTests
 
         rejection.Should().BeOfType<CacheLoadRejectedException>();
         releaseLate.SetResult("late");
-        await Eventually(() => cache.GetStatistics().InFlightLoads == 0);
+        await Eventually(() => cache.Statistics.InFlightLoads == 0);
         (await cache.RefreshAsync(1).AsTask().WaitAsync(Watchdog)).Should().Be("new");
         Volatile.Read(ref reloads.Value).Should().Be(2);
     }
@@ -128,8 +125,7 @@ public sealed class TimeoutEngineTests
             }
         );
         await using IAsyncLoadingCache<int, string> cache = CacheBuilder
-            .Create<int, string>()
-            .MaximumSize(4)
+            .Create<int, string>(4)
             .MaxConcurrentLoads(2)
             .LoadTimeout(TimeSpan.FromSeconds(10))
             .TimeProvider(clock)
@@ -153,7 +149,7 @@ public sealed class TimeoutEngineTests
         var reloadEntered = NewSignal();
         var releaseReload = NewSignal<string>();
         var reloads = new System.Runtime.CompilerServices.StrongBox<int>();
-        var policy = new ThrowingPublishPolicy();
+        int fail = 0;
         var engine = new CacheEngine<int, string>(
             new CacheEngineOptions<int, string>
             {
@@ -161,7 +157,14 @@ public sealed class TimeoutEngineTests
                 MaxConcurrentLoads = 2,
                 RefreshAfterWrite = automaticRefresh ? TimeSpan.FromSeconds(1) : null,
                 TimeProvider = clock,
-                Policy = policy,
+                TestHooks = new LoadingCacheTestHooks
+                {
+                    BeforeEntryPublicationCommit = _ =>
+                    {
+                        if (Interlocked.Exchange(ref fail, 0) != 0)
+                            throw new ControlledRefreshFailureException();
+                    },
+                },
             }
         );
         await using var cache = new AsyncLoadingCache<int, string>(
@@ -183,7 +186,7 @@ public sealed class TimeoutEngineTests
         clock.Advance(TimeSpan.FromSeconds(1));
         Task<string> failedRefresh = cache.RefreshAsync(1).AsTask();
         await reloadEntered.Task.WaitAsync(Watchdog);
-        policy.ThrowNextPublish();
+        Volatile.Write(ref fail, 1);
         releaseReload.SetResult("new");
         await FluentActions
             .Awaiting(() => failedRefresh)
@@ -212,8 +215,7 @@ public sealed class TimeoutEngineTests
         var releaseReload = NewSignal<string>();
         int reloads = 0;
         await using var cache = CacheBuilder
-            .Create<int, string>()
-            .MaximumSize(4)
+            .Create<int, string>(4)
             .MaxConcurrentLoads(2)
             .RefreshAfterWrite(TimeSpan.FromSeconds(1))
             .TimeProvider(clock)
@@ -390,40 +392,6 @@ public sealed class TimeoutEngineTests
         new(TaskCreationOptions.RunContinuationsAsynchronously);
 
     private sealed class ControlledRefreshFailureException : Exception;
-
-    private sealed class ThrowingPublishPolicy : ICacheEnginePolicy
-    {
-        private int _throwNext;
-        public long Maximum { get; private set; } = 4;
-        public long WeightedSize => 0;
-        public int ResidentCount => 0;
-
-        public void SetMaximum(long maximum, bool weighted) => Maximum = maximum;
-
-        public IReadOnlyList<object> Snapshot(bool hottest, int limit) => [];
-
-        internal void ThrowNextPublish() => Volatile.Write(ref _throwNext, 1);
-
-        public void OnAccess(object? entryToken) { }
-
-        public void OnPublish(object? entryToken, long weight)
-        {
-            if (Interlocked.Exchange(ref _throwNext, 0) != 0)
-            {
-                throw new ControlledRefreshFailureException();
-            }
-        }
-
-        public void OnRemove(object? entryToken) { }
-
-        public void Clear() { }
-
-        public bool CleanUp() => false;
-
-        public ReadBufferStatistics GetReadBufferStatistics() => default;
-
-        public void Dispose() { }
-    }
 
     private sealed class FixedRefreshExpiry : IExpiry<int, string>
     {

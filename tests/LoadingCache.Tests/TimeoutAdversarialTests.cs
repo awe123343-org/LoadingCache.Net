@@ -18,8 +18,7 @@ public sealed class TimeoutAdversarialTests
         var backend = Signal<string>();
         var callbackCount = new System.Runtime.CompilerServices.StrongBox<int>();
         await using IAsyncLoadingCache<int, string> cache = CacheBuilder
-            .Create<int, string>()
-            .MaximumSize(4)
+            .Create<int, string>(4)
             .MaxConcurrentLoads(1)
             .LoadTimeout(TimeSpan.FromSeconds(1))
             .TimeProvider(clock)
@@ -36,7 +35,7 @@ public sealed class TimeoutAdversarialTests
                 .ThrowExactlyAsync<TimeoutException>();
             await cancellationEntered.Task.WaitAsync(Watchdog);
             backend.TrySetResult("late");
-            Func<CacheStatistics> readStatistics = cache.GetStatistics;
+            Func<CacheStatistics> readStatistics = () => cache.Statistics;
             SpinWait
                 .SpinUntil(() => readStatistics().InFlightLoads == 0, Watchdog)
                 .Should()
@@ -82,8 +81,7 @@ public sealed class TimeoutAdversarialTests
     {
         var clock = new ImmediateFireTimeProvider();
         await using IAsyncLoadingCache<int, string> cache = CacheBuilder
-            .Create<int, string>()
-            .MaximumSize(4)
+            .Create<int, string>(4)
             .MaxConcurrentLoads(1)
             .LoadTimeout(TimeSpan.FromSeconds(1))
             .TimeProvider(clock)
@@ -91,7 +89,7 @@ public sealed class TimeoutAdversarialTests
         Task<string> first = cache.GetAsync(1).AsTask();
         await WaitForCompletion(first);
         await FluentActions.Awaiting(() => first).Should().ThrowExactlyAsync<TimeoutException>();
-        cache.GetStatistics().InFlightLoads.Should().Be(0);
+        cache.Statistics.InFlightLoads.Should().Be(0);
         (await cache.GetAsync(2).AsTask().WaitAsync(Watchdog)).Should().Be("value");
     }
 
@@ -112,8 +110,7 @@ public sealed class TimeoutAdversarialTests
             },
         };
         var builder = CacheBuilder
-            .Create<int, string>()
-            .MaximumSize(4)
+            .Create<int, string>(4)
             .MaxConcurrentLoads(2)
             .ExpireAfterWrite(TimeSpan.FromMinutes(1))
             .TimeProvider(clock);
@@ -140,8 +137,7 @@ public sealed class TimeoutAdversarialTests
         var loaderEntered = Signal();
         var releaseLoader = Signal<string>();
         IAsyncLoadingCache<int, string> cache = CacheBuilder
-            .Create<int, string>()
-            .MaximumSize(4)
+            .Create<int, string>(4)
             .MaxConcurrentLoads(1)
             .LoadTimeout(TimeSpan.FromHours(1))
             .TimeProvider(timeProvider)

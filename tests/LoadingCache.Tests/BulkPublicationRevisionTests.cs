@@ -44,8 +44,8 @@ public sealed class BulkPublicationRevisionTests
             static _ => throw new InvalidOperationException("Unexpected single load."),
             bulkLoader: static _ => new Dictionary<int, string> { [1] = "bulk-1", [2] = "bulk-2" }
         );
-        // The failing entry has already cleared Flight but has not published
-        // IsReady. An earlier key may be ready and a later key still pending.
+        // The failing entry still exposes its pending flight. An earlier
+        // key can be ready while a later key is still untouched.
         cache
             .Invoking(static current => current.GetAll([1, 2]))
             .Should()

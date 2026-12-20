@@ -328,7 +328,13 @@ internal sealed class PolicySimulator
 
     internal PolicySimulator(int capacity, int seed, bool adaptive)
     {
-        _policy = new WindowTinyLfuPolicy<int>(capacity, unchecked((uint)seed), adaptive, capacity);
+        _policy = new WindowTinyLfuPolicy<int>(
+            capacity,
+            unchecked((uint)seed),
+            adaptive,
+            capacity,
+            unitWeight: true
+        );
     }
 
     internal SimulationResult Run(int[] trace, string policyName)
@@ -351,7 +357,7 @@ internal sealed class PolicySimulator
                 continue;
             }
 
-            PolicyNode<int> node = new(key, 1, Hash(key));
+            var node = new PolicyNode<int>.Standalone(key, 1, Hash(key));
             IReadOnlyList<PolicyNode<int>> evicted = _policy.Add(node);
             RemoveEvicted(evicted);
             if (node.IsAlive)

@@ -29,11 +29,34 @@ Initially `W=ceil(M/100)`, `P=floor(4*(M-W)/5)` and probation receives the remai
 rate = hits / (double)(hits + misses)
 delta = rate - previousRate
 amount = delta >= 0 ? step : -step
+if M > 512 and W > 1 and -amount >= W - 1 and windowHits > hits * ((W - amount) / M):
+    amount = -amount
 adjustment = truncateTowardZero(amount)
 step = abs(delta) >= 0.05 ? copySign(B, amount) : D * amount
 previousRate = rate
-hits = misses = 0
+hits = misses = windowHits = 0
 ```
+
+The 0.5 controller records one additional count per sample. Only accepted
+hits on positive-weight window entries increment `windowHits`. All hits
+still count towards the overall rate. Reset all three counts together,
+including on resize and during sketch initialization.
+
+The first contraction can move a 65,536-unit cache from a 656-unit window
+to one unit. Before that kind of contraction, compare the share of hits
+served by the current window with the capacity share it would occupy if
+probed in the opposite direction. At this size the opposite probe uses
+4,752 units, about 7.25%. Expand when the current window already earns a
+larger share of hits. Use floating-point division. Equality and no hits
+leave the probe unchanged.
+
+A trial that required a strict majority lost a large fraction of hits on
+two moving regions when the hit share fluctuated around half. Dividing
+by all requests harmed sparse reuse during a scan. The selected rule uses
+only the existing sample, adds no fixed reservation and allows a later
+sample to shrink the window to one. Tiny caches keep their existing
+controller. This is a local algorithm change. See the
+[fixed-input comparison](../benchmarks/redesign-20261219/final.md).
 
 Keep fractional steps; truncate only the integer adjustment. A permanent one-unit minimum would prevent convergence. Long sample counters need checked/saturating arithmetic and reset at the threshold. Insufficient samples do not choose a new direction, but existing residual transfers can progress.
 

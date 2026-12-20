@@ -1,0 +1,389 @@
+using System.Diagnostics.CodeAnalysis;
+using LoadingCache.Diagnostics;
+
+namespace LoadingCache;
+
+internal sealed partial class CacheEngine<TKey, TValue>
+    where TKey : notnull
+    where TValue : notnull
+{
+    internal bool TryGet(TKey key, [MaybeNullWhen(false)] out TValue value)
+    {
+        if (key is null)
+        {
+            throw new ArgumentNullException(nameof(key));
+        }
+        ThrowIfDisposed();
+
+        if (TryReadReady(key, out value))
+        {
+            return true;
+        }
+
+        RecordMiss();
+        value = default;
+        return false;
+    }
+
+    internal ValueTask<TValue> GetAsync(
+        TKey key,
+        Func<TKey, CancellationToken, Task<TValue>> factory,
+        CancellationToken cancellationToken = default
+    ) => GetAsync(key, factory, null, cancellationToken);
+
+    internal ValueTask<TValue> GetAsync(
+        TKey key,
+        Func<TKey, CancellationToken, Task<TValue>> factory,
+        Func<TKey, TValue, CancellationToken, Task<TValue>>? reloadFactory,
+        CancellationToken cancellationToken = default
+    )
+    {
+        if (key is null)
+        {
+            throw new ArgumentNullException(nameof(key));
+        }
+        ArgumentNullException.ThrowIfNull(factory);
+        ThrowIfDisposed();
+        if (cancellationToken.IsCancellationRequested)
+        {
+            return ValueTask.FromCanceled<TValue>(cancellationToken);
+        }
+
+        uint hash = _entries.Hash(key);
+        if (
+            TryReadReady(
+                key,
+                hash,
+                out TValue readyValue,
+                out Entry? readyEntry,
+                out bool refreshEligible
+            )
+        )
+        {
+            if (refreshEligible && reloadFactory is not null)
+            {
+                StartAutomaticRefresh(readyEntry!, reloadFactory);
+            }
+
+            return new ValueTask<TValue>(readyValue!);
+        }
+
+        return GetAsyncMiss(key, hash, factory, reloadFactory, cancellationToken);
+    }
+
+    // Keep the flight, fallback and eviction-scope state off a successful hit's stack.
+    private ValueTask<TValue> GetAsyncMiss(
+        TKey key,
+        uint hash,
+        Func<TKey, CancellationToken, Task<TValue>> factory,
+        Func<TKey, TValue, CancellationToken, Task<TValue>>? reloadFactory,
+        CancellationToken cancellationToken
+    )
+    {
+        if (
+            !TryResolveMiss(key, hash, null, factory, out Flight? flight, out _, out ReadyRead read)
+        )
+            return ValueTask.FromException<TValue>(new CacheLoadRejectedException());
+        if (flight is null)
+        {
+            if (read.RefreshEligible && reloadFactory is not null)
+                StartAutomaticRefresh(read.Entry, reloadFactory);
+            return new ValueTask<TValue>(read.Value);
+        }
+
+        var owner = (AsyncFlight)flight;
+        StartAsyncFlight(owner);
+        return WaitForFlight(owner, key, cancellationToken);
+    }
+
+    internal bool TryGetTask(TKey key, [NotNullWhen(true)] out Task<TValue>? valueTask)
+    {
+        if (key is null)
+        {
+            throw new ArgumentNullException(nameof(key));
+        }
+        ThrowIfDisposed();
+
+        if (_entries.TryGetValue(key, out Entry? entry))
+        {
+            // Only a loading mapping can be unready. PublishReady clears
+            // Flight with release ordering after the ready snapshot. A
+            // lookup that straddles that handoff can use this same entry.
+            if (
+                !Volatile.Read(ref entry.IsReady)
+                && entry.ReadPendingFlight() is { IsRefresh: false } pending
+            )
+            {
+                RecordMiss();
+                valueTask = pending is AsyncFlight flight ? GetBulkTask(flight, key) : null;
+                return valueTask is not null;
+            }
+
+            // The task carries its own immutable value. Never pair a task read here
+            // with a second value read that could belong to a different publication.
+            if (
+                _useAtomicResidentReads
+                && entry.SharedTask is { IsCompletedSuccessfully: true } task
+            )
+            {
+                valueTask = task;
+                RecordHit();
+                _policy.OnAccess(entry);
+                return true;
+            }
+
+            if (
+                TryReadReadyLocked(
+                    entry,
+                    key,
+                    out TValue value,
+                    out Task<TValue>? sharedTask,
+                    out _,
+                    out _,
+                    materializeSharedTask: true
+                )
+            )
+            {
+                valueTask = sharedTask ?? Task.FromResult(value!);
+                return true;
+            }
+        }
+
+        RecordMiss();
+        valueTask = null;
+        return false;
+    }
+
+    internal TValue GetOrAdd(
+        TKey key,
+        Func<TKey, TValue> factory,
+        CancellationToken cancellationToken = default
+    ) => GetOrAdd(key, factory, null, cancellationToken);
+
+    internal TValue GetOrAdd(
+        TKey key,
+        Func<TKey, TValue> factory,
+        Func<TKey, TValue, TValue>? reloadFactory,
+        CancellationToken cancellationToken = default
+    )
+    {
+        if (key is null)
+        {
+            throw new ArgumentNullException(nameof(key));
+        }
+        ArgumentNullException.ThrowIfNull(factory);
+        ThrowIfDisposed();
+        cancellationToken.ThrowIfCancellationRequested();
+
+        uint hash = _entries.Hash(key);
+        if (
+            TryReadReady(
+                key,
+                hash,
+                out TValue readyValue,
+                out Entry? readyEntry,
+                out bool refreshEligible
+            )
+        )
+        {
+            if (refreshEligible && reloadFactory is not null)
+            {
+                StartAutomaticRefresh(readyEntry!, reloadFactory);
+            }
+
+            return readyValue!;
+        }
+
+        return GetOrAddMiss(key, hash, factory, reloadFactory);
+    }
+
+    private TValue GetOrAddMiss(
+        TKey key,
+        uint hash,
+        Func<TKey, TValue> factory,
+        Func<TKey, TValue, TValue>? reloadFactory
+    )
+    {
+        if (
+            !TryResolveMiss(
+                key,
+                hash,
+                factory,
+                null,
+                out Flight? flight,
+                out Entry? installed,
+                out ReadyRead read
+            )
+        )
+            throw new CacheLoadRejectedException();
+        if (installed is not null)
+            return RunInstalledLoad(installed, factory);
+        if (flight is null)
+        {
+            if (read.RefreshEligible && reloadFactory is not null)
+                StartAutomaticRefresh(read.Entry, reloadFactory);
+            return read.Value;
+        }
+
+        var owner = (SyncFlight)flight;
+        StartSyncFlight(owner);
+        return WaitForBulkSync(owner, key);
+    }
+
+    // Both personalities recheck and reserve under the same key owner.
+    // Return a ready snapshot, an exact flight to help start, or
+    // the new synchronous installer's entry. Only a new load can be rejected.
+    private bool TryResolveMiss(
+        TKey key,
+        uint hash,
+        Func<TKey, TValue>? syncFactory,
+        Func<TKey, CancellationToken, Task<TValue>>? asyncFactory,
+        out Flight? flight,
+        out Entry? installed,
+        out ReadyRead read
+    )
+    {
+        using SynchronousEvictionScope evictionScope = BeginSynchronousEvictionScope();
+        flight = null;
+        installed = null;
+        read = default;
+        bool created = false;
+        bool hit = false;
+        RemovalNotification<TKey, TValue>? pendingEviction = null;
+        using (EnterKey(hash))
+        {
+            ThrowIfDisposedLocked();
+            if (_entries.TryGetValue(key, hash, out Entry? current))
+            {
+                if (!current.IsReady)
+                    flight = JoinPendingLocked(current);
+                else if (TryCaptureReadyLocked(current, key, out read, out var staleCause))
+                    hit = true;
+                else if (
+                    current.RefreshFlight is { } refresh
+                    && IsCurrentRefreshFlightLocked(current, refresh)
+                )
+                    flight = refresh;
+                else
+                    pendingEviction = RemoveCurrentEntryLocked(current, staleCause);
+            }
+
+            if (flight is not null)
+            {
+                if (LoadChainContext.Contains(this, key))
+                    throw new LoadingCacheReentrancyException(
+                        "A loading delegate attempted to join a flight in its own logical load chain."
+                    );
+                RecordMiss();
+                RecordCoalescedWaiter();
+            }
+            else if (!hit)
+            {
+                RecordMiss();
+                if (TryReserveSingleLoadLocked())
+                {
+                    try
+                    {
+                        if (syncFactory is not null && _deferSyncFlight)
+                        {
+                            installed = CreateEntry(key);
+                            installed.InitializePolicyHash(hash);
+                            installed.InstalledFactory = syncFactory;
+                            _entries.Insert(installed);
+                            ForHash(hash).Reserved++;
+                        }
+                        else
+                        {
+                            flight = syncFactory is not null
+                                ? new SyncFlight(key, _epoch, syncFactory)
+                                : new AsyncFlight(key, _epoch, asyncFactory);
+                            Entry entry = CreateLoadingEntry(key, flight);
+                            entry.InitializePolicyHash(hash);
+                            _entries.Insert(entry);
+                            RegisterFlightLocked(flight);
+                        }
+                        created = true;
+                    }
+                    catch
+                    {
+                        ReleaseSingleLoadLocked();
+                        throw;
+                    }
+                }
+                else
+                    RecordCounter(CacheCounterKind.LoadRejections);
+            }
+        }
+
+        if (pendingEviction is { } notification)
+            DispatchSynchronousEviction(notification);
+        if (hit)
+        {
+            evictionScope.Dispatch();
+            ApplyReadExpiryUpdate(
+                read.Entry,
+                key,
+                read.Value,
+                read.VariableTimestamp,
+                read.VariableRevision,
+                read.VariableDuration
+            );
+            RecordHit();
+            _policy.OnAccess(read.Entry);
+            return true;
+        }
+        if (created && _testHooks?.AfterFlightInstalled is { } afterInstall)
+        {
+            evictionScope.Dispatch();
+            InvokeInstallationHook(flight, afterInstall, installed);
+        }
+        return flight is not null || installed is not null;
+    }
+
+    private bool TryCaptureReadyLocked(
+        Entry entry,
+        TKey key,
+        out ReadyRead read,
+        out RemovalCause staleCause
+    )
+    {
+        lock (entry.Sync)
+        {
+            long now = _timeProvider.GetTimestamp();
+            if (!IsExpired(entry, now) && entry.TryGetValue(out TValue? value))
+            {
+                if (Volatile.Read(ref _expireAfterAccessTicks) >= 0)
+                    TouchWithoutLock(entry, now);
+                read = new ReadyRead(
+                    key,
+                    entry,
+                    value,
+                    entry.DeadlineTimestamp,
+                    entry.DeadlineRevision,
+                    _expiry is null
+                        ? TimeSpan.MaxValue
+                        : GetRemainingDuration(entry, now, ExpirationKind.Variable),
+                    IsRefreshEligibleLocked(entry, now)
+                );
+                staleCause = default;
+                return true;
+            }
+            read = default;
+            staleCause =
+                (_weakKeys && !entry.TryGetKey(out _)) || (_weakValues && !entry.TryGetValue(out _))
+                    ? RemovalCause.Collected
+                    : RemovalCause.Expired;
+            return false;
+        }
+    }
+
+    private readonly record struct ReadyRead(
+        TKey Key,
+        Entry Entry,
+        TValue Value,
+        long VariableTimestamp,
+        long VariableRevision,
+        TimeSpan VariableDuration,
+        bool RefreshEligible
+    );
+}

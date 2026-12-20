@@ -12,18 +12,18 @@ public sealed class ResidentPutHistoryTests
     [Arguments(true, true)]
     public async Task MissingComputeRetriesAfterPublicationAndAutomaticRemoval(
         bool replace,
-        bool rollover
+        bool previousObservation
     )
     {
         CacheEngine<int, string> engine = CacheBuilder
-            .Create<int, string>()
-            .MaximumSize(8)
+            .Create<int, string>(8)
             .MaxConcurrentLoads(2)
             .CreateEngine(supportsBulkLoading: false);
         using var cache = new Cache<int, string>(engine);
-        if (rollover)
+        if (previousObservation)
         {
-            engine.SetDictionaryMutationSequenceForTesting(long.MaxValue);
+            cache.AsDictionary().Compute(1, static (_, _) => CacheMutation.Keep<string>());
+            cache.Invalidate(1);
         }
 
         var transform = new MissingTransform();
@@ -62,8 +62,7 @@ public sealed class ResidentPutHistoryTests
     )
     {
         using ICache<int, string> cache = CacheBuilder
-            .Create<int, string>()
-            .MaximumSize(8)
+            .Create<int, string>(8)
             .MaxConcurrentLoads(2)
             .Build();
         cache.Put(2, "old");
@@ -113,8 +112,7 @@ public sealed class ResidentPutHistoryTests
     {
         var clock = new FakeTimeProvider();
         using ICache<int, string> cache = CacheBuilder
-            .Create<int, string>()
-            .MaximumSize(8)
+            .Create<int, string>(8)
             .MaxConcurrentLoads(2)
             .ExpireAfterWrite(TimeSpan.FromSeconds(1))
             .TimeProvider(clock)

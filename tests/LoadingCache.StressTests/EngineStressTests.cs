@@ -21,8 +21,7 @@ public sealed class EngineStressTests
         AsyncLoadingCache<int, Payload> cache =
             (AsyncLoadingCache<int, Payload>)
                 CacheBuilder
-                    .Create<int, Payload>()
-                    .MaximumSize(maximum)
+                    .Create<int, Payload>(maximum)
                     .MaxConcurrentLoads(workers * 2)
                     .RecordStatistics()
                     .BuildAsyncLoading(
@@ -71,7 +70,7 @@ public sealed class EngineStressTests
                                         (loaded.Origin is "loader" or "set").Should().BeTrue();
                                         break;
                                     case < 78:
-                                        cache.Set(key, new Payload(key, "set"));
+                                        cache.Put(key, new Payload(key, "set"));
                                         break;
                                     case < 90:
                                         cache.Invalidate(key);
@@ -100,7 +99,7 @@ public sealed class EngineStressTests
             cache.CleanUp();
             cache.AssertInvariants();
             cache.EstimatedCount.Should().BeLessThanOrEqualTo(maximum);
-            cache.GetStatistics().InFlightLoads.Should().Be(0);
+            cache.Statistics.InFlightLoads.Should().Be(0);
             active.Should().Be(0);
             peak.Should().BeLessThanOrEqualTo(workers * 2);
         }
@@ -158,10 +157,7 @@ public sealed class EngineStressTests
         Cache<int, int> cache =
             (Cache<int, int>)
                 CacheBuilder
-                    .Create<int, int>()
-                    .MaximumWeight(256)
-                    .MaximumResidentCount(maximumCount)
-                    .Weigher(static (_, value) => value)
+                    .CreateWeighted<int, int>(256, maximumCount, static (_, value) => value)
                     .MaxConcurrentLoads(workers)
                     .Build();
         try

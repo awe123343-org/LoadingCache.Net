@@ -69,25 +69,18 @@ public sealed class FixedAccessTouchTests
     }
 
     [Test]
-    [Arguments(false)]
-    [Arguments(true)]
-    public void ShorteningDurationKeepsPreviouslyCoalescedAccessAge(bool useAlias)
+    [Arguments(1)]
+    [Arguments(2)]
+    public void ShorteningDurationKeepsPreviouslyCoalescedAccessAge(int initialDays)
     {
         var clock = new FakeTimeProvider(DateTimeOffset.UnixEpoch);
-        using ICache<int, string> cache = CreateCache(clock, TimeSpan.FromDays(1));
+        using ICache<int, string> cache = CreateCache(clock, TimeSpan.FromDays(initialDays));
         cache.Put(1, "resident");
         clock.Advance(TimeSpan.FromMilliseconds(1));
         cache.TryGet(1, out _).Should().BeTrue();
 
-        IFixedExpirationPolicy<int, string> policy = cache.Policy.ExpireAfterAccess!;
-        if (useAlias)
-        {
-            policy.SetExpiresAfter(TimeSpan.FromMilliseconds(1));
-        }
-        else
-        {
-            policy.SetDuration(TimeSpan.FromMilliseconds(1));
-        }
+        IFixedExpirationPolicy<int> policy = cache.Policy.ExpireAfterAccess!;
+        policy.SetDuration(TimeSpan.FromMilliseconds(1));
 
         // The old one-millisecond error survives shrinking to a zero tolerance.
         // A 32-bit process uses exact locked touches and retains the last access.
@@ -109,7 +102,7 @@ public sealed class FixedAccessTouchTests
         await using var cache = new AsyncLoadingCache<int, string>(engine, static (_, _) =>
             throw new InvalidOperationException("Unexpected load.")
         );
-        cache.Set(1, "resident");
+        cache.Put(1, "resident");
         clock.Advance(TimeSpan.FromTicks(1));
         cache.TryGetTask(1, out Task<string>? value).Should().BeTrue();
         (await value!).Should().Be("resident");
@@ -149,10 +142,5 @@ public sealed class FixedAccessTouchTests
     }
 
     private static ICache<int, string> CreateCache(FakeTimeProvider clock, TimeSpan duration) =>
-        CacheBuilder
-            .Create<int, string>()
-            .MaximumSize(8)
-            .TimeProvider(clock)
-            .ExpireAfterAccess(duration)
-            .Build();
+        CacheBuilder.Create<int, string>(8).TimeProvider(clock).ExpireAfterAccess(duration).Build();
 }

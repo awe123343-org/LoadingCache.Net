@@ -56,22 +56,99 @@ internal sealed partial class CacheEngine<TKey, TValue>
         if (options.EnableMetrics)
         {
             _metrics = new EngineMetrics(options.MetricsName, GetMetricsSnapshot, () =>
-                Volatile.Read(ref _runningLoads)
+                RunningLoadCount
             );
         }
     }
 
     // Unlike the executing-load gauge, this includes reserved automatic refreshes which have
     // not started, and revoked flights from an older mapping or epoch. A caller must stop new
-    // producers before using an empty registry as a quiescence boundary.
-    internal bool HasActiveFlights
+    // producers before using zero reservations as a quiescence boundary.
+    internal bool HasActiveFlights => ReservedLoadCount != 0;
+
+    internal int ReservedLoadCount
     {
         get
         {
-            lock (_gate)
+            using (EnterExclusive())
             {
-                return _activeFlights.Count != 0;
+                return ReservationCountLocked;
             }
+        }
+    }
+
+    private int RunningLoadCount
+    {
+        get
+        {
+            int result = 0;
+            foreach (var stripe in _stripes)
+                result += Volatile.Read(ref stripe.Running);
+            return result;
+        }
+    }
+
+    // As with the bounded recent-hit set, only a diagnostics reader
+    // scans the published slots. Normal hits never update a shared gauge.
+    private int PendingChangeHits()
+    {
+        if (!HasKeyStripes)
+            return 0;
+        int hits = 0;
+        foreach (var stripe in _stripes)
+        {
+            int head = Volatile.Read(ref stripe.Cut);
+            int count = Math.Clamp(
+                unchecked(Volatile.Read(ref stripe.Tail) - head),
+                0,
+                stripe.Changes.Length
+            );
+            for (int i = 0; i < count; i++)
+            {
+                if (
+                    Volatile.Read(
+                        ref stripe.Changes[unchecked(head + i) & (stripe.Changes.Length - 1)]
+                    )
+                        is { } entry
+                    && !Volatile.Read(ref entry.Retired)
+                    && Volatile.Read(ref entry.Observed) is < -1 and var observed
+                )
+                    hits += ~observed;
+            }
+        }
+        return hits;
+    }
+
+    private WriteBufferStatistics ChangesSnapshot()
+    {
+        lock (_gate)
+        {
+            var baseStats = _policy.GetWriteBufferStatistics();
+            if (!HasKeyStripes)
+                return baseStats;
+            long offered = baseStats.Enqueued,
+                applied = baseStats.Dequeued,
+                full = baseStats.Full,
+                discarded = baseStats.DroppedClear;
+            int backlog = baseStats.Queued;
+            foreach (var stripe in _stripes)
+            {
+                offered = SaturatingAdd(offered, Volatile.Read(ref stripe.Offered));
+                applied = SaturatingAdd(applied, Volatile.Read(ref stripe.Applied));
+                full = SaturatingAdd(full, Volatile.Read(ref stripe.Full));
+                discarded = SaturatingAdd(discarded, Volatile.Read(ref stripe.Discarded));
+                backlog += stripe.Backlog;
+            }
+            return new(
+                baseStats.IsDisposed,
+                _stripeCapacity * _stripes.Length,
+                backlog,
+                offered,
+                applied,
+                full,
+                discarded,
+                baseStats.DroppedShutdown
+            );
         }
     }
 
@@ -79,7 +156,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
     {
         CacheCounterSnapshot counters = _counters?.Snapshot() ?? default;
         ReadBufferStatistics readBuffer = _policy.GetReadBufferStatistics();
-        WriteBufferStatistics writeBuffer = _policy.GetWriteBufferStatistics();
+        WriteBufferStatistics writeBuffer = ChangesSnapshot();
         MaintenanceStatistics maintenance = _maintenanceCoordinator.GetStatistics();
         long listenerDrops = exposeCounters ? counters[CacheCounterKind.ListenerDrops] : 0;
         if (exposeCounters && _listenerDispatcher is not null)
@@ -100,7 +177,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
             exposeCounters ? counters[CacheCounterKind.LoadTimeouts] : 0,
             exposeCounters ? counters[CacheCounterKind.CoalescedWaiters] : 0,
             exposeCounters ? counters[CacheCounterKind.Evictions] : 0,
-            Volatile.Read(ref _runningLoads),
+            RunningLoadCount,
             exposeCounters ? counters[CacheCounterKind.TotalLoadTimeTicks] : 0,
             exposeCounters ? counters[CacheCounterKind.BulkLoads] : 0,
             exposeCounters ? counters[CacheCounterKind.RefreshAttempts] : 0,
@@ -120,7 +197,10 @@ internal sealed partial class CacheEngine<TKey, TValue>
             exposeCounters ? counters[CacheCounterKind.MemoryPressureRemovals] : 0,
             listenerDrops,
             exposeCounters ? counters[CacheCounterKind.ListenerFailures] : 0,
-            SaturatingAdd(readBuffer.Queued, writeBuffer.Queued),
+            SaturatingAdd(
+                SaturatingAdd(readBuffer.Queued, writeBuffer.Queued),
+                _policy.PendingRecentHits + PendingChangeHits()
+            ),
             exposeCounters ? readBuffer.Dropped : 0,
             exposeCounters ? maintenance.ScheduleRejections : 0,
             exposeCounters
@@ -215,10 +295,16 @@ internal sealed partial class CacheEngine<TKey, TValue>
             return false;
         }
 
+        RecordDuration(flight.LoadStartTimestamp);
+        return true;
+    }
+
+    private void RecordDuration(long start)
+    {
         try
         {
             long now = _timeProvider.GetTimestamp();
-            TimeSpan elapsed = _timeProvider.GetElapsedTime(flight.LoadStartTimestamp, now);
+            TimeSpan elapsed = _timeProvider.GetElapsedTime(start, now);
             if (elapsed >= TimeSpan.Zero)
             {
                 RecordCounter(CacheCounterKind.TotalLoadTimeTicks, elapsed.Ticks);
@@ -228,12 +314,10 @@ internal sealed partial class CacheEngine<TKey, TValue>
         {
             // A failing diagnostic clock must not alter the flight result.
         }
-
-        return true;
     }
 
     /// <summary>
-    /// Creates the exact removal notification while the entry is still owned by the engine gate.
+    /// Creates the exact removal notification under structural ownership of the mapping.
     /// A policy eviction is captured by the current operation-owned scope, or returned to the
     /// caller for lock-outside dispatch when no scope is active. A removal-listener copy is
     /// admitted independently to the bounded asynchronous dispatcher. This keeps reliable
@@ -268,7 +352,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
             hasKey ? key : default,
             hasValue ? value : default,
             cause,
-            entry.Weight
+            entry.ResidentWeight
         );
 
         if (eviction && _evictionListener is not null)
@@ -334,6 +418,10 @@ internal sealed partial class CacheEngine<TKey, TValue>
 
     private SynchronousEvictionScope BeginSynchronousEvictionScope(bool completePolicyWrites = true)
     {
+        // Key stripes schedule their own writes at key release. Only the
+        // coordinated configuration has listeners or a separate write FIFO.
+        if (HasKeyStripes)
+            return default;
         if (_evictionListener is null)
         {
             return new SynchronousEvictionScope(completePolicyWrites ? this : null, null);

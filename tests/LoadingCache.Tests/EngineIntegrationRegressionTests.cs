@@ -13,8 +13,7 @@ public sealed class EngineIntegrationRegressionTests
     {
         using var comparer = new PausingComparer();
         using ICache<int, int> cache = CacheBuilder
-            .Create<int, int>()
-            .MaximumSize(8)
+            .Create<int, int>(8)
             .MaxConcurrentLoads(2)
             .Comparer(comparer)
             .Build();
@@ -54,18 +53,15 @@ public sealed class EngineIntegrationRegressionTests
     public async Task ReplacingAResidentWithAPendingTaskRemovesItsPolicyWeight()
     {
         await using IAsyncCache<int, string> cache = CacheBuilder
-            .Create<int, string>()
-            .MaximumWeight(100)
-            .MaximumResidentCount(2)
+            .CreateWeighted<int, string>(100, 2, (_, value) => value.Length)
             .MaxConcurrentLoads(2)
-            .Weigher((_, value) => value.Length)
             .BuildAsync();
         (await cache.GetOrAddAsync(1, (_, _) => Task.FromResult("old"))).Should().Be("old");
         cache.Policy.Eviction!.WeightedSize.Should().Be(3);
         var pending = new TaskCompletionSource<string>(
             TaskCreationOptions.RunContinuationsAsynchronously
         );
-        cache.Put(1, pending.Task);
+        cache.PutTask(1, pending.Task);
         cache.CleanUp();
         cache.EstimatedCount.Should().Be(0);
         cache.Policy.Eviction.WeightedSize.Should().Be(0);
@@ -85,8 +81,7 @@ public sealed class EngineIntegrationRegressionTests
     public async Task ManualAsyncTaskLookupHasStableIdentityForTheCurrentGeneration()
     {
         await using IAsyncCache<int, string> cache = CacheBuilder
-            .Create<int, string>()
-            .MaximumSize(8)
+            .Create<int, string>(8)
             .MaxConcurrentLoads(2)
             .BuildAsync();
         var source = new TaskCompletionSource<string>(
@@ -107,8 +102,7 @@ public sealed class EngineIntegrationRegressionTests
     public void SynchronousColdFactoryExecutesOnItsCallingThread()
     {
         using ICache<int, int> cache = CacheBuilder
-            .Create<int, int>()
-            .MaximumSize(8)
+            .Create<int, int>(8)
             .MaxConcurrentLoads(2)
             .Build();
         int caller = Environment.CurrentManagedThreadId;

@@ -1,7 +1,6 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Net;
-using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text.Json;
@@ -125,7 +124,7 @@ internal static class LoadingProfile
                 await state.DrainAsync("normal-drained").ConfigureAwait(false);
                 return;
             case "expiry-refresh":
-                state.Cache.Set(42, -1);
+                state.Cache.Put(42, -1);
                 state.Clock.Advance(TimeSpan.FromSeconds(6));
                 await state.SendAsync("stale", 42, Stopwatch.GetTimestamp()).ConfigureAwait(false);
                 await UntilAsync(() => state.Active == 1).ConfigureAwait(false);
@@ -207,7 +206,6 @@ internal sealed class LoadingState : IAsyncDisposable
     private readonly ConcurrentBag<LoadingBackend> _backend = [];
     private readonly List<object> _observations = [];
     private readonly string _fault;
-    private readonly Func<bool> _hasActiveFlights;
     private WebApplication? _app;
     private HttpClient? _client;
     private int _active;
@@ -221,7 +219,7 @@ internal sealed class LoadingState : IAsyncDisposable
     {
         Name = name;
         _fault = name == "normal" ? fault : "none";
-        var builder = CacheBuilder.Create<int, int>().MaximumSize(256);
+        var builder = CacheBuilder.Create<int, int>(256);
         if (ConfiguredLoadLimit is { } limit)
             builder.MaxConcurrentLoads(limit).MaxPendingLoadKeys(limit);
         if (statistics)
@@ -239,7 +237,6 @@ internal sealed class LoadingState : IAsyncDisposable
                 break;
         }
         Cache = builder.BuildAsyncLoading(LoadAsync);
-        _hasActiveFlights = LoadingFlightDiagnostics.Bind(Cache);
     }
 
     internal string Name { get; }
@@ -250,7 +247,7 @@ internal sealed class LoadingState : IAsyncDisposable
     internal ConcurrentDictionary<int, long> Invoked { get; } = new();
     private ConcurrentDictionary<int, long> Returned { get; } = new();
     internal int Active => Volatile.Read(ref _active);
-    private bool HasActiveFlights => _hasActiveFlights();
+    private bool HasActiveFlights => Cache.ReservedLoadCount != 0;
     internal bool? TimedOutKeysAbsent { get; set; }
     internal string? PrimaryError { get; set; }
     internal List<string> CleanupErrors { get; } = [];
@@ -367,8 +364,8 @@ internal sealed class LoadingState : IAsyncDisposable
                 invoked = Invoked.Count,
                 returned = Returned.Count,
                 pending = Volatile.Read(ref _pending),
-                statistics = Cache.GetStatistics(),
-                notifications = Cache.GetNotificationStatistics(),
+                statistics = Cache.Statistics,
+                notifications = Cache.NotificationStatistics,
                 residents = Cache.EstimatedCount,
                 gcCollections = Enumerable.Range(0, 3).Select(GC.CollectionCount).ToArray(),
                 totalAllocatedBytes = GC.GetTotalAllocatedBytes(),
@@ -379,7 +376,7 @@ internal sealed class LoadingState : IAsyncDisposable
     {
         long start = Stopwatch.GetTimestamp();
         await LoadingProfile
-            .UntilAsync(() => LoadingFlightDiagnostics.IsDrained(Cache, Active, _hasActiveFlights))
+            .UntilAsync(() => LoadingFlightDiagnostics.IsDrained(Cache, Active))
             .ConfigureAwait(false);
         _observations.Add(
             new
@@ -576,47 +573,25 @@ internal sealed class LoadingState : IAsyncDisposable
 
 internal static class LoadingFlightDiagnostics
 {
-    // The service probe is not an InternalsVisibleTo friend. Bind the existing
-    // locked diagnostic once per cache, outside request paths, and fail closed
-    // if a future core changes this internal layout. Do not inspect the registry.
-    private static readonly FieldInfo EngineField = typeof(AsyncLoadingCache<int, int>).GetField(
-        "_engine",
-        BindingFlags.Instance | BindingFlags.NonPublic
-    ) ?? throw new InvalidOperationException("Cache engine diagnostic field is unavailable.");
-    private static readonly MethodInfo HasActiveFlightsGetter = EngineField
-        .FieldType.GetProperty("HasActiveFlights", BindingFlags.Instance | BindingFlags.NonPublic)
-        ?.GetGetMethod(nonPublic: true)
-        ?? throw new InvalidOperationException("Active-flight diagnostic getter is unavailable.");
-
-    internal static Func<bool> Bind(IAsyncLoadingCache<int, int> cache) =>
-        HasActiveFlightsGetter.CreateDelegate<Func<bool>>(
-            EngineField.GetValue(cache)
-                ?? throw new InvalidOperationException("Cache engine diagnostic target is missing.")
-        );
-
-    internal static bool IsDrained(
-        IAsyncLoadingCache<int, int> cache,
-        int active,
-        Func<bool> hasActiveFlights
-    )
+    internal static bool IsDrained(IAsyncLoadingCache<int, int> cache, int active)
     {
         // Callers must stop/join producers before using an empty registry as
         // a quiescence boundary; public executing-load gauges alone are weaker.
         cache.CleanUp();
-        CacheStatistics stats = cache.GetStatistics();
+        CacheStatistics stats = cache.Statistics;
         if (
             active != 0
             || stats.InFlightLoads != 0
-            || hasActiveFlights()
+            || cache.ReservedLoadCount != 0
             || stats.MaintenanceBacklog != 0
             || stats.WriteBufferBacklog != 0
         )
             return false;
         cache.CleanUp();
-        stats = cache.GetStatistics();
+        stats = cache.Statistics;
         return stats is { InFlightLoads: 0, MaintenanceBacklog: 0, WriteBufferBacklog: 0 }
-            && !hasActiveFlights()
-            && cache.GetNotificationStatistics() is { Queued: 0, HandlerRunning: false };
+            && cache.ReservedLoadCount == 0
+            && cache.NotificationStatistics is { Queued: 0, HandlerRunning: false };
     }
 }
 
@@ -657,9 +632,9 @@ internal sealed class LoadingTimeoutClock : TimeProvider
         TimeSpan period
     )
     {
-        // EngineTimeout.PrepareFlightExecution assigns TimeoutStartTimestamp
-        // from its last GetTimestamp before synchronously calling CreateTimer.
-        // This seam is pinned to the source/build manifest, not HTTP dispatch.
+        // PrepareDeadline records FlightTimeoutState.StartTimestamp using
+        // the last provider timestamp before ArmFlightTimeout calls CreateTimer.
+        // The provenance check pins this observation to the reviewed source.
         RequestScope request = _request.Value
             ?? throw new InvalidOperationException("Timeout timer has no request scope.");
         if (

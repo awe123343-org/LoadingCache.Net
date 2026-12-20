@@ -304,8 +304,7 @@ internal sealed class State : IAsyncDisposable
         _mode = mode;
         _generation = generation;
         var builder = CacheBuilder
-            .Create<int, Payload>()
-            .MaximumSize(Capacity)
+            .Create<int, Payload>(Capacity)
             .MaxConcurrentLoads(LoadLimit)
             .MaxPendingLoadKeys(LoadLimit)
             .NotificationCapacity(32)
@@ -324,7 +323,7 @@ internal sealed class State : IAsyncDisposable
         if (_sync is not null)
             _sync.Put(-1, value);
         else
-            _async!.Put(-1, Task.FromResult(value));
+            _async!.PutTask(-1, Task.FromResult(value));
         return
         [
             new WeakReference(this),
@@ -361,7 +360,7 @@ internal sealed class State : IAsyncDisposable
                 if (_sync is not null)
                     _sync.Put(key, value);
                 else
-                    _async!.Put(key, Task.FromResult(value));
+                    _async!.PutTask(key, Task.FromResult(value));
                 break;
             }
             case < 95:
@@ -481,7 +480,7 @@ internal sealed class State : IAsyncDisposable
     private long Count => _sync?.EstimatedCount ?? _async!.EstimatedCount;
     private CacheStatistics Statistics => _sync?.Statistics ?? _async!.Statistics;
     private CacheNotificationStatistics Notifications =>
-        _sync?.GetNotificationStatistics() ?? _async!.GetNotificationStatistics();
+        _sync?.NotificationStatistics ?? _async!.NotificationStatistics;
 
     internal object Snapshot() =>
         new

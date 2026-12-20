@@ -19,6 +19,7 @@
     <Project Path="tools/LoadingCache.LoadHarness/LoadingCache.LoadHarness.csproj" />
     <Project Path="tools/LoadingCache.MemoryCacheProbe/LoadingCache.MemoryCacheProbe.csproj" />
     <Project Path="tools/LoadingCache.ReadProbe/LoadingCache.ReadProbe.csproj" />
+    <Project Path="tools/LoadingCache.ScalingProbe/LoadingCache.ScalingProbe.csproj" />
     <Project Path="tools/LoadingCache.ScenarioProbe/LoadingCache.ScenarioProbe.csproj" />
     <Project Path="tools/LoadingCache.ServiceProbe/LoadingCache.ServiceProbe.csproj" />
     <Project Path="tools/LoadingCache.Simulator/LoadingCache.Simulator.csproj" />

@@ -37,70 +37,51 @@ Method: TValue global::LoadingCache.ISyncCacheLoader<in TKey, TValue>.Load(TKey 
 Method: TValue global::LoadingCache.ISyncCacheLoader<in TKey, TValue>.Reload(TKey key, TValue oldValue)
 Method: TValue global::LoadingCache.ISyncCacheLoader<in TKey, TValue>.Reload(TKey key, TValue oldValue) | accessibility: Public; abstract: False; sealed: False; static: False; virtual: True; override: False
 Method: TValue global::LoadingCache.ISyncCacheLoader<in TKey, TValue>.Reload(TKey key, TValue oldValue) | init-only: False
-Method: bool global::LoadingCache.IAsyncCache<TKey, TValue>.Invalidate(TKey key)
-Method: bool global::LoadingCache.IAsyncCache<TKey, TValue>.Invalidate(TKey key) | accessibility: Public; abstract: True; sealed: False; static: False; virtual: False; override: False
-Method: bool global::LoadingCache.IAsyncCache<TKey, TValue>.Invalidate(TKey key) | init-only: False
 Method: bool global::LoadingCache.IAsyncCache<TKey, TValue>.TryGetTask(TKey key, out global::System.Threading.Tasks.Task<TValue>? valueTask)
 Method: bool global::LoadingCache.IAsyncCache<TKey, TValue>.TryGetTask(TKey key, out global::System.Threading.Tasks.Task<TValue>? valueTask) | accessibility: Public; abstract: True; sealed: False; static: False; virtual: False; override: False
 Method: bool global::LoadingCache.IAsyncCache<TKey, TValue>.TryGetTask(TKey key, out global::System.Threading.Tasks.Task<TValue>? valueTask) | init-only: False
 Method: bool global::LoadingCache.IAsyncCache<TKey, TValue>.TryGetTask(TKey key, out global::System.Threading.Tasks.Task<TValue>? valueTask) | parameter 1 | attribute: System.Diagnostics.CodeAnalysis.NotNullWhenAttribute(true)
-Method: bool global::LoadingCache.IAsyncLoadingCache<TKey, TValue>.TryGet(TKey key, out TValue value)
-Method: bool global::LoadingCache.IAsyncLoadingCache<TKey, TValue>.TryGet(TKey key, out TValue value) | accessibility: Public; abstract: True; sealed: False; static: False; virtual: False; override: False
-Method: bool global::LoadingCache.IAsyncLoadingCache<TKey, TValue>.TryGet(TKey key, out TValue value) | init-only: False
-Method: bool global::LoadingCache.IAsyncLoadingCache<TKey, TValue>.TryGet(TKey key, out TValue value) | parameter 1 | attribute: System.Diagnostics.CodeAnalysis.MaybeNullWhenAttribute(false)
-Method: bool global::LoadingCache.ICache<TKey, TValue>.Invalidate(TKey key)
-Method: bool global::LoadingCache.ICache<TKey, TValue>.Invalidate(TKey key) | accessibility: Public; abstract: True; sealed: False; static: False; virtual: False; override: False
-Method: bool global::LoadingCache.ICache<TKey, TValue>.Invalidate(TKey key) | init-only: False
-Method: bool global::LoadingCache.ICache<TKey, TValue>.TryGet(TKey key, out TValue value)
-Method: bool global::LoadingCache.ICache<TKey, TValue>.TryGet(TKey key, out TValue value) | accessibility: Public; abstract: True; sealed: False; static: False; virtual: False; override: False
-Method: bool global::LoadingCache.ICache<TKey, TValue>.TryGet(TKey key, out TValue value) | init-only: False
-Method: bool global::LoadingCache.ICache<TKey, TValue>.TryGet(TKey key, out TValue value) | parameter 1 | attribute: System.Diagnostics.CodeAnalysis.MaybeNullWhenAttribute(false)
+Method: bool global::LoadingCache.ICacheEntries<TKey, TValue>.Invalidate(TKey key)
+Method: bool global::LoadingCache.ICacheEntries<TKey, TValue>.Invalidate(TKey key) | accessibility: Public; abstract: True; sealed: False; static: False; virtual: False; override: False
+Method: bool global::LoadingCache.ICacheEntries<TKey, TValue>.Invalidate(TKey key) | init-only: False
+Method: bool global::LoadingCache.ICacheEntries<TKey, TValue>.TryGet(TKey key, out TValue value)
+Method: bool global::LoadingCache.ICacheEntries<TKey, TValue>.TryGet(TKey key, out TValue value) | accessibility: Public; abstract: True; sealed: False; static: False; virtual: False; override: False
+Method: bool global::LoadingCache.ICacheEntries<TKey, TValue>.TryGet(TKey key, out TValue value) | init-only: False
+Method: bool global::LoadingCache.ICacheEntries<TKey, TValue>.TryGet(TKey key, out TValue value) | parameter 1 | attribute: System.Diagnostics.CodeAnalysis.MaybeNullWhenAttribute(false)
 Method: bool global::LoadingCache.ICachePolicy<TKey, TValue>.TryGetQuietly(TKey key, out TValue value)
 Method: bool global::LoadingCache.ICachePolicy<TKey, TValue>.TryGetQuietly(TKey key, out TValue value) | accessibility: Public; abstract: True; sealed: False; static: False; virtual: False; override: False
 Method: bool global::LoadingCache.ICachePolicy<TKey, TValue>.TryGetQuietly(TKey key, out TValue value) | init-only: False
 Method: bool global::LoadingCache.ICachePolicy<TKey, TValue>.TryGetQuietly(TKey key, out TValue value) | parameter 1 | attribute: System.Diagnostics.CodeAnalysis.MaybeNullWhenAttribute(false)
-Method: bool global::LoadingCache.IVariableExpirationPolicy<in TKey, in TValue>.SetExpiresAfter(TKey key, global::System.TimeSpan duration)
-Method: bool global::LoadingCache.IVariableExpirationPolicy<in TKey, in TValue>.SetExpiresAfter(TKey key, global::System.TimeSpan duration) | accessibility: Public; abstract: True; sealed: False; static: False; virtual: False; override: False
-Method: bool global::LoadingCache.IVariableExpirationPolicy<in TKey, in TValue>.SetExpiresAfter(TKey key, global::System.TimeSpan duration) | init-only: False
+Method: bool global::LoadingCache.IVariableExpirationPolicy<in TKey>.SetExpiresAfter(TKey key, global::System.TimeSpan duration)
+Method: bool global::LoadingCache.IVariableExpirationPolicy<in TKey>.SetExpiresAfter(TKey key, global::System.TimeSpan duration) | accessibility: Public; abstract: True; sealed: False; static: False; virtual: False; override: False
+Method: bool global::LoadingCache.IVariableExpirationPolicy<in TKey>.SetExpiresAfter(TKey key, global::System.TimeSpan duration) | init-only: False
 Method: global::LoadingCache.AsyncCacheDictionary<TKey, TValue> global::LoadingCache.IAsyncCache<TKey, TValue>.AsDictionary()
 Method: global::LoadingCache.AsyncCacheDictionary<TKey, TValue> global::LoadingCache.IAsyncCache<TKey, TValue>.AsDictionary() | accessibility: Public; abstract: True; sealed: False; static: False; virtual: False; override: False
 Method: global::LoadingCache.AsyncCacheDictionary<TKey, TValue> global::LoadingCache.IAsyncCache<TKey, TValue>.AsDictionary() | init-only: False
-Method: global::LoadingCache.CacheNotificationStatistics global::LoadingCache.IAsyncCache<TKey, TValue>.GetNotificationStatistics()
-Method: global::LoadingCache.CacheNotificationStatistics global::LoadingCache.IAsyncCache<TKey, TValue>.GetNotificationStatistics() | accessibility: Public; abstract: True; sealed: False; static: False; virtual: False; override: False
-Method: global::LoadingCache.CacheNotificationStatistics global::LoadingCache.IAsyncCache<TKey, TValue>.GetNotificationStatistics() | init-only: False
-Method: global::LoadingCache.CacheNotificationStatistics global::LoadingCache.ICache<TKey, TValue>.GetNotificationStatistics()
-Method: global::LoadingCache.CacheNotificationStatistics global::LoadingCache.ICache<TKey, TValue>.GetNotificationStatistics() | accessibility: Public; abstract: True; sealed: False; static: False; virtual: False; override: False
-Method: global::LoadingCache.CacheNotificationStatistics global::LoadingCache.ICache<TKey, TValue>.GetNotificationStatistics() | init-only: False
-Method: global::LoadingCache.CacheStatistics global::LoadingCache.IAsyncCache<TKey, TValue>.Statistics.get
-Method: global::LoadingCache.CacheStatistics global::LoadingCache.IAsyncCache<TKey, TValue>.Statistics.get | accessibility: Public; abstract: True; sealed: False; static: False; virtual: False; override: False
-Method: global::LoadingCache.CacheStatistics global::LoadingCache.IAsyncCache<TKey, TValue>.Statistics.get | init-only: False
-Method: global::LoadingCache.CacheStatistics global::LoadingCache.IAsyncLoadingCache<TKey, TValue>.GetStatistics()
-Method: global::LoadingCache.CacheStatistics global::LoadingCache.IAsyncLoadingCache<TKey, TValue>.GetStatistics() | accessibility: Public; abstract: True; sealed: False; static: False; virtual: False; override: False
-Method: global::LoadingCache.CacheStatistics global::LoadingCache.IAsyncLoadingCache<TKey, TValue>.GetStatistics() | init-only: False
-Method: global::LoadingCache.CacheStatistics global::LoadingCache.ICache<TKey, TValue>.Statistics.get
-Method: global::LoadingCache.CacheStatistics global::LoadingCache.ICache<TKey, TValue>.Statistics.get | accessibility: Public; abstract: True; sealed: False; static: False; virtual: False; override: False
-Method: global::LoadingCache.CacheStatistics global::LoadingCache.ICache<TKey, TValue>.Statistics.get | init-only: False
-Method: global::LoadingCache.ICachePolicy<TKey, TValue> global::LoadingCache.IAsyncCache<TKey, TValue>.Policy.get
-Method: global::LoadingCache.ICachePolicy<TKey, TValue> global::LoadingCache.IAsyncCache<TKey, TValue>.Policy.get | accessibility: Public; abstract: True; sealed: False; static: False; virtual: False; override: False
-Method: global::LoadingCache.ICachePolicy<TKey, TValue> global::LoadingCache.IAsyncCache<TKey, TValue>.Policy.get | init-only: False
-Method: global::LoadingCache.ICachePolicy<TKey, TValue> global::LoadingCache.ICache<TKey, TValue>.Policy.get
-Method: global::LoadingCache.ICachePolicy<TKey, TValue> global::LoadingCache.ICache<TKey, TValue>.Policy.get | accessibility: Public; abstract: True; sealed: False; static: False; virtual: False; override: False
-Method: global::LoadingCache.ICachePolicy<TKey, TValue> global::LoadingCache.ICache<TKey, TValue>.Policy.get | init-only: False
-Method: global::LoadingCache.IEvictionPolicy<TKey, TValue>? global::LoadingCache.ICachePolicy<TKey, TValue>.Eviction.get
-Method: global::LoadingCache.IEvictionPolicy<TKey, TValue>? global::LoadingCache.ICachePolicy<TKey, TValue>.Eviction.get | accessibility: Public; abstract: True; sealed: False; static: False; virtual: False; override: False
-Method: global::LoadingCache.IEvictionPolicy<TKey, TValue>? global::LoadingCache.ICachePolicy<TKey, TValue>.Eviction.get | init-only: False
-Method: global::LoadingCache.IFixedExpirationPolicy<TKey, TValue>? global::LoadingCache.ICachePolicy<TKey, TValue>.ExpireAfterAccess.get
-Method: global::LoadingCache.IFixedExpirationPolicy<TKey, TValue>? global::LoadingCache.ICachePolicy<TKey, TValue>.ExpireAfterAccess.get | accessibility: Public; abstract: True; sealed: False; static: False; virtual: False; override: False
-Method: global::LoadingCache.IFixedExpirationPolicy<TKey, TValue>? global::LoadingCache.ICachePolicy<TKey, TValue>.ExpireAfterAccess.get | init-only: False
-Method: global::LoadingCache.IFixedExpirationPolicy<TKey, TValue>? global::LoadingCache.ICachePolicy<TKey, TValue>.ExpireAfterWrite.get
-Method: global::LoadingCache.IFixedExpirationPolicy<TKey, TValue>? global::LoadingCache.ICachePolicy<TKey, TValue>.ExpireAfterWrite.get | accessibility: Public; abstract: True; sealed: False; static: False; virtual: False; override: False
-Method: global::LoadingCache.IFixedExpirationPolicy<TKey, TValue>? global::LoadingCache.ICachePolicy<TKey, TValue>.ExpireAfterWrite.get | init-only: False
-Method: global::LoadingCache.IFixedExpirationPolicy<TKey, TValue>? global::LoadingCache.ICachePolicy<TKey, TValue>.RefreshAfterWrite.get
-Method: global::LoadingCache.IFixedExpirationPolicy<TKey, TValue>? global::LoadingCache.ICachePolicy<TKey, TValue>.RefreshAfterWrite.get | accessibility: Public; abstract: True; sealed: False; static: False; virtual: False; override: False
-Method: global::LoadingCache.IFixedExpirationPolicy<TKey, TValue>? global::LoadingCache.ICachePolicy<TKey, TValue>.RefreshAfterWrite.get | init-only: False
-Method: global::LoadingCache.IVariableExpirationPolicy<TKey, TValue>? global::LoadingCache.ICachePolicy<TKey, TValue>.VariableExpiration.get
-Method: global::LoadingCache.IVariableExpirationPolicy<TKey, TValue>? global::LoadingCache.ICachePolicy<TKey, TValue>.VariableExpiration.get | accessibility: Public; abstract: True; sealed: False; static: False; virtual: False; override: False
-Method: global::LoadingCache.IVariableExpirationPolicy<TKey, TValue>? global::LoadingCache.ICachePolicy<TKey, TValue>.VariableExpiration.get | init-only: False
+Method: global::LoadingCache.CacheNotificationStatistics global::LoadingCache.ICacheEntries<TKey, TValue>.NotificationStatistics.get
+Method: global::LoadingCache.CacheNotificationStatistics global::LoadingCache.ICacheEntries<TKey, TValue>.NotificationStatistics.get | accessibility: Public; abstract: True; sealed: False; static: False; virtual: False; override: False
+Method: global::LoadingCache.CacheNotificationStatistics global::LoadingCache.ICacheEntries<TKey, TValue>.NotificationStatistics.get | init-only: False
+Method: global::LoadingCache.CacheStatistics global::LoadingCache.ICacheEntries<TKey, TValue>.Statistics.get
+Method: global::LoadingCache.CacheStatistics global::LoadingCache.ICacheEntries<TKey, TValue>.Statistics.get | accessibility: Public; abstract: True; sealed: False; static: False; virtual: False; override: False
+Method: global::LoadingCache.CacheStatistics global::LoadingCache.ICacheEntries<TKey, TValue>.Statistics.get | init-only: False
+Method: global::LoadingCache.ICachePolicy<TKey, TValue> global::LoadingCache.ICacheEntries<TKey, TValue>.Policy.get
+Method: global::LoadingCache.ICachePolicy<TKey, TValue> global::LoadingCache.ICacheEntries<TKey, TValue>.Policy.get | accessibility: Public; abstract: True; sealed: False; static: False; virtual: False; override: False
+Method: global::LoadingCache.ICachePolicy<TKey, TValue> global::LoadingCache.ICacheEntries<TKey, TValue>.Policy.get | init-only: False
+Method: global::LoadingCache.IEvictionPolicy<TKey, TValue> global::LoadingCache.ICachePolicy<TKey, TValue>.Eviction.get
+Method: global::LoadingCache.IEvictionPolicy<TKey, TValue> global::LoadingCache.ICachePolicy<TKey, TValue>.Eviction.get | accessibility: Public; abstract: True; sealed: False; static: False; virtual: False; override: False
+Method: global::LoadingCache.IEvictionPolicy<TKey, TValue> global::LoadingCache.ICachePolicy<TKey, TValue>.Eviction.get | init-only: False
+Method: global::LoadingCache.IFixedExpirationPolicy<TKey>? global::LoadingCache.ICachePolicy<TKey, TValue>.ExpireAfterAccess.get
+Method: global::LoadingCache.IFixedExpirationPolicy<TKey>? global::LoadingCache.ICachePolicy<TKey, TValue>.ExpireAfterAccess.get | accessibility: Public; abstract: True; sealed: False; static: False; virtual: False; override: False
+Method: global::LoadingCache.IFixedExpirationPolicy<TKey>? global::LoadingCache.ICachePolicy<TKey, TValue>.ExpireAfterAccess.get | init-only: False
+Method: global::LoadingCache.IFixedExpirationPolicy<TKey>? global::LoadingCache.ICachePolicy<TKey, TValue>.ExpireAfterWrite.get
+Method: global::LoadingCache.IFixedExpirationPolicy<TKey>? global::LoadingCache.ICachePolicy<TKey, TValue>.ExpireAfterWrite.get | accessibility: Public; abstract: True; sealed: False; static: False; virtual: False; override: False
+Method: global::LoadingCache.IFixedExpirationPolicy<TKey>? global::LoadingCache.ICachePolicy<TKey, TValue>.ExpireAfterWrite.get | init-only: False
+Method: global::LoadingCache.IFixedExpirationPolicy<TKey>? global::LoadingCache.ICachePolicy<TKey, TValue>.RefreshAfterWrite.get
+Method: global::LoadingCache.IFixedExpirationPolicy<TKey>? global::LoadingCache.ICachePolicy<TKey, TValue>.RefreshAfterWrite.get | accessibility: Public; abstract: True; sealed: False; static: False; virtual: False; override: False
+Method: global::LoadingCache.IFixedExpirationPolicy<TKey>? global::LoadingCache.ICachePolicy<TKey, TValue>.RefreshAfterWrite.get | init-only: False
+Method: global::LoadingCache.IVariableExpirationPolicy<TKey>? global::LoadingCache.ICachePolicy<TKey, TValue>.VariableExpiration.get
+Method: global::LoadingCache.IVariableExpirationPolicy<TKey>? global::LoadingCache.ICachePolicy<TKey, TValue>.VariableExpiration.get | accessibility: Public; abstract: True; sealed: False; static: False; virtual: False; override: False
+Method: global::LoadingCache.IVariableExpirationPolicy<TKey>? global::LoadingCache.ICachePolicy<TKey, TValue>.VariableExpiration.get | init-only: False
 Method: global::LoadingCache.MemoryPressureSample global::LoadingCache.IMemoryPressureSource.GetSample()
 Method: global::LoadingCache.MemoryPressureSample global::LoadingCache.IMemoryPressureSource.GetSample() | accessibility: Public; abstract: True; sealed: False; static: False; virtual: False; override: False
 Method: global::LoadingCache.MemoryPressureSample global::LoadingCache.IMemoryPressureSource.GetSample() | init-only: False
@@ -113,9 +94,9 @@ Method: global::LoadingCache.SyncCacheDictionary<TKey, TValue> global::LoadingCa
 Method: global::System.Collections.Generic.IReadOnlyDictionary<TKey, TValue> global::LoadingCache.IBulkSyncCacheLoader<TKey, TValue>.LoadAll(global::System.Collections.Generic.IReadOnlyCollection<TKey> keys)
 Method: global::System.Collections.Generic.IReadOnlyDictionary<TKey, TValue> global::LoadingCache.IBulkSyncCacheLoader<TKey, TValue>.LoadAll(global::System.Collections.Generic.IReadOnlyCollection<TKey> keys) | accessibility: Public; abstract: True; sealed: False; static: False; virtual: False; override: False
 Method: global::System.Collections.Generic.IReadOnlyDictionary<TKey, TValue> global::LoadingCache.IBulkSyncCacheLoader<TKey, TValue>.LoadAll(global::System.Collections.Generic.IReadOnlyCollection<TKey> keys) | init-only: False
-Method: global::System.Collections.Generic.IReadOnlyDictionary<TKey, TValue> global::LoadingCache.ICache<TKey, TValue>.GetAllPresent(global::System.Collections.Generic.IEnumerable<TKey> keys)
-Method: global::System.Collections.Generic.IReadOnlyDictionary<TKey, TValue> global::LoadingCache.ICache<TKey, TValue>.GetAllPresent(global::System.Collections.Generic.IEnumerable<TKey> keys) | accessibility: Public; abstract: True; sealed: False; static: False; virtual: False; override: False
-Method: global::System.Collections.Generic.IReadOnlyDictionary<TKey, TValue> global::LoadingCache.ICache<TKey, TValue>.GetAllPresent(global::System.Collections.Generic.IEnumerable<TKey> keys) | init-only: False
+Method: global::System.Collections.Generic.IReadOnlyDictionary<TKey, TValue> global::LoadingCache.ICacheEntries<TKey, TValue>.GetAllPresent(global::System.Collections.Generic.IEnumerable<TKey> keys)
+Method: global::System.Collections.Generic.IReadOnlyDictionary<TKey, TValue> global::LoadingCache.ICacheEntries<TKey, TValue>.GetAllPresent(global::System.Collections.Generic.IEnumerable<TKey> keys) | accessibility: Public; abstract: True; sealed: False; static: False; virtual: False; override: False
+Method: global::System.Collections.Generic.IReadOnlyDictionary<TKey, TValue> global::LoadingCache.ICacheEntries<TKey, TValue>.GetAllPresent(global::System.Collections.Generic.IEnumerable<TKey> keys) | init-only: False
 Method: global::System.Collections.Generic.IReadOnlyDictionary<TKey, TValue> global::LoadingCache.ILoadingCache<TKey, TValue>.GetAll(global::System.Collections.Generic.IEnumerable<TKey> keys)
 Method: global::System.Collections.Generic.IReadOnlyDictionary<TKey, TValue> global::LoadingCache.ILoadingCache<TKey, TValue>.GetAll(global::System.Collections.Generic.IEnumerable<TKey> keys) | accessibility: Public; abstract: True; sealed: False; static: False; virtual: False; override: False
 Method: global::System.Collections.Generic.IReadOnlyDictionary<TKey, TValue> global::LoadingCache.ILoadingCache<TKey, TValue>.GetAll(global::System.Collections.Generic.IEnumerable<TKey> keys) | init-only: False
@@ -158,30 +139,30 @@ Method: global::System.TimeSpan global::LoadingCache.IExpiry<in TKey, in TValue>
 Method: global::System.TimeSpan global::LoadingCache.IExpiry<in TKey, in TValue>.ExpireAfterUpdate(TKey key, TValue value, global::System.TimeSpan currentDuration)
 Method: global::System.TimeSpan global::LoadingCache.IExpiry<in TKey, in TValue>.ExpireAfterUpdate(TKey key, TValue value, global::System.TimeSpan currentDuration) | accessibility: Public; abstract: True; sealed: False; static: False; virtual: False; override: False
 Method: global::System.TimeSpan global::LoadingCache.IExpiry<in TKey, in TValue>.ExpireAfterUpdate(TKey key, TValue value, global::System.TimeSpan currentDuration) | init-only: False
-Method: global::System.TimeSpan global::LoadingCache.IFixedExpirationPolicy<in TKey, TValue>.Duration.get
-Method: global::System.TimeSpan global::LoadingCache.IFixedExpirationPolicy<in TKey, TValue>.Duration.get | accessibility: Public; abstract: True; sealed: False; static: False; virtual: False; override: False
-Method: global::System.TimeSpan global::LoadingCache.IFixedExpirationPolicy<in TKey, TValue>.Duration.get | init-only: False
-Method: global::System.TimeSpan? global::LoadingCache.IFixedExpirationPolicy<in TKey, TValue>.AgeOf(TKey key)
-Method: global::System.TimeSpan? global::LoadingCache.IFixedExpirationPolicy<in TKey, TValue>.AgeOf(TKey key) | accessibility: Public; abstract: True; sealed: False; static: False; virtual: False; override: False
-Method: global::System.TimeSpan? global::LoadingCache.IFixedExpirationPolicy<in TKey, TValue>.AgeOf(TKey key) | init-only: False
-Method: global::System.TimeSpan? global::LoadingCache.IFixedExpirationPolicy<in TKey, TValue>.GetExpiresAfter(TKey key)
-Method: global::System.TimeSpan? global::LoadingCache.IFixedExpirationPolicy<in TKey, TValue>.GetExpiresAfter(TKey key) | accessibility: Public; abstract: True; sealed: False; static: False; virtual: False; override: False
-Method: global::System.TimeSpan? global::LoadingCache.IFixedExpirationPolicy<in TKey, TValue>.GetExpiresAfter(TKey key) | init-only: False
-Method: global::System.TimeSpan? global::LoadingCache.IVariableExpirationPolicy<in TKey, in TValue>.AgeOf(TKey key)
-Method: global::System.TimeSpan? global::LoadingCache.IVariableExpirationPolicy<in TKey, in TValue>.AgeOf(TKey key) | accessibility: Public; abstract: True; sealed: False; static: False; virtual: False; override: False
-Method: global::System.TimeSpan? global::LoadingCache.IVariableExpirationPolicy<in TKey, in TValue>.AgeOf(TKey key) | init-only: False
-Method: global::System.TimeSpan? global::LoadingCache.IVariableExpirationPolicy<in TKey, in TValue>.GetExpiresAfter(TKey key)
-Method: global::System.TimeSpan? global::LoadingCache.IVariableExpirationPolicy<in TKey, in TValue>.GetExpiresAfter(TKey key) | accessibility: Public; abstract: True; sealed: False; static: False; virtual: False; override: False
-Method: global::System.TimeSpan? global::LoadingCache.IVariableExpirationPolicy<in TKey, in TValue>.GetExpiresAfter(TKey key) | init-only: False
-Method: int global::LoadingCache.ICache<TKey, TValue>.Invalidate(global::System.Collections.Generic.IEnumerable<TKey> keys)
-Method: int global::LoadingCache.ICache<TKey, TValue>.Invalidate(global::System.Collections.Generic.IEnumerable<TKey> keys) | accessibility: Public; abstract: True; sealed: False; static: False; virtual: False; override: False
-Method: int global::LoadingCache.ICache<TKey, TValue>.Invalidate(global::System.Collections.Generic.IEnumerable<TKey> keys) | init-only: False
-Method: long global::LoadingCache.IAsyncCache<TKey, TValue>.EstimatedCount.get
-Method: long global::LoadingCache.IAsyncCache<TKey, TValue>.EstimatedCount.get | accessibility: Public; abstract: True; sealed: False; static: False; virtual: False; override: False
-Method: long global::LoadingCache.IAsyncCache<TKey, TValue>.EstimatedCount.get | init-only: False
-Method: long global::LoadingCache.ICache<TKey, TValue>.EstimatedCount.get
-Method: long global::LoadingCache.ICache<TKey, TValue>.EstimatedCount.get | accessibility: Public; abstract: True; sealed: False; static: False; virtual: False; override: False
-Method: long global::LoadingCache.ICache<TKey, TValue>.EstimatedCount.get | init-only: False
+Method: global::System.TimeSpan global::LoadingCache.IFixedExpirationPolicy<in TKey>.Duration.get
+Method: global::System.TimeSpan global::LoadingCache.IFixedExpirationPolicy<in TKey>.Duration.get | accessibility: Public; abstract: True; sealed: False; static: False; virtual: False; override: False
+Method: global::System.TimeSpan global::LoadingCache.IFixedExpirationPolicy<in TKey>.Duration.get | init-only: False
+Method: global::System.TimeSpan? global::LoadingCache.IFixedExpirationPolicy<in TKey>.AgeOf(TKey key)
+Method: global::System.TimeSpan? global::LoadingCache.IFixedExpirationPolicy<in TKey>.AgeOf(TKey key) | accessibility: Public; abstract: True; sealed: False; static: False; virtual: False; override: False
+Method: global::System.TimeSpan? global::LoadingCache.IFixedExpirationPolicy<in TKey>.AgeOf(TKey key) | init-only: False
+Method: global::System.TimeSpan? global::LoadingCache.IFixedExpirationPolicy<in TKey>.GetExpiresAfter(TKey key)
+Method: global::System.TimeSpan? global::LoadingCache.IFixedExpirationPolicy<in TKey>.GetExpiresAfter(TKey key) | accessibility: Public; abstract: True; sealed: False; static: False; virtual: False; override: False
+Method: global::System.TimeSpan? global::LoadingCache.IFixedExpirationPolicy<in TKey>.GetExpiresAfter(TKey key) | init-only: False
+Method: global::System.TimeSpan? global::LoadingCache.IVariableExpirationPolicy<in TKey>.AgeOf(TKey key)
+Method: global::System.TimeSpan? global::LoadingCache.IVariableExpirationPolicy<in TKey>.AgeOf(TKey key) | accessibility: Public; abstract: True; sealed: False; static: False; virtual: False; override: False
+Method: global::System.TimeSpan? global::LoadingCache.IVariableExpirationPolicy<in TKey>.AgeOf(TKey key) | init-only: False
+Method: global::System.TimeSpan? global::LoadingCache.IVariableExpirationPolicy<in TKey>.GetExpiresAfter(TKey key)
+Method: global::System.TimeSpan? global::LoadingCache.IVariableExpirationPolicy<in TKey>.GetExpiresAfter(TKey key) | accessibility: Public; abstract: True; sealed: False; static: False; virtual: False; override: False
+Method: global::System.TimeSpan? global::LoadingCache.IVariableExpirationPolicy<in TKey>.GetExpiresAfter(TKey key) | init-only: False
+Method: int global::LoadingCache.ICacheEntries<TKey, TValue>.InvalidateAll(global::System.Collections.Generic.IEnumerable<TKey> keys)
+Method: int global::LoadingCache.ICacheEntries<TKey, TValue>.InvalidateAll(global::System.Collections.Generic.IEnumerable<TKey> keys) | accessibility: Public; abstract: True; sealed: False; static: False; virtual: False; override: False
+Method: int global::LoadingCache.ICacheEntries<TKey, TValue>.InvalidateAll(global::System.Collections.Generic.IEnumerable<TKey> keys) | init-only: False
+Method: int global::LoadingCache.ICacheEntries<TKey, TValue>.ReservedLoadCount.get
+Method: int global::LoadingCache.ICacheEntries<TKey, TValue>.ReservedLoadCount.get | accessibility: Public; abstract: True; sealed: False; static: False; virtual: False; override: False
+Method: int global::LoadingCache.ICacheEntries<TKey, TValue>.ReservedLoadCount.get | init-only: False
+Method: long global::LoadingCache.ICacheEntries<TKey, TValue>.EstimatedCount.get
+Method: long global::LoadingCache.ICacheEntries<TKey, TValue>.EstimatedCount.get | accessibility: Public; abstract: True; sealed: False; static: False; virtual: False; override: False
+Method: long global::LoadingCache.ICacheEntries<TKey, TValue>.EstimatedCount.get | init-only: False
 Method: long global::LoadingCache.IEvictionPolicy<TKey, TValue>.Maximum.get
 Method: long global::LoadingCache.IEvictionPolicy<TKey, TValue>.Maximum.get | accessibility: Public; abstract: True; sealed: False; static: False; virtual: False; override: False
 Method: long global::LoadingCache.IEvictionPolicy<TKey, TValue>.Maximum.get | init-only: False
@@ -194,9 +175,6 @@ Method: protected global::System.Collections.Generic.KeyValuePair<TKey, TValue>[
 Method: public TKey? global::LoadingCache.RemovalNotification<TKey, TValue>.Key.get
 Method: public TKey? global::LoadingCache.RemovalNotification<TKey, TValue>.Key.get | accessibility: Public; abstract: False; sealed: False; static: False; virtual: False; override: False
 Method: public TKey? global::LoadingCache.RemovalNotification<TKey, TValue>.Key.get | init-only: False
-Method: public TValue global::LoadingCache.Cache<TKey, TValue>.GetOrAdd(TKey key, global::System.Func<TKey, TValue> valueFactory)
-Method: public TValue global::LoadingCache.Cache<TKey, TValue>.GetOrAdd(TKey key, global::System.Func<TKey, TValue> valueFactory) | accessibility: Public; abstract: False; sealed: False; static: False; virtual: False; override: False
-Method: public TValue global::LoadingCache.Cache<TKey, TValue>.GetOrAdd(TKey key, global::System.Func<TKey, TValue> valueFactory) | init-only: False
 Method: public TValue global::LoadingCache.CacheDictionary<TKey, TValue>.AddOrUpdate(TKey key, global::System.Func<TKey, TValue> addValueFactory, global::System.Func<TKey, TValue, TValue> updateValueFactory)
 Method: public TValue global::LoadingCache.CacheDictionary<TKey, TValue>.AddOrUpdate(TKey key, global::System.Func<TKey, TValue> addValueFactory, global::System.Func<TKey, TValue, TValue> updateValueFactory) | accessibility: Public; abstract: False; sealed: False; static: False; virtual: False; override: False
 Method: public TValue global::LoadingCache.CacheDictionary<TKey, TValue>.AddOrUpdate(TKey key, global::System.Func<TKey, TValue> addValueFactory, global::System.Func<TKey, TValue, TValue> updateValueFactory) | init-only: False
@@ -215,33 +193,12 @@ Method: public TValue global::LoadingCache.CacheMutation<TValue>.Value.get | ini
 Method: public TValue global::LoadingCache.CacheValue<TValue>.Value.get
 Method: public TValue global::LoadingCache.CacheValue<TValue>.Value.get | accessibility: Public; abstract: False; sealed: False; static: False; virtual: False; override: False
 Method: public TValue global::LoadingCache.CacheValue<TValue>.Value.get | init-only: False
-Method: public TValue global::LoadingCache.LoadingCache<TKey, TValue>.Get(TKey key)
-Method: public TValue global::LoadingCache.LoadingCache<TKey, TValue>.Get(TKey key) | accessibility: Public; abstract: False; sealed: False; static: False; virtual: False; override: False
-Method: public TValue global::LoadingCache.LoadingCache<TKey, TValue>.Get(TKey key) | init-only: False
 Method: public TValue global::LoadingCache.SyncCacheDictionary<TKey, TValue>.GetOrAdd(TKey key, global::System.Func<TKey, TValue> valueFactory)
 Method: public TValue global::LoadingCache.SyncCacheDictionary<TKey, TValue>.GetOrAdd(TKey key, global::System.Func<TKey, TValue> valueFactory) | accessibility: Public; abstract: False; sealed: False; static: False; virtual: False; override: False
 Method: public TValue global::LoadingCache.SyncCacheDictionary<TKey, TValue>.GetOrAdd(TKey key, global::System.Func<TKey, TValue> valueFactory) | init-only: False
 Method: public TValue? global::LoadingCache.RemovalNotification<TKey, TValue>.Value.get
 Method: public TValue? global::LoadingCache.RemovalNotification<TKey, TValue>.Value.get | accessibility: Public; abstract: False; sealed: False; static: False; virtual: False; override: False
 Method: public TValue? global::LoadingCache.RemovalNotification<TKey, TValue>.Value.get | init-only: False
-Method: public bool global::LoadingCache.AsyncCache<TKey, TValue>.Invalidate(TKey key)
-Method: public bool global::LoadingCache.AsyncCache<TKey, TValue>.Invalidate(TKey key) | accessibility: Public; abstract: False; sealed: False; static: False; virtual: False; override: False
-Method: public bool global::LoadingCache.AsyncCache<TKey, TValue>.Invalidate(TKey key) | init-only: False
-Method: public bool global::LoadingCache.AsyncCache<TKey, TValue>.TryGetTask(TKey key, out global::System.Threading.Tasks.Task<TValue>? valueTask)
-Method: public bool global::LoadingCache.AsyncCache<TKey, TValue>.TryGetTask(TKey key, out global::System.Threading.Tasks.Task<TValue>? valueTask) | accessibility: Public; abstract: False; sealed: False; static: False; virtual: False; override: False
-Method: public bool global::LoadingCache.AsyncCache<TKey, TValue>.TryGetTask(TKey key, out global::System.Threading.Tasks.Task<TValue>? valueTask) | init-only: False
-Method: public bool global::LoadingCache.AsyncCache<TKey, TValue>.TryGetTask(TKey key, out global::System.Threading.Tasks.Task<TValue>? valueTask) | parameter 1 | attribute: System.Diagnostics.CodeAnalysis.NotNullWhenAttribute(true)
-Method: public bool global::LoadingCache.AsyncLoadingCache<TKey, TValue>.TryGet(TKey key, out TValue value)
-Method: public bool global::LoadingCache.AsyncLoadingCache<TKey, TValue>.TryGet(TKey key, out TValue value) | accessibility: Public; abstract: False; sealed: False; static: False; virtual: False; override: False
-Method: public bool global::LoadingCache.AsyncLoadingCache<TKey, TValue>.TryGet(TKey key, out TValue value) | init-only: False
-Method: public bool global::LoadingCache.AsyncLoadingCache<TKey, TValue>.TryGet(TKey key, out TValue value) | parameter 1 | attribute: System.Diagnostics.CodeAnalysis.MaybeNullWhenAttribute(false)
-Method: public bool global::LoadingCache.Cache<TKey, TValue>.Invalidate(TKey key)
-Method: public bool global::LoadingCache.Cache<TKey, TValue>.Invalidate(TKey key) | accessibility: Public; abstract: False; sealed: False; static: False; virtual: False; override: False
-Method: public bool global::LoadingCache.Cache<TKey, TValue>.Invalidate(TKey key) | init-only: False
-Method: public bool global::LoadingCache.Cache<TKey, TValue>.TryGet(TKey key, out TValue value)
-Method: public bool global::LoadingCache.Cache<TKey, TValue>.TryGet(TKey key, out TValue value) | accessibility: Public; abstract: False; sealed: False; static: False; virtual: False; override: False
-Method: public bool global::LoadingCache.Cache<TKey, TValue>.TryGet(TKey key, out TValue value) | init-only: False
-Method: public bool global::LoadingCache.Cache<TKey, TValue>.TryGet(TKey key, out TValue value) | parameter 1 | attribute: System.Diagnostics.CodeAnalysis.MaybeNullWhenAttribute(false)
 Method: public bool global::LoadingCache.CacheDictionary<TKey, TValue>.Contains(global::System.Collections.Generic.KeyValuePair<TKey, TValue> item)
 Method: public bool global::LoadingCache.CacheDictionary<TKey, TValue>.Contains(global::System.Collections.Generic.KeyValuePair<TKey, TValue> item) | accessibility: Public; abstract: False; sealed: False; static: False; virtual: False; override: False
 Method: public bool global::LoadingCache.CacheDictionary<TKey, TValue>.Contains(global::System.Collections.Generic.KeyValuePair<TKey, TValue> item) | init-only: False
@@ -324,9 +281,6 @@ Method: public double global::LoadingCache.OwnedCacheOptions<TKey, TValue>.Memor
 Method: public double global::LoadingCache.OwnedCacheOptions<TKey, TValue>.MemoryPressureTrimFraction.get
 Method: public double global::LoadingCache.OwnedCacheOptions<TKey, TValue>.MemoryPressureTrimFraction.get | accessibility: Public; abstract: False; sealed: False; static: False; virtual: False; override: False
 Method: public double global::LoadingCache.OwnedCacheOptions<TKey, TValue>.MemoryPressureTrimFraction.get | init-only: False
-Method: public global::LoadingCache.AsyncCacheDictionary<TKey, TValue> global::LoadingCache.AsyncCache<TKey, TValue>.AsDictionary()
-Method: public global::LoadingCache.AsyncCacheDictionary<TKey, TValue> global::LoadingCache.AsyncCache<TKey, TValue>.AsDictionary() | accessibility: Public; abstract: False; sealed: False; static: False; virtual: False; override: False
-Method: public global::LoadingCache.AsyncCacheDictionary<TKey, TValue> global::LoadingCache.AsyncCache<TKey, TValue>.AsDictionary() | init-only: False
 Method: public global::LoadingCache.CacheBuilder<TKey, TValue> global::LoadingCache.CacheBuilder<TKey, TValue>.Comparer(global::System.Collections.Generic.IEqualityComparer<TKey> comparer)
 Method: public global::LoadingCache.CacheBuilder<TKey, TValue> global::LoadingCache.CacheBuilder<TKey, TValue>.Comparer(global::System.Collections.Generic.IEqualityComparer<TKey> comparer) | accessibility: Public; abstract: False; sealed: False; static: False; virtual: False; override: False
 Method: public global::LoadingCache.CacheBuilder<TKey, TValue> global::LoadingCache.CacheBuilder<TKey, TValue>.Comparer(global::System.Collections.Generic.IEqualityComparer<TKey> comparer) | init-only: False
@@ -363,15 +317,6 @@ Method: public global::LoadingCache.CacheBuilder<TKey, TValue> global::LoadingCa
 Method: public global::LoadingCache.CacheBuilder<TKey, TValue> global::LoadingCache.CacheBuilder<TKey, TValue>.MaximumBulkKeys(int maximumBulkKeys)
 Method: public global::LoadingCache.CacheBuilder<TKey, TValue> global::LoadingCache.CacheBuilder<TKey, TValue>.MaximumBulkKeys(int maximumBulkKeys) | accessibility: Public; abstract: False; sealed: False; static: False; virtual: False; override: False
 Method: public global::LoadingCache.CacheBuilder<TKey, TValue> global::LoadingCache.CacheBuilder<TKey, TValue>.MaximumBulkKeys(int maximumBulkKeys) | init-only: False
-Method: public global::LoadingCache.CacheBuilder<TKey, TValue> global::LoadingCache.CacheBuilder<TKey, TValue>.MaximumResidentCount(int maximumResidentCount)
-Method: public global::LoadingCache.CacheBuilder<TKey, TValue> global::LoadingCache.CacheBuilder<TKey, TValue>.MaximumResidentCount(int maximumResidentCount) | accessibility: Public; abstract: False; sealed: False; static: False; virtual: False; override: False
-Method: public global::LoadingCache.CacheBuilder<TKey, TValue> global::LoadingCache.CacheBuilder<TKey, TValue>.MaximumResidentCount(int maximumResidentCount) | init-only: False
-Method: public global::LoadingCache.CacheBuilder<TKey, TValue> global::LoadingCache.CacheBuilder<TKey, TValue>.MaximumSize(int maximumSize)
-Method: public global::LoadingCache.CacheBuilder<TKey, TValue> global::LoadingCache.CacheBuilder<TKey, TValue>.MaximumSize(int maximumSize) | accessibility: Public; abstract: False; sealed: False; static: False; virtual: False; override: False
-Method: public global::LoadingCache.CacheBuilder<TKey, TValue> global::LoadingCache.CacheBuilder<TKey, TValue>.MaximumSize(int maximumSize) | init-only: False
-Method: public global::LoadingCache.CacheBuilder<TKey, TValue> global::LoadingCache.CacheBuilder<TKey, TValue>.MaximumWeight(long maximumWeight)
-Method: public global::LoadingCache.CacheBuilder<TKey, TValue> global::LoadingCache.CacheBuilder<TKey, TValue>.MaximumWeight(long maximumWeight) | accessibility: Public; abstract: False; sealed: False; static: False; virtual: False; override: False
-Method: public global::LoadingCache.CacheBuilder<TKey, TValue> global::LoadingCache.CacheBuilder<TKey, TValue>.MaximumWeight(long maximumWeight) | init-only: False
 Method: public global::LoadingCache.CacheBuilder<TKey, TValue> global::LoadingCache.CacheBuilder<TKey, TValue>.MemoryPressureEviction(global::System.TimeSpan samplingInterval, double pressureThreshold = 0.9, double trimFraction = 0.1, int maximumTrimCount = 256)
 Method: public global::LoadingCache.CacheBuilder<TKey, TValue> global::LoadingCache.CacheBuilder<TKey, TValue>.MemoryPressureEviction(global::System.TimeSpan samplingInterval, double pressureThreshold = 0.9, double trimFraction = 0.1, int maximumTrimCount = 256) | accessibility: Public; abstract: False; sealed: False; static: False; virtual: False; override: False
 Method: public global::LoadingCache.CacheBuilder<TKey, TValue> global::LoadingCache.CacheBuilder<TKey, TValue>.MemoryPressureEviction(global::System.TimeSpan samplingInterval, double pressureThreshold = 0.9, double trimFraction = 0.1, int maximumTrimCount = 256) | init-only: False
@@ -402,12 +347,6 @@ Method: public global::LoadingCache.CacheBuilder<TKey, TValue> global::LoadingCa
 Method: public global::LoadingCache.CacheBuilder<TKey, TValue> global::LoadingCache.CacheBuilder<TKey, TValue>.WeakValues()
 Method: public global::LoadingCache.CacheBuilder<TKey, TValue> global::LoadingCache.CacheBuilder<TKey, TValue>.WeakValues() | accessibility: Public; abstract: False; sealed: False; static: False; virtual: False; override: False
 Method: public global::LoadingCache.CacheBuilder<TKey, TValue> global::LoadingCache.CacheBuilder<TKey, TValue>.WeakValues() | init-only: False
-Method: public global::LoadingCache.CacheBuilder<TKey, TValue> global::LoadingCache.CacheBuilder<TKey, TValue>.Weigher(global::System.Func<TKey, TValue, long> weigher)
-Method: public global::LoadingCache.CacheBuilder<TKey, TValue> global::LoadingCache.CacheBuilder<TKey, TValue>.Weigher(global::System.Func<TKey, TValue, long> weigher) | accessibility: Public; abstract: False; sealed: False; static: False; virtual: False; override: False
-Method: public global::LoadingCache.CacheBuilder<TKey, TValue> global::LoadingCache.CacheBuilder<TKey, TValue>.Weigher(global::System.Func<TKey, TValue, long> weigher) | init-only: False
-Method: public global::LoadingCache.CacheBuilder<TKey, TValue>.CacheBuilder()
-Method: public global::LoadingCache.CacheBuilder<TKey, TValue>.CacheBuilder() | accessibility: Public; abstract: False; sealed: False; static: False; virtual: False; override: False
-Method: public global::LoadingCache.CacheBuilder<TKey, TValue>.CacheBuilder() | init-only: False
 Method: public global::LoadingCache.CacheLease<TValue> global::LoadingCache.OwnedCache<TKey, TValue>.PutAndLease(TKey key, TValue value)
 Method: public global::LoadingCache.CacheLease<TValue> global::LoadingCache.OwnedCache<TKey, TValue>.PutAndLease(TKey key, TValue value) | accessibility: Public; abstract: False; sealed: False; static: False; virtual: False; override: False
 Method: public global::LoadingCache.CacheLease<TValue> global::LoadingCache.OwnedCache<TKey, TValue>.PutAndLease(TKey key, TValue value) | init-only: False
@@ -429,30 +368,15 @@ Method: public global::LoadingCache.CacheMutationKind global::LoadingCache.Cache
 Method: public global::LoadingCache.CacheMutationKind.CacheMutationKind()
 Method: public global::LoadingCache.CacheMutationKind.CacheMutationKind() | accessibility: Public; abstract: False; sealed: False; static: False; virtual: False; override: False
 Method: public global::LoadingCache.CacheMutationKind.CacheMutationKind() | init-only: False
-Method: public global::LoadingCache.CacheNotificationStatistics global::LoadingCache.AsyncCache<TKey, TValue>.GetNotificationStatistics()
-Method: public global::LoadingCache.CacheNotificationStatistics global::LoadingCache.AsyncCache<TKey, TValue>.GetNotificationStatistics() | accessibility: Public; abstract: False; sealed: False; static: False; virtual: False; override: False
-Method: public global::LoadingCache.CacheNotificationStatistics global::LoadingCache.AsyncCache<TKey, TValue>.GetNotificationStatistics() | init-only: False
-Method: public global::LoadingCache.CacheNotificationStatistics global::LoadingCache.Cache<TKey, TValue>.GetNotificationStatistics()
-Method: public global::LoadingCache.CacheNotificationStatistics global::LoadingCache.Cache<TKey, TValue>.GetNotificationStatistics() | accessibility: Public; abstract: False; sealed: False; static: False; virtual: False; override: False
-Method: public global::LoadingCache.CacheNotificationStatistics global::LoadingCache.Cache<TKey, TValue>.GetNotificationStatistics() | init-only: False
 Method: public global::LoadingCache.CacheNotificationStatistics.CacheNotificationStatistics()
 Method: public global::LoadingCache.CacheNotificationStatistics.CacheNotificationStatistics() | accessibility: Public; abstract: False; sealed: False; static: False; virtual: False; override: False
 Method: public global::LoadingCache.CacheNotificationStatistics.CacheNotificationStatistics() | init-only: False
 Method: public global::LoadingCache.CacheNotificationStatistics.CacheNotificationStatistics(int Queued, bool IsDisposed, bool HandlerRunning, long Enqueued, long Invoked, long Delivered, long HandlerFailures, long DroppedFull, long DroppedSchedule, long DroppedShutdown, long ScheduleRejections)
 Method: public global::LoadingCache.CacheNotificationStatistics.CacheNotificationStatistics(int Queued, bool IsDisposed, bool HandlerRunning, long Enqueued, long Invoked, long Delivered, long HandlerFailures, long DroppedFull, long DroppedSchedule, long DroppedShutdown, long ScheduleRejections) | accessibility: Public; abstract: False; sealed: False; static: False; virtual: False; override: False
 Method: public global::LoadingCache.CacheNotificationStatistics.CacheNotificationStatistics(int Queued, bool IsDisposed, bool HandlerRunning, long Enqueued, long Invoked, long Delivered, long HandlerFailures, long DroppedFull, long DroppedSchedule, long DroppedShutdown, long ScheduleRejections) | init-only: False
-Method: public global::LoadingCache.CacheStatistics global::LoadingCache.AsyncCache<TKey, TValue>.Statistics.get
-Method: public global::LoadingCache.CacheStatistics global::LoadingCache.AsyncCache<TKey, TValue>.Statistics.get | accessibility: Public; abstract: False; sealed: False; static: False; virtual: False; override: False
-Method: public global::LoadingCache.CacheStatistics global::LoadingCache.AsyncCache<TKey, TValue>.Statistics.get | init-only: False
-Method: public global::LoadingCache.CacheStatistics global::LoadingCache.AsyncLoadingCache<TKey, TValue>.GetStatistics()
-Method: public global::LoadingCache.CacheStatistics global::LoadingCache.AsyncLoadingCache<TKey, TValue>.GetStatistics() | accessibility: Public; abstract: False; sealed: False; static: False; virtual: False; override: False
-Method: public global::LoadingCache.CacheStatistics global::LoadingCache.AsyncLoadingCache<TKey, TValue>.GetStatistics() | init-only: False
-Method: public global::LoadingCache.CacheStatistics global::LoadingCache.Cache<TKey, TValue>.Statistics.get
-Method: public global::LoadingCache.CacheStatistics global::LoadingCache.Cache<TKey, TValue>.Statistics.get | accessibility: Public; abstract: False; sealed: False; static: False; virtual: False; override: False
-Method: public global::LoadingCache.CacheStatistics global::LoadingCache.Cache<TKey, TValue>.Statistics.get | init-only: False
-Method: public global::LoadingCache.CacheStatistics global::LoadingCache.OwnedCache<TKey, TValue>.GetStatistics()
-Method: public global::LoadingCache.CacheStatistics global::LoadingCache.OwnedCache<TKey, TValue>.GetStatistics() | accessibility: Public; abstract: False; sealed: False; static: False; virtual: False; override: False
-Method: public global::LoadingCache.CacheStatistics global::LoadingCache.OwnedCache<TKey, TValue>.GetStatistics() | init-only: False
+Method: public global::LoadingCache.CacheStatistics global::LoadingCache.OwnedCache<TKey, TValue>.Statistics.get
+Method: public global::LoadingCache.CacheStatistics global::LoadingCache.OwnedCache<TKey, TValue>.Statistics.get | accessibility: Public; abstract: False; sealed: False; static: False; virtual: False; override: False
+Method: public global::LoadingCache.CacheStatistics global::LoadingCache.OwnedCache<TKey, TValue>.Statistics.get | init-only: False
 Method: public global::LoadingCache.CacheStatistics.CacheStatistics()
 Method: public global::LoadingCache.CacheStatistics.CacheStatistics() | accessibility: Public; abstract: False; sealed: False; static: False; virtual: False; override: False
 Method: public global::LoadingCache.CacheStatistics.CacheStatistics() | init-only: False
@@ -474,12 +398,6 @@ Method: public global::LoadingCache.IAsyncLoadingCache<TKey, TValue> global::Loa
 Method: public global::LoadingCache.ICache<TKey, TValue> global::LoadingCache.CacheBuilder<TKey, TValue>.Build()
 Method: public global::LoadingCache.ICache<TKey, TValue> global::LoadingCache.CacheBuilder<TKey, TValue>.Build() | accessibility: Public; abstract: False; sealed: False; static: False; virtual: False; override: False
 Method: public global::LoadingCache.ICache<TKey, TValue> global::LoadingCache.CacheBuilder<TKey, TValue>.Build() | init-only: False
-Method: public global::LoadingCache.ICachePolicy<TKey, TValue> global::LoadingCache.AsyncCache<TKey, TValue>.Policy.get
-Method: public global::LoadingCache.ICachePolicy<TKey, TValue> global::LoadingCache.AsyncCache<TKey, TValue>.Policy.get | accessibility: Public; abstract: False; sealed: False; static: False; virtual: False; override: False
-Method: public global::LoadingCache.ICachePolicy<TKey, TValue> global::LoadingCache.AsyncCache<TKey, TValue>.Policy.get | init-only: False
-Method: public global::LoadingCache.ICachePolicy<TKey, TValue> global::LoadingCache.Cache<TKey, TValue>.Policy.get
-Method: public global::LoadingCache.ICachePolicy<TKey, TValue> global::LoadingCache.Cache<TKey, TValue>.Policy.get | accessibility: Public; abstract: False; sealed: False; static: False; virtual: False; override: False
-Method: public global::LoadingCache.ICachePolicy<TKey, TValue> global::LoadingCache.Cache<TKey, TValue>.Policy.get | init-only: False
 Method: public global::LoadingCache.ILoadingCache<TKey, TValue> global::LoadingCache.CacheBuilder<TKey, TValue>.BuildLoading(global::LoadingCache.ISyncCacheLoader<TKey, TValue> loader)
 Method: public global::LoadingCache.ILoadingCache<TKey, TValue> global::LoadingCache.CacheBuilder<TKey, TValue>.BuildLoading(global::LoadingCache.ISyncCacheLoader<TKey, TValue> loader) | accessibility: Public; abstract: False; sealed: False; static: False; virtual: False; override: False
 Method: public global::LoadingCache.ILoadingCache<TKey, TValue> global::LoadingCache.CacheBuilder<TKey, TValue>.BuildLoading(global::LoadingCache.ISyncCacheLoader<TKey, TValue> loader) | init-only: False
@@ -507,18 +425,21 @@ Method: public global::LoadingCache.MemoryPressureStatistics.MemoryPressureStati
 Method: public global::LoadingCache.MemoryPressureStatistics.MemoryPressureStatistics(long Samples, long PressureSamples, long EvictedEntries, long SamplingErrors, global::System.Exception? LastSamplingError)
 Method: public global::LoadingCache.MemoryPressureStatistics.MemoryPressureStatistics(long Samples, long PressureSamples, long EvictedEntries, long SamplingErrors, global::System.Exception? LastSamplingError) | accessibility: Public; abstract: False; sealed: False; static: False; virtual: False; override: False
 Method: public global::LoadingCache.MemoryPressureStatistics.MemoryPressureStatistics(long Samples, long PressureSamples, long EvictedEntries, long SamplingErrors, global::System.Exception? LastSamplingError) | init-only: False
-Method: public global::LoadingCache.OwnedCacheDisposalStatistics global::LoadingCache.OwnedCache<TKey, TValue>.GetDisposalStatistics()
-Method: public global::LoadingCache.OwnedCacheDisposalStatistics global::LoadingCache.OwnedCache<TKey, TValue>.GetDisposalStatistics() | accessibility: Public; abstract: False; sealed: False; static: False; virtual: False; override: False
-Method: public global::LoadingCache.OwnedCacheDisposalStatistics global::LoadingCache.OwnedCache<TKey, TValue>.GetDisposalStatistics() | init-only: False
+Method: public global::LoadingCache.OwnedCacheDisposalStatistics global::LoadingCache.OwnedCache<TKey, TValue>.DisposalStatistics.get
+Method: public global::LoadingCache.OwnedCacheDisposalStatistics global::LoadingCache.OwnedCache<TKey, TValue>.DisposalStatistics.get | accessibility: Public; abstract: False; sealed: False; static: False; virtual: False; override: False
+Method: public global::LoadingCache.OwnedCacheDisposalStatistics global::LoadingCache.OwnedCache<TKey, TValue>.DisposalStatistics.get | init-only: False
 Method: public global::LoadingCache.OwnedCacheDisposalStatistics.OwnedCacheDisposalStatistics()
 Method: public global::LoadingCache.OwnedCacheDisposalStatistics.OwnedCacheDisposalStatistics() | accessibility: Public; abstract: False; sealed: False; static: False; virtual: False; override: False
 Method: public global::LoadingCache.OwnedCacheDisposalStatistics.OwnedCacheDisposalStatistics() | init-only: False
 Method: public global::LoadingCache.OwnedCacheDisposalStatistics.OwnedCacheDisposalStatistics(int activeValueCount, long pendingDisposals, global::System.Exception? lastDisposalError)
 Method: public global::LoadingCache.OwnedCacheDisposalStatistics.OwnedCacheDisposalStatistics(int activeValueCount, long pendingDisposals, global::System.Exception? lastDisposalError) | accessibility: Public; abstract: False; sealed: False; static: False; virtual: False; override: False
 Method: public global::LoadingCache.OwnedCacheDisposalStatistics.OwnedCacheDisposalStatistics(int activeValueCount, long pendingDisposals, global::System.Exception? lastDisposalError) | init-only: False
-Method: public global::LoadingCache.OwnedCacheOptions<TKey, TValue>.OwnedCacheOptions()
-Method: public global::LoadingCache.OwnedCacheOptions<TKey, TValue>.OwnedCacheOptions() | accessibility: Public; abstract: False; sealed: False; static: False; virtual: False; override: False
-Method: public global::LoadingCache.OwnedCacheOptions<TKey, TValue>.OwnedCacheOptions() | init-only: False
+Method: public global::LoadingCache.OwnedCacheOptions<TKey, TValue>.OwnedCacheOptions(int maximumSize, int maximumActiveValues)
+Method: public global::LoadingCache.OwnedCacheOptions<TKey, TValue>.OwnedCacheOptions(int maximumSize, int maximumActiveValues) | accessibility: Public; abstract: False; sealed: False; static: False; virtual: False; override: False
+Method: public global::LoadingCache.OwnedCacheOptions<TKey, TValue>.OwnedCacheOptions(int maximumSize, int maximumActiveValues) | init-only: False
+Method: public global::LoadingCache.OwnedCacheOptions<TKey, TValue>.OwnedCacheOptions(long maximumWeight, int maximumResidentCount, int maximumActiveValues, global::System.Func<TKey, TValue, long> weigher)
+Method: public global::LoadingCache.OwnedCacheOptions<TKey, TValue>.OwnedCacheOptions(long maximumWeight, int maximumResidentCount, int maximumActiveValues, global::System.Func<TKey, TValue, long> weigher) | accessibility: Public; abstract: False; sealed: False; static: False; virtual: False; override: False
+Method: public global::LoadingCache.OwnedCacheOptions<TKey, TValue>.OwnedCacheOptions(long maximumWeight, int maximumResidentCount, int maximumActiveValues, global::System.Func<TKey, TValue, long> weigher) | init-only: False
 Method: public global::LoadingCache.RemovalCause global::LoadingCache.RemovalNotification<TKey, TValue>.Cause.get
 Method: public global::LoadingCache.RemovalCause global::LoadingCache.RemovalNotification<TKey, TValue>.Cause.get | accessibility: Public; abstract: False; sealed: False; static: False; virtual: False; override: False
 Method: public global::LoadingCache.RemovalCause global::LoadingCache.RemovalNotification<TKey, TValue>.Cause.get | init-only: False
@@ -531,9 +452,6 @@ Method: public global::LoadingCache.RemovalNotification<TKey, TValue>.RemovalNot
 Method: public global::LoadingCache.RemovalNotification<TKey, TValue>.RemovalNotification(TKey? Key, TValue? Value, global::LoadingCache.RemovalCause Cause, long Weight)
 Method: public global::LoadingCache.RemovalNotification<TKey, TValue>.RemovalNotification(TKey? Key, TValue? Value, global::LoadingCache.RemovalCause Cause, long Weight) | accessibility: Public; abstract: False; sealed: False; static: False; virtual: False; override: False
 Method: public global::LoadingCache.RemovalNotification<TKey, TValue>.RemovalNotification(TKey? Key, TValue? Value, global::LoadingCache.RemovalCause Cause, long Weight) | init-only: False
-Method: public global::LoadingCache.SyncCacheDictionary<TKey, TValue> global::LoadingCache.Cache<TKey, TValue>.AsDictionary()
-Method: public global::LoadingCache.SyncCacheDictionary<TKey, TValue> global::LoadingCache.Cache<TKey, TValue>.AsDictionary() | accessibility: Public; abstract: False; sealed: False; static: False; virtual: False; override: False
-Method: public global::LoadingCache.SyncCacheDictionary<TKey, TValue> global::LoadingCache.Cache<TKey, TValue>.AsDictionary() | init-only: False
 Method: public global::System.Collections.Generic.ICollection<TKey> global::LoadingCache.CacheDictionary<TKey, TValue>.Keys.get
 Method: public global::System.Collections.Generic.ICollection<TKey> global::LoadingCache.CacheDictionary<TKey, TValue>.Keys.get | accessibility: Public; abstract: False; sealed: False; static: False; virtual: False; override: False
 Method: public global::System.Collections.Generic.ICollection<TKey> global::LoadingCache.CacheDictionary<TKey, TValue>.Keys.get | init-only: False
@@ -546,12 +464,6 @@ Method: public global::System.Collections.Generic.IEnumerator<global::System.Col
 Method: public global::System.Collections.Generic.IEqualityComparer<TKey>? global::LoadingCache.OwnedCacheOptions<TKey, TValue>.Comparer.get
 Method: public global::System.Collections.Generic.IEqualityComparer<TKey>? global::LoadingCache.OwnedCacheOptions<TKey, TValue>.Comparer.get | accessibility: Public; abstract: False; sealed: False; static: False; virtual: False; override: False
 Method: public global::System.Collections.Generic.IEqualityComparer<TKey>? global::LoadingCache.OwnedCacheOptions<TKey, TValue>.Comparer.get | init-only: False
-Method: public global::System.Collections.Generic.IReadOnlyDictionary<TKey, TValue> global::LoadingCache.Cache<TKey, TValue>.GetAllPresent(global::System.Collections.Generic.IEnumerable<TKey> keys)
-Method: public global::System.Collections.Generic.IReadOnlyDictionary<TKey, TValue> global::LoadingCache.Cache<TKey, TValue>.GetAllPresent(global::System.Collections.Generic.IEnumerable<TKey> keys) | accessibility: Public; abstract: False; sealed: False; static: False; virtual: False; override: False
-Method: public global::System.Collections.Generic.IReadOnlyDictionary<TKey, TValue> global::LoadingCache.Cache<TKey, TValue>.GetAllPresent(global::System.Collections.Generic.IEnumerable<TKey> keys) | init-only: False
-Method: public global::System.Collections.Generic.IReadOnlyDictionary<TKey, TValue> global::LoadingCache.LoadingCache<TKey, TValue>.GetAll(global::System.Collections.Generic.IEnumerable<TKey> keys)
-Method: public global::System.Collections.Generic.IReadOnlyDictionary<TKey, TValue> global::LoadingCache.LoadingCache<TKey, TValue>.GetAll(global::System.Collections.Generic.IEnumerable<TKey> keys) | accessibility: Public; abstract: False; sealed: False; static: False; virtual: False; override: False
-Method: public global::System.Collections.Generic.IReadOnlyDictionary<TKey, TValue> global::LoadingCache.LoadingCache<TKey, TValue>.GetAll(global::System.Collections.Generic.IEnumerable<TKey> keys) | init-only: False
 Method: public global::System.Exception? global::LoadingCache.MemoryPressureStatistics.LastSamplingError.get
 Method: public global::System.Exception? global::LoadingCache.MemoryPressureStatistics.LastSamplingError.get | accessibility: Public; abstract: False; sealed: False; static: False; virtual: False; override: False
 Method: public global::System.Exception? global::LoadingCache.MemoryPressureStatistics.LastSamplingError.get | init-only: False
@@ -561,33 +473,15 @@ Method: public global::System.Exception? global::LoadingCache.OwnedCacheDisposal
 Method: public global::System.Func<TKey, TValue, long>? global::LoadingCache.OwnedCacheOptions<TKey, TValue>.Weigher.get
 Method: public global::System.Func<TKey, TValue, long>? global::LoadingCache.OwnedCacheOptions<TKey, TValue>.Weigher.get | accessibility: Public; abstract: False; sealed: False; static: False; virtual: False; override: False
 Method: public global::System.Func<TKey, TValue, long>? global::LoadingCache.OwnedCacheOptions<TKey, TValue>.Weigher.get | init-only: False
-Method: public global::System.Threading.Tasks.Task<TValue> global::LoadingCache.LoadingCache<TKey, TValue>.RefreshAsync(TKey key, global::System.Threading.CancellationToken cancellationToken = default(global::System.Threading.CancellationToken))
-Method: public global::System.Threading.Tasks.Task<TValue> global::LoadingCache.LoadingCache<TKey, TValue>.RefreshAsync(TKey key, global::System.Threading.CancellationToken cancellationToken = default(global::System.Threading.CancellationToken)) | accessibility: Public; abstract: False; sealed: False; static: False; virtual: False; override: False
-Method: public global::System.Threading.Tasks.Task<TValue> global::LoadingCache.LoadingCache<TKey, TValue>.RefreshAsync(TKey key, global::System.Threading.CancellationToken cancellationToken = default(global::System.Threading.CancellationToken)) | init-only: False
-Method: public global::System.Threading.Tasks.ValueTask global::LoadingCache.AsyncCache<TKey, TValue>.DisposeAsync()
-Method: public global::System.Threading.Tasks.ValueTask global::LoadingCache.AsyncCache<TKey, TValue>.DisposeAsync() | accessibility: Public; abstract: False; sealed: False; static: False; virtual: False; override: False
-Method: public global::System.Threading.Tasks.ValueTask global::LoadingCache.AsyncCache<TKey, TValue>.DisposeAsync() | init-only: False
 Method: public global::System.Threading.Tasks.ValueTask global::LoadingCache.CacheLease<TValue>.DisposeAsync()
 Method: public global::System.Threading.Tasks.ValueTask global::LoadingCache.CacheLease<TValue>.DisposeAsync() | accessibility: Public; abstract: False; sealed: False; static: False; virtual: False; override: False
 Method: public global::System.Threading.Tasks.ValueTask global::LoadingCache.CacheLease<TValue>.DisposeAsync() | init-only: False
 Method: public global::System.Threading.Tasks.ValueTask global::LoadingCache.OwnedCache<TKey, TValue>.DisposeAsync()
 Method: public global::System.Threading.Tasks.ValueTask global::LoadingCache.OwnedCache<TKey, TValue>.DisposeAsync() | accessibility: Public; abstract: False; sealed: False; static: False; virtual: False; override: False
 Method: public global::System.Threading.Tasks.ValueTask global::LoadingCache.OwnedCache<TKey, TValue>.DisposeAsync() | init-only: False
-Method: public global::System.Threading.Tasks.ValueTask<TValue> global::LoadingCache.AsyncCache<TKey, TValue>.GetOrAddAsync(TKey key, global::System.Func<TKey, global::System.Threading.CancellationToken, global::System.Threading.Tasks.Task<TValue>> valueFactory, global::System.Threading.CancellationToken cancellationToken = default(global::System.Threading.CancellationToken))
-Method: public global::System.Threading.Tasks.ValueTask<TValue> global::LoadingCache.AsyncCache<TKey, TValue>.GetOrAddAsync(TKey key, global::System.Func<TKey, global::System.Threading.CancellationToken, global::System.Threading.Tasks.Task<TValue>> valueFactory, global::System.Threading.CancellationToken cancellationToken = default(global::System.Threading.CancellationToken)) | accessibility: Public; abstract: False; sealed: False; static: False; virtual: False; override: False
-Method: public global::System.Threading.Tasks.ValueTask<TValue> global::LoadingCache.AsyncCache<TKey, TValue>.GetOrAddAsync(TKey key, global::System.Func<TKey, global::System.Threading.CancellationToken, global::System.Threading.Tasks.Task<TValue>> valueFactory, global::System.Threading.CancellationToken cancellationToken = default(global::System.Threading.CancellationToken)) | init-only: False
 Method: public global::System.Threading.Tasks.ValueTask<TValue> global::LoadingCache.AsyncCacheDictionary<TKey, TValue>.GetOrAddAsync(TKey key, global::System.Func<TKey, global::System.Threading.CancellationToken, global::System.Threading.Tasks.Task<TValue>> valueFactory, global::System.Threading.CancellationToken cancellationToken = default(global::System.Threading.CancellationToken))
 Method: public global::System.Threading.Tasks.ValueTask<TValue> global::LoadingCache.AsyncCacheDictionary<TKey, TValue>.GetOrAddAsync(TKey key, global::System.Func<TKey, global::System.Threading.CancellationToken, global::System.Threading.Tasks.Task<TValue>> valueFactory, global::System.Threading.CancellationToken cancellationToken = default(global::System.Threading.CancellationToken)) | accessibility: Public; abstract: False; sealed: False; static: False; virtual: False; override: False
 Method: public global::System.Threading.Tasks.ValueTask<TValue> global::LoadingCache.AsyncCacheDictionary<TKey, TValue>.GetOrAddAsync(TKey key, global::System.Func<TKey, global::System.Threading.CancellationToken, global::System.Threading.Tasks.Task<TValue>> valueFactory, global::System.Threading.CancellationToken cancellationToken = default(global::System.Threading.CancellationToken)) | init-only: False
-Method: public global::System.Threading.Tasks.ValueTask<TValue> global::LoadingCache.AsyncLoadingCache<TKey, TValue>.GetAsync(TKey key, global::System.Threading.CancellationToken cancellationToken = default(global::System.Threading.CancellationToken))
-Method: public global::System.Threading.Tasks.ValueTask<TValue> global::LoadingCache.AsyncLoadingCache<TKey, TValue>.GetAsync(TKey key, global::System.Threading.CancellationToken cancellationToken = default(global::System.Threading.CancellationToken)) | accessibility: Public; abstract: False; sealed: False; static: False; virtual: False; override: False
-Method: public global::System.Threading.Tasks.ValueTask<TValue> global::LoadingCache.AsyncLoadingCache<TKey, TValue>.GetAsync(TKey key, global::System.Threading.CancellationToken cancellationToken = default(global::System.Threading.CancellationToken)) | init-only: False
-Method: public global::System.Threading.Tasks.ValueTask<TValue> global::LoadingCache.AsyncLoadingCache<TKey, TValue>.RefreshAsync(TKey key, global::System.Threading.CancellationToken cancellationToken = default(global::System.Threading.CancellationToken))
-Method: public global::System.Threading.Tasks.ValueTask<TValue> global::LoadingCache.AsyncLoadingCache<TKey, TValue>.RefreshAsync(TKey key, global::System.Threading.CancellationToken cancellationToken = default(global::System.Threading.CancellationToken)) | accessibility: Public; abstract: False; sealed: False; static: False; virtual: False; override: False
-Method: public global::System.Threading.Tasks.ValueTask<TValue> global::LoadingCache.AsyncLoadingCache<TKey, TValue>.RefreshAsync(TKey key, global::System.Threading.CancellationToken cancellationToken = default(global::System.Threading.CancellationToken)) | init-only: False
-Method: public global::System.Threading.Tasks.ValueTask<global::System.Collections.Generic.IReadOnlyDictionary<TKey, TValue>> global::LoadingCache.AsyncLoadingCache<TKey, TValue>.GetAllAsync(global::System.Collections.Generic.IEnumerable<TKey> keys, global::System.Threading.CancellationToken cancellationToken = default(global::System.Threading.CancellationToken))
-Method: public global::System.Threading.Tasks.ValueTask<global::System.Collections.Generic.IReadOnlyDictionary<TKey, TValue>> global::LoadingCache.AsyncLoadingCache<TKey, TValue>.GetAllAsync(global::System.Collections.Generic.IEnumerable<TKey> keys, global::System.Threading.CancellationToken cancellationToken = default(global::System.Threading.CancellationToken)) | accessibility: Public; abstract: False; sealed: False; static: False; virtual: False; override: False
-Method: public global::System.Threading.Tasks.ValueTask<global::System.Collections.Generic.IReadOnlyDictionary<TKey, TValue>> global::LoadingCache.AsyncLoadingCache<TKey, TValue>.GetAllAsync(global::System.Collections.Generic.IEnumerable<TKey> keys, global::System.Threading.CancellationToken cancellationToken = default(global::System.Threading.CancellationToken)) | init-only: False
 Method: public global::System.TimeProvider global::LoadingCache.OwnedCacheOptions<TKey, TValue>.TimeProvider.get
 Method: public global::System.TimeProvider global::LoadingCache.OwnedCacheOptions<TKey, TValue>.TimeProvider.get | accessibility: Public; abstract: False; sealed: False; static: False; virtual: False; override: False
 Method: public global::System.TimeProvider global::LoadingCache.OwnedCacheOptions<TKey, TValue>.TimeProvider.get | init-only: False
@@ -603,18 +497,15 @@ Method: public global::System.TimeSpan? global::LoadingCache.OwnedCacheOptions<T
 Method: public global::System.TimeSpan? global::LoadingCache.OwnedCacheOptions<TKey, TValue>.MemoryPressureSamplingInterval.get
 Method: public global::System.TimeSpan? global::LoadingCache.OwnedCacheOptions<TKey, TValue>.MemoryPressureSamplingInterval.get | accessibility: Public; abstract: False; sealed: False; static: False; virtual: False; override: False
 Method: public global::System.TimeSpan? global::LoadingCache.OwnedCacheOptions<TKey, TValue>.MemoryPressureSamplingInterval.get | init-only: False
-Method: public int global::LoadingCache.Cache<TKey, TValue>.Invalidate(global::System.Collections.Generic.IEnumerable<TKey> keys)
-Method: public int global::LoadingCache.Cache<TKey, TValue>.Invalidate(global::System.Collections.Generic.IEnumerable<TKey> keys) | accessibility: Public; abstract: False; sealed: False; static: False; virtual: False; override: False
-Method: public int global::LoadingCache.Cache<TKey, TValue>.Invalidate(global::System.Collections.Generic.IEnumerable<TKey> keys) | init-only: False
 Method: public int global::LoadingCache.CacheDictionary<TKey, TValue>.Count.get
 Method: public int global::LoadingCache.CacheDictionary<TKey, TValue>.Count.get | accessibility: Public; abstract: False; sealed: False; static: False; virtual: False; override: False
 Method: public int global::LoadingCache.CacheDictionary<TKey, TValue>.Count.get | init-only: False
 Method: public int global::LoadingCache.CacheNotificationStatistics.Queued.get
 Method: public int global::LoadingCache.CacheNotificationStatistics.Queued.get | accessibility: Public; abstract: False; sealed: False; static: False; virtual: False; override: False
 Method: public int global::LoadingCache.CacheNotificationStatistics.Queued.get | init-only: False
-Method: public int global::LoadingCache.OwnedCache<TKey, TValue>.Invalidate(global::System.Collections.Generic.IEnumerable<TKey> keys)
-Method: public int global::LoadingCache.OwnedCache<TKey, TValue>.Invalidate(global::System.Collections.Generic.IEnumerable<TKey> keys) | accessibility: Public; abstract: False; sealed: False; static: False; virtual: False; override: False
-Method: public int global::LoadingCache.OwnedCache<TKey, TValue>.Invalidate(global::System.Collections.Generic.IEnumerable<TKey> keys) | init-only: False
+Method: public int global::LoadingCache.OwnedCache<TKey, TValue>.InvalidateAll(global::System.Collections.Generic.IEnumerable<TKey> keys)
+Method: public int global::LoadingCache.OwnedCache<TKey, TValue>.InvalidateAll(global::System.Collections.Generic.IEnumerable<TKey> keys) | accessibility: Public; abstract: False; sealed: False; static: False; virtual: False; override: False
+Method: public int global::LoadingCache.OwnedCache<TKey, TValue>.InvalidateAll(global::System.Collections.Generic.IEnumerable<TKey> keys) | init-only: False
 Method: public int global::LoadingCache.OwnedCache<TKey, TValue>.RetryPendingDisposals()
 Method: public int global::LoadingCache.OwnedCache<TKey, TValue>.RetryPendingDisposals() | accessibility: Public; abstract: False; sealed: False; static: False; virtual: False; override: False
 Method: public int global::LoadingCache.OwnedCache<TKey, TValue>.RetryPendingDisposals() | init-only: False
@@ -633,12 +524,6 @@ Method: public int? global::LoadingCache.OwnedCacheOptions<TKey, TValue>.Maximum
 Method: public int? global::LoadingCache.OwnedCacheOptions<TKey, TValue>.MaximumSize.get
 Method: public int? global::LoadingCache.OwnedCacheOptions<TKey, TValue>.MaximumSize.get | accessibility: Public; abstract: False; sealed: False; static: False; virtual: False; override: False
 Method: public int? global::LoadingCache.OwnedCacheOptions<TKey, TValue>.MaximumSize.get | init-only: False
-Method: public long global::LoadingCache.AsyncCache<TKey, TValue>.EstimatedCount.get
-Method: public long global::LoadingCache.AsyncCache<TKey, TValue>.EstimatedCount.get | accessibility: Public; abstract: False; sealed: False; static: False; virtual: False; override: False
-Method: public long global::LoadingCache.AsyncCache<TKey, TValue>.EstimatedCount.get | init-only: False
-Method: public long global::LoadingCache.Cache<TKey, TValue>.EstimatedCount.get
-Method: public long global::LoadingCache.Cache<TKey, TValue>.EstimatedCount.get | accessibility: Public; abstract: False; sealed: False; static: False; virtual: False; override: False
-Method: public long global::LoadingCache.Cache<TKey, TValue>.EstimatedCount.get | init-only: False
 Method: public long global::LoadingCache.CacheNotificationStatistics.Delivered.get
 Method: public long global::LoadingCache.CacheNotificationStatistics.Delivered.get | accessibility: Public; abstract: False; sealed: False; static: False; virtual: False; override: False
 Method: public long global::LoadingCache.CacheNotificationStatistics.Delivered.get | init-only: False
@@ -870,9 +755,12 @@ Method: public static bool global::LoadingCache.RemovalNotification<TKey, TValue
 Method: public static bool global::LoadingCache.RemovalNotification<TKey, TValue>.operator ==(global::LoadingCache.RemovalNotification<TKey, TValue> left, global::LoadingCache.RemovalNotification<TKey, TValue> right)
 Method: public static bool global::LoadingCache.RemovalNotification<TKey, TValue>.operator ==(global::LoadingCache.RemovalNotification<TKey, TValue> left, global::LoadingCache.RemovalNotification<TKey, TValue> right) | accessibility: Public; abstract: False; sealed: False; static: True; virtual: False; override: False
 Method: public static bool global::LoadingCache.RemovalNotification<TKey, TValue>.operator ==(global::LoadingCache.RemovalNotification<TKey, TValue> left, global::LoadingCache.RemovalNotification<TKey, TValue> right) | init-only: False
-Method: public static global::LoadingCache.CacheBuilder<TKey, TValue> global::LoadingCache.CacheBuilder.Create<TKey, TValue>() where TKey : notnull where TValue : notnull
-Method: public static global::LoadingCache.CacheBuilder<TKey, TValue> global::LoadingCache.CacheBuilder.Create<TKey, TValue>() where TKey : notnull where TValue : notnull | accessibility: Public; abstract: False; sealed: False; static: True; virtual: False; override: False
-Method: public static global::LoadingCache.CacheBuilder<TKey, TValue> global::LoadingCache.CacheBuilder.Create<TKey, TValue>() where TKey : notnull where TValue : notnull | init-only: False
+Method: public static global::LoadingCache.CacheBuilder<TKey, TValue> global::LoadingCache.CacheBuilder.Create<TKey, TValue>(int maximumSize) where TKey : notnull where TValue : notnull
+Method: public static global::LoadingCache.CacheBuilder<TKey, TValue> global::LoadingCache.CacheBuilder.Create<TKey, TValue>(int maximumSize) where TKey : notnull where TValue : notnull | accessibility: Public; abstract: False; sealed: False; static: True; virtual: False; override: False
+Method: public static global::LoadingCache.CacheBuilder<TKey, TValue> global::LoadingCache.CacheBuilder.Create<TKey, TValue>(int maximumSize) where TKey : notnull where TValue : notnull | init-only: False
+Method: public static global::LoadingCache.CacheBuilder<TKey, TValue> global::LoadingCache.CacheBuilder.CreateWeighted<TKey, TValue>(long maximumWeight, int maximumResidentCount, global::System.Func<TKey, TValue, long> weigher) where TKey : notnull where TValue : notnull
+Method: public static global::LoadingCache.CacheBuilder<TKey, TValue> global::LoadingCache.CacheBuilder.CreateWeighted<TKey, TValue>(long maximumWeight, int maximumResidentCount, global::System.Func<TKey, TValue, long> weigher) where TKey : notnull where TValue : notnull | accessibility: Public; abstract: False; sealed: False; static: True; virtual: False; override: False
+Method: public static global::LoadingCache.CacheBuilder<TKey, TValue> global::LoadingCache.CacheBuilder.CreateWeighted<TKey, TValue>(long maximumWeight, int maximumResidentCount, global::System.Func<TKey, TValue, long> weigher) where TKey : notnull where TValue : notnull | init-only: False
 Method: public static global::LoadingCache.CacheMutation<TValue> global::LoadingCache.CacheMutation.Keep<TValue>() where TValue : notnull
 Method: public static global::LoadingCache.CacheMutation<TValue> global::LoadingCache.CacheMutation.Keep<TValue>() where TValue : notnull | accessibility: Public; abstract: False; sealed: False; static: True; virtual: False; override: False
 Method: public static global::LoadingCache.CacheMutation<TValue> global::LoadingCache.CacheMutation.Keep<TValue>() where TValue : notnull | init-only: False
@@ -897,42 +785,6 @@ Method: public static global::LoadingCache.OwnedCache<TKey, TValue> global::Load
 Method: public static global::LoadingCache.OwnedCache<TKey, TValue> global::LoadingCache.OwnedCache.CreateAsync<TKey, TValue>(global::LoadingCache.OwnedCacheOptions<TKey, TValue> options, global::System.Func<TValue, global::System.Threading.Tasks.ValueTask> disposeValueAsync) where TKey : notnull where TValue : class
 Method: public static global::LoadingCache.OwnedCache<TKey, TValue> global::LoadingCache.OwnedCache.CreateAsync<TKey, TValue>(global::LoadingCache.OwnedCacheOptions<TKey, TValue> options, global::System.Func<TValue, global::System.Threading.Tasks.ValueTask> disposeValueAsync) where TKey : notnull where TValue : class | accessibility: Public; abstract: False; sealed: False; static: True; virtual: False; override: False
 Method: public static global::LoadingCache.OwnedCache<TKey, TValue> global::LoadingCache.OwnedCache.CreateAsync<TKey, TValue>(global::LoadingCache.OwnedCacheOptions<TKey, TValue> options, global::System.Func<TValue, global::System.Threading.Tasks.ValueTask> disposeValueAsync) where TKey : notnull where TValue : class | init-only: False
-Method: public void global::LoadingCache.AsyncCache<TKey, TValue>.CleanUp()
-Method: public void global::LoadingCache.AsyncCache<TKey, TValue>.CleanUp() | accessibility: Public; abstract: False; sealed: False; static: False; virtual: False; override: False
-Method: public void global::LoadingCache.AsyncCache<TKey, TValue>.CleanUp() | init-only: False
-Method: public void global::LoadingCache.AsyncCache<TKey, TValue>.Clear()
-Method: public void global::LoadingCache.AsyncCache<TKey, TValue>.Clear() | accessibility: Public; abstract: False; sealed: False; static: False; virtual: False; override: False
-Method: public void global::LoadingCache.AsyncCache<TKey, TValue>.Clear() | init-only: False
-Method: public void global::LoadingCache.AsyncCache<TKey, TValue>.Put(TKey key, TValue value, global::System.TimeSpan duration)
-Method: public void global::LoadingCache.AsyncCache<TKey, TValue>.Put(TKey key, TValue value, global::System.TimeSpan duration) | accessibility: Public; abstract: False; sealed: False; static: False; virtual: False; override: False
-Method: public void global::LoadingCache.AsyncCache<TKey, TValue>.Put(TKey key, TValue value, global::System.TimeSpan duration) | init-only: False
-Method: public void global::LoadingCache.AsyncCache<TKey, TValue>.Put(TKey key, global::System.Threading.Tasks.Task<TValue> valueTask)
-Method: public void global::LoadingCache.AsyncCache<TKey, TValue>.Put(TKey key, global::System.Threading.Tasks.Task<TValue> valueTask) | accessibility: Public; abstract: False; sealed: False; static: False; virtual: False; override: False
-Method: public void global::LoadingCache.AsyncCache<TKey, TValue>.Put(TKey key, global::System.Threading.Tasks.Task<TValue> valueTask) | init-only: False
-Method: public void global::LoadingCache.AsyncLoadingCache<TKey, TValue>.Set(TKey key, TValue value)
-Method: public void global::LoadingCache.AsyncLoadingCache<TKey, TValue>.Set(TKey key, TValue value) | accessibility: Public; abstract: False; sealed: False; static: False; virtual: False; override: False
-Method: public void global::LoadingCache.AsyncLoadingCache<TKey, TValue>.Set(TKey key, TValue value) | init-only: False
-Method: public void global::LoadingCache.AsyncLoadingCache<TKey, TValue>.Set(TKey key, TValue value, global::System.TimeSpan duration)
-Method: public void global::LoadingCache.AsyncLoadingCache<TKey, TValue>.Set(TKey key, TValue value, global::System.TimeSpan duration) | accessibility: Public; abstract: False; sealed: False; static: False; virtual: False; override: False
-Method: public void global::LoadingCache.AsyncLoadingCache<TKey, TValue>.Set(TKey key, TValue value, global::System.TimeSpan duration) | init-only: False
-Method: public void global::LoadingCache.Cache<TKey, TValue>.CleanUp()
-Method: public void global::LoadingCache.Cache<TKey, TValue>.CleanUp() | accessibility: Public; abstract: False; sealed: False; static: False; virtual: False; override: False
-Method: public void global::LoadingCache.Cache<TKey, TValue>.CleanUp() | init-only: False
-Method: public void global::LoadingCache.Cache<TKey, TValue>.Clear()
-Method: public void global::LoadingCache.Cache<TKey, TValue>.Clear() | accessibility: Public; abstract: False; sealed: False; static: False; virtual: False; override: False
-Method: public void global::LoadingCache.Cache<TKey, TValue>.Clear() | init-only: False
-Method: public void global::LoadingCache.Cache<TKey, TValue>.Dispose()
-Method: public void global::LoadingCache.Cache<TKey, TValue>.Dispose() | accessibility: Public; abstract: False; sealed: False; static: False; virtual: False; override: False
-Method: public void global::LoadingCache.Cache<TKey, TValue>.Dispose() | init-only: False
-Method: public void global::LoadingCache.Cache<TKey, TValue>.Put(TKey key, TValue value)
-Method: public void global::LoadingCache.Cache<TKey, TValue>.Put(TKey key, TValue value) | accessibility: Public; abstract: False; sealed: False; static: False; virtual: False; override: False
-Method: public void global::LoadingCache.Cache<TKey, TValue>.Put(TKey key, TValue value) | init-only: False
-Method: public void global::LoadingCache.Cache<TKey, TValue>.Put(TKey key, TValue value, global::System.TimeSpan duration)
-Method: public void global::LoadingCache.Cache<TKey, TValue>.Put(TKey key, TValue value, global::System.TimeSpan duration) | accessibility: Public; abstract: False; sealed: False; static: False; virtual: False; override: False
-Method: public void global::LoadingCache.Cache<TKey, TValue>.Put(TKey key, TValue value, global::System.TimeSpan duration) | init-only: False
-Method: public void global::LoadingCache.Cache<TKey, TValue>.PutAll(global::System.Collections.Generic.IEnumerable<global::System.Collections.Generic.KeyValuePair<TKey, TValue>> values)
-Method: public void global::LoadingCache.Cache<TKey, TValue>.PutAll(global::System.Collections.Generic.IEnumerable<global::System.Collections.Generic.KeyValuePair<TKey, TValue>> values) | accessibility: Public; abstract: False; sealed: False; static: False; virtual: False; override: False
-Method: public void global::LoadingCache.Cache<TKey, TValue>.PutAll(global::System.Collections.Generic.IEnumerable<global::System.Collections.Generic.KeyValuePair<TKey, TValue>> values) | init-only: False
 Method: public void global::LoadingCache.CacheDictionary<TKey, TValue>.Add(TKey key, TValue value)
 Method: public void global::LoadingCache.CacheDictionary<TKey, TValue>.Add(TKey key, TValue value) | accessibility: Public; abstract: False; sealed: False; static: False; virtual: False; override: False
 Method: public void global::LoadingCache.CacheDictionary<TKey, TValue>.Add(TKey key, TValue value) | init-only: False
@@ -1029,18 +881,6 @@ Method: public void global::LoadingCache.OwnedCacheOptions<TKey, TValue>.ExpireA
 Method: public void global::LoadingCache.OwnedCacheOptions<TKey, TValue>.ExpireAfterWrite.init
 Method: public void global::LoadingCache.OwnedCacheOptions<TKey, TValue>.ExpireAfterWrite.init | accessibility: Public; abstract: False; sealed: False; static: False; virtual: False; override: False
 Method: public void global::LoadingCache.OwnedCacheOptions<TKey, TValue>.ExpireAfterWrite.init | init-only: True
-Method: public void global::LoadingCache.OwnedCacheOptions<TKey, TValue>.MaximumActiveValues.init
-Method: public void global::LoadingCache.OwnedCacheOptions<TKey, TValue>.MaximumActiveValues.init | accessibility: Public; abstract: False; sealed: False; static: False; virtual: False; override: False
-Method: public void global::LoadingCache.OwnedCacheOptions<TKey, TValue>.MaximumActiveValues.init | init-only: True
-Method: public void global::LoadingCache.OwnedCacheOptions<TKey, TValue>.MaximumResidentCount.init
-Method: public void global::LoadingCache.OwnedCacheOptions<TKey, TValue>.MaximumResidentCount.init | accessibility: Public; abstract: False; sealed: False; static: False; virtual: False; override: False
-Method: public void global::LoadingCache.OwnedCacheOptions<TKey, TValue>.MaximumResidentCount.init | init-only: True
-Method: public void global::LoadingCache.OwnedCacheOptions<TKey, TValue>.MaximumSize.init
-Method: public void global::LoadingCache.OwnedCacheOptions<TKey, TValue>.MaximumSize.init | accessibility: Public; abstract: False; sealed: False; static: False; virtual: False; override: False
-Method: public void global::LoadingCache.OwnedCacheOptions<TKey, TValue>.MaximumSize.init | init-only: True
-Method: public void global::LoadingCache.OwnedCacheOptions<TKey, TValue>.MaximumWeight.init
-Method: public void global::LoadingCache.OwnedCacheOptions<TKey, TValue>.MaximumWeight.init | accessibility: Public; abstract: False; sealed: False; static: False; virtual: False; override: False
-Method: public void global::LoadingCache.OwnedCacheOptions<TKey, TValue>.MaximumWeight.init | init-only: True
 Method: public void global::LoadingCache.OwnedCacheOptions<TKey, TValue>.MemoryPressureMaximumTrimCount.init
 Method: public void global::LoadingCache.OwnedCacheOptions<TKey, TValue>.MemoryPressureMaximumTrimCount.init | accessibility: Public; abstract: False; sealed: False; static: False; virtual: False; override: False
 Method: public void global::LoadingCache.OwnedCacheOptions<TKey, TValue>.MemoryPressureMaximumTrimCount.init | init-only: True
@@ -1062,9 +902,6 @@ Method: public void global::LoadingCache.OwnedCacheOptions<TKey, TValue>.RecordS
 Method: public void global::LoadingCache.OwnedCacheOptions<TKey, TValue>.TimeProvider.init
 Method: public void global::LoadingCache.OwnedCacheOptions<TKey, TValue>.TimeProvider.init | accessibility: Public; abstract: False; sealed: False; static: False; virtual: False; override: False
 Method: public void global::LoadingCache.OwnedCacheOptions<TKey, TValue>.TimeProvider.init | init-only: True
-Method: public void global::LoadingCache.OwnedCacheOptions<TKey, TValue>.Weigher.init
-Method: public void global::LoadingCache.OwnedCacheOptions<TKey, TValue>.Weigher.init | accessibility: Public; abstract: False; sealed: False; static: False; virtual: False; override: False
-Method: public void global::LoadingCache.OwnedCacheOptions<TKey, TValue>.Weigher.init | init-only: True
 Method: public void global::LoadingCache.RemovalNotification<TKey, TValue>.Cause.init
 Method: public void global::LoadingCache.RemovalNotification<TKey, TValue>.Cause.init | accessibility: Public; abstract: False; sealed: False; static: False; virtual: False; override: False
 Method: public void global::LoadingCache.RemovalNotification<TKey, TValue>.Cause.init | init-only: True
@@ -1080,60 +917,33 @@ Method: public void global::LoadingCache.RemovalNotification<TKey, TValue>.Value
 Method: public void global::LoadingCache.RemovalNotification<TKey, TValue>.Weight.init
 Method: public void global::LoadingCache.RemovalNotification<TKey, TValue>.Weight.init | accessibility: Public; abstract: False; sealed: False; static: False; virtual: False; override: False
 Method: public void global::LoadingCache.RemovalNotification<TKey, TValue>.Weight.init | init-only: True
-Method: void global::LoadingCache.IAsyncCache<TKey, TValue>.CleanUp()
-Method: void global::LoadingCache.IAsyncCache<TKey, TValue>.CleanUp() | accessibility: Public; abstract: True; sealed: False; static: False; virtual: False; override: False
-Method: void global::LoadingCache.IAsyncCache<TKey, TValue>.CleanUp() | init-only: False
-Method: void global::LoadingCache.IAsyncCache<TKey, TValue>.Clear()
-Method: void global::LoadingCache.IAsyncCache<TKey, TValue>.Clear() | accessibility: Public; abstract: True; sealed: False; static: False; virtual: False; override: False
-Method: void global::LoadingCache.IAsyncCache<TKey, TValue>.Clear() | init-only: False
-Method: void global::LoadingCache.IAsyncCache<TKey, TValue>.Put(TKey key, TValue value, global::System.TimeSpan duration)
-Method: void global::LoadingCache.IAsyncCache<TKey, TValue>.Put(TKey key, TValue value, global::System.TimeSpan duration) | accessibility: Public; abstract: True; sealed: False; static: False; virtual: False; override: False
-Method: void global::LoadingCache.IAsyncCache<TKey, TValue>.Put(TKey key, TValue value, global::System.TimeSpan duration) | init-only: False
-Method: void global::LoadingCache.IAsyncCache<TKey, TValue>.Put(TKey key, global::System.Threading.Tasks.Task<TValue> valueTask)
-Method: void global::LoadingCache.IAsyncCache<TKey, TValue>.Put(TKey key, global::System.Threading.Tasks.Task<TValue> valueTask) | accessibility: Public; abstract: True; sealed: False; static: False; virtual: False; override: False
-Method: void global::LoadingCache.IAsyncCache<TKey, TValue>.Put(TKey key, global::System.Threading.Tasks.Task<TValue> valueTask) | init-only: False
-Method: void global::LoadingCache.IAsyncLoadingCache<TKey, TValue>.Set(TKey key, TValue value)
-Method: void global::LoadingCache.IAsyncLoadingCache<TKey, TValue>.Set(TKey key, TValue value) | accessibility: Public; abstract: True; sealed: False; static: False; virtual: False; override: False
-Method: void global::LoadingCache.IAsyncLoadingCache<TKey, TValue>.Set(TKey key, TValue value) | init-only: False
-Method: void global::LoadingCache.ICache<TKey, TValue>.CleanUp()
-Method: void global::LoadingCache.ICache<TKey, TValue>.CleanUp() | accessibility: Public; abstract: True; sealed: False; static: False; virtual: False; override: False
-Method: void global::LoadingCache.ICache<TKey, TValue>.CleanUp() | init-only: False
-Method: void global::LoadingCache.ICache<TKey, TValue>.Clear()
-Method: void global::LoadingCache.ICache<TKey, TValue>.Clear() | accessibility: Public; abstract: True; sealed: False; static: False; virtual: False; override: False
-Method: void global::LoadingCache.ICache<TKey, TValue>.Clear() | init-only: False
-Method: void global::LoadingCache.ICache<TKey, TValue>.Put(TKey key, TValue value)
-Method: void global::LoadingCache.ICache<TKey, TValue>.Put(TKey key, TValue value) | accessibility: Public; abstract: True; sealed: False; static: False; virtual: False; override: False
-Method: void global::LoadingCache.ICache<TKey, TValue>.Put(TKey key, TValue value) | init-only: False
-Method: void global::LoadingCache.ICache<TKey, TValue>.Put(TKey key, TValue value, global::System.TimeSpan duration)
-Method: void global::LoadingCache.ICache<TKey, TValue>.Put(TKey key, TValue value, global::System.TimeSpan duration) | accessibility: Public; abstract: True; sealed: False; static: False; virtual: False; override: False
-Method: void global::LoadingCache.ICache<TKey, TValue>.Put(TKey key, TValue value, global::System.TimeSpan duration) | init-only: False
-Method: void global::LoadingCache.ICache<TKey, TValue>.PutAll(global::System.Collections.Generic.IEnumerable<global::System.Collections.Generic.KeyValuePair<TKey, TValue>> values)
-Method: void global::LoadingCache.ICache<TKey, TValue>.PutAll(global::System.Collections.Generic.IEnumerable<global::System.Collections.Generic.KeyValuePair<TKey, TValue>> values) | accessibility: Public; abstract: True; sealed: False; static: False; virtual: False; override: False
-Method: void global::LoadingCache.ICache<TKey, TValue>.PutAll(global::System.Collections.Generic.IEnumerable<global::System.Collections.Generic.KeyValuePair<TKey, TValue>> values) | init-only: False
+Method: void global::LoadingCache.IAsyncCache<TKey, TValue>.PutTask(TKey key, global::System.Threading.Tasks.Task<TValue> valueTask)
+Method: void global::LoadingCache.IAsyncCache<TKey, TValue>.PutTask(TKey key, global::System.Threading.Tasks.Task<TValue> valueTask) | accessibility: Public; abstract: True; sealed: False; static: False; virtual: False; override: False
+Method: void global::LoadingCache.IAsyncCache<TKey, TValue>.PutTask(TKey key, global::System.Threading.Tasks.Task<TValue> valueTask) | init-only: False
+Method: void global::LoadingCache.ICacheEntries<TKey, TValue>.CleanUp()
+Method: void global::LoadingCache.ICacheEntries<TKey, TValue>.CleanUp() | accessibility: Public; abstract: True; sealed: False; static: False; virtual: False; override: False
+Method: void global::LoadingCache.ICacheEntries<TKey, TValue>.CleanUp() | init-only: False
+Method: void global::LoadingCache.ICacheEntries<TKey, TValue>.Clear()
+Method: void global::LoadingCache.ICacheEntries<TKey, TValue>.Clear() | accessibility: Public; abstract: True; sealed: False; static: False; virtual: False; override: False
+Method: void global::LoadingCache.ICacheEntries<TKey, TValue>.Clear() | init-only: False
+Method: void global::LoadingCache.ICacheEntries<TKey, TValue>.Put(TKey key, TValue value)
+Method: void global::LoadingCache.ICacheEntries<TKey, TValue>.Put(TKey key, TValue value) | accessibility: Public; abstract: True; sealed: False; static: False; virtual: False; override: False
+Method: void global::LoadingCache.ICacheEntries<TKey, TValue>.Put(TKey key, TValue value) | init-only: False
+Method: void global::LoadingCache.ICacheEntries<TKey, TValue>.Put(TKey key, TValue value, global::System.TimeSpan duration)
+Method: void global::LoadingCache.ICacheEntries<TKey, TValue>.Put(TKey key, TValue value, global::System.TimeSpan duration) | accessibility: Public; abstract: True; sealed: False; static: False; virtual: False; override: False
+Method: void global::LoadingCache.ICacheEntries<TKey, TValue>.Put(TKey key, TValue value, global::System.TimeSpan duration) | init-only: False
+Method: void global::LoadingCache.ICacheEntries<TKey, TValue>.PutAll(global::System.Collections.Generic.IEnumerable<global::System.Collections.Generic.KeyValuePair<TKey, TValue>> values)
+Method: void global::LoadingCache.ICacheEntries<TKey, TValue>.PutAll(global::System.Collections.Generic.IEnumerable<global::System.Collections.Generic.KeyValuePair<TKey, TValue>> values) | accessibility: Public; abstract: True; sealed: False; static: False; virtual: False; override: False
+Method: void global::LoadingCache.ICacheEntries<TKey, TValue>.PutAll(global::System.Collections.Generic.IEnumerable<global::System.Collections.Generic.KeyValuePair<TKey, TValue>> values) | init-only: False
 Method: void global::LoadingCache.IEvictionPolicy<TKey, TValue>.SetMaximum(long maximum)
 Method: void global::LoadingCache.IEvictionPolicy<TKey, TValue>.SetMaximum(long maximum) | accessibility: Public; abstract: True; sealed: False; static: False; virtual: False; override: False
 Method: void global::LoadingCache.IEvictionPolicy<TKey, TValue>.SetMaximum(long maximum) | init-only: False
-Method: void global::LoadingCache.IFixedExpirationPolicy<in TKey, TValue>.SetDuration(global::System.TimeSpan duration)
-Method: void global::LoadingCache.IFixedExpirationPolicy<in TKey, TValue>.SetDuration(global::System.TimeSpan duration) | accessibility: Public; abstract: True; sealed: False; static: False; virtual: False; override: False
-Method: void global::LoadingCache.IFixedExpirationPolicy<in TKey, TValue>.SetDuration(global::System.TimeSpan duration) | init-only: False
-Method: void global::LoadingCache.IFixedExpirationPolicy<in TKey, TValue>.SetExpiresAfter(global::System.TimeSpan duration)
-Method: void global::LoadingCache.IFixedExpirationPolicy<in TKey, TValue>.SetExpiresAfter(global::System.TimeSpan duration) | accessibility: Public; abstract: True; sealed: False; static: False; virtual: False; override: False
-Method: void global::LoadingCache.IFixedExpirationPolicy<in TKey, TValue>.SetExpiresAfter(global::System.TimeSpan duration) | init-only: False
-Method: void global::LoadingCache.IVariableExpirationPolicy<in TKey, in TValue>.Put(TKey key, TValue value, global::System.TimeSpan duration)
-Method: void global::LoadingCache.IVariableExpirationPolicy<in TKey, in TValue>.Put(TKey key, TValue value, global::System.TimeSpan duration) | accessibility: Public; abstract: True; sealed: False; static: False; virtual: False; override: False
-Method: void global::LoadingCache.IVariableExpirationPolicy<in TKey, in TValue>.Put(TKey key, TValue value, global::System.TimeSpan duration) | init-only: False
-NamedType: class global::LoadingCache.AsyncCache<TKey, TValue> where TKey : notnull where TValue : notnull
-NamedType: class global::LoadingCache.AsyncCache<TKey, TValue> where TKey : notnull where TValue : notnull | accessibility: Public; abstract: False; sealed: False; static: False; virtual: False; override: False
-NamedType: class global::LoadingCache.AsyncCache<TKey, TValue> where TKey : notnull where TValue : notnull | readonly: False; ref-like: False; record: False
+Method: void global::LoadingCache.IFixedExpirationPolicy<in TKey>.SetDuration(global::System.TimeSpan duration)
+Method: void global::LoadingCache.IFixedExpirationPolicy<in TKey>.SetDuration(global::System.TimeSpan duration) | accessibility: Public; abstract: True; sealed: False; static: False; virtual: False; override: False
+Method: void global::LoadingCache.IFixedExpirationPolicy<in TKey>.SetDuration(global::System.TimeSpan duration) | init-only: False
 NamedType: class global::LoadingCache.AsyncCacheDictionary<TKey, TValue> where TKey : notnull where TValue : notnull
 NamedType: class global::LoadingCache.AsyncCacheDictionary<TKey, TValue> where TKey : notnull where TValue : notnull | accessibility: Public; abstract: False; sealed: True; static: False; virtual: False; override: False
 NamedType: class global::LoadingCache.AsyncCacheDictionary<TKey, TValue> where TKey : notnull where TValue : notnull | readonly: False; ref-like: False; record: False
-NamedType: class global::LoadingCache.AsyncLoadingCache<TKey, TValue> where TKey : notnull where TValue : notnull
-NamedType: class global::LoadingCache.AsyncLoadingCache<TKey, TValue> where TKey : notnull where TValue : notnull | accessibility: Public; abstract: False; sealed: False; static: False; virtual: False; override: False
-NamedType: class global::LoadingCache.AsyncLoadingCache<TKey, TValue> where TKey : notnull where TValue : notnull | readonly: False; ref-like: False; record: False
-NamedType: class global::LoadingCache.Cache<TKey, TValue> where TKey : notnull where TValue : notnull
-NamedType: class global::LoadingCache.Cache<TKey, TValue> where TKey : notnull where TValue : notnull | accessibility: Public; abstract: False; sealed: False; static: False; virtual: False; override: False
-NamedType: class global::LoadingCache.Cache<TKey, TValue> where TKey : notnull where TValue : notnull | readonly: False; ref-like: False; record: False
 NamedType: class global::LoadingCache.CacheBuilder
 NamedType: class global::LoadingCache.CacheBuilder | accessibility: Public; abstract: False; sealed: False; static: True; virtual: False; override: False
 NamedType: class global::LoadingCache.CacheBuilder | readonly: False; ref-like: False; record: False
@@ -1162,9 +972,6 @@ NamedType: class global::LoadingCache.CacheValue | readonly: False; ref-like: Fa
 NamedType: class global::LoadingCache.GcMemoryPressureSource
 NamedType: class global::LoadingCache.GcMemoryPressureSource | accessibility: Public; abstract: False; sealed: True; static: False; virtual: False; override: False
 NamedType: class global::LoadingCache.GcMemoryPressureSource | readonly: False; ref-like: False; record: False
-NamedType: class global::LoadingCache.LoadingCache<TKey, TValue> where TKey : notnull where TValue : notnull
-NamedType: class global::LoadingCache.LoadingCache<TKey, TValue> where TKey : notnull where TValue : notnull | accessibility: Public; abstract: False; sealed: True; static: False; virtual: False; override: False
-NamedType: class global::LoadingCache.LoadingCache<TKey, TValue> where TKey : notnull where TValue : notnull | readonly: False; ref-like: False; record: False
 NamedType: class global::LoadingCache.LoadingCacheReentrancyException
 NamedType: class global::LoadingCache.LoadingCacheReentrancyException | accessibility: Public; abstract: False; sealed: True; static: False; virtual: False; override: False
 NamedType: class global::LoadingCache.LoadingCacheReentrancyException | readonly: False; ref-like: False; record: False
@@ -1204,6 +1011,9 @@ NamedType: interface global::LoadingCache.IBulkSyncCacheLoader<TKey, TValue> whe
 NamedType: interface global::LoadingCache.ICache<TKey, TValue> where TKey : notnull where TValue : notnull
 NamedType: interface global::LoadingCache.ICache<TKey, TValue> where TKey : notnull where TValue : notnull | accessibility: Public; abstract: True; sealed: False; static: False; virtual: False; override: False
 NamedType: interface global::LoadingCache.ICache<TKey, TValue> where TKey : notnull where TValue : notnull | readonly: False; ref-like: False; record: False
+NamedType: interface global::LoadingCache.ICacheEntries<TKey, TValue> where TKey : notnull where TValue : notnull
+NamedType: interface global::LoadingCache.ICacheEntries<TKey, TValue> where TKey : notnull where TValue : notnull | accessibility: Public; abstract: True; sealed: False; static: False; virtual: False; override: False
+NamedType: interface global::LoadingCache.ICacheEntries<TKey, TValue> where TKey : notnull where TValue : notnull | readonly: False; ref-like: False; record: False
 NamedType: interface global::LoadingCache.ICachePolicy<TKey, TValue> where TKey : notnull where TValue : notnull
 NamedType: interface global::LoadingCache.ICachePolicy<TKey, TValue> where TKey : notnull where TValue : notnull | accessibility: Public; abstract: True; sealed: False; static: False; virtual: False; override: False
 NamedType: interface global::LoadingCache.ICachePolicy<TKey, TValue> where TKey : notnull where TValue : notnull | readonly: False; ref-like: False; record: False
@@ -1213,9 +1023,9 @@ NamedType: interface global::LoadingCache.IEvictionPolicy<TKey, TValue> where TK
 NamedType: interface global::LoadingCache.IExpiry<in TKey, in TValue> where TKey : notnull where TValue : notnull
 NamedType: interface global::LoadingCache.IExpiry<in TKey, in TValue> where TKey : notnull where TValue : notnull | accessibility: Public; abstract: True; sealed: False; static: False; virtual: False; override: False
 NamedType: interface global::LoadingCache.IExpiry<in TKey, in TValue> where TKey : notnull where TValue : notnull | readonly: False; ref-like: False; record: False
-NamedType: interface global::LoadingCache.IFixedExpirationPolicy<in TKey, TValue> where TKey : notnull where TValue : notnull
-NamedType: interface global::LoadingCache.IFixedExpirationPolicy<in TKey, TValue> where TKey : notnull where TValue : notnull | accessibility: Public; abstract: True; sealed: False; static: False; virtual: False; override: False
-NamedType: interface global::LoadingCache.IFixedExpirationPolicy<in TKey, TValue> where TKey : notnull where TValue : notnull | readonly: False; ref-like: False; record: False
+NamedType: interface global::LoadingCache.IFixedExpirationPolicy<in TKey> where TKey : notnull
+NamedType: interface global::LoadingCache.IFixedExpirationPolicy<in TKey> where TKey : notnull | accessibility: Public; abstract: True; sealed: False; static: False; virtual: False; override: False
+NamedType: interface global::LoadingCache.IFixedExpirationPolicy<in TKey> where TKey : notnull | readonly: False; ref-like: False; record: False
 NamedType: interface global::LoadingCache.ILoadingCache<TKey, TValue> where TKey : notnull where TValue : notnull
 NamedType: interface global::LoadingCache.ILoadingCache<TKey, TValue> where TKey : notnull where TValue : notnull | accessibility: Public; abstract: True; sealed: False; static: False; virtual: False; override: False
 NamedType: interface global::LoadingCache.ILoadingCache<TKey, TValue> where TKey : notnull where TValue : notnull | readonly: False; ref-like: False; record: False
@@ -1225,9 +1035,9 @@ NamedType: interface global::LoadingCache.IMemoryPressureSource | readonly: Fals
 NamedType: interface global::LoadingCache.ISyncCacheLoader<in TKey, TValue> where TKey : notnull where TValue : notnull
 NamedType: interface global::LoadingCache.ISyncCacheLoader<in TKey, TValue> where TKey : notnull where TValue : notnull | accessibility: Public; abstract: True; sealed: False; static: False; virtual: False; override: False
 NamedType: interface global::LoadingCache.ISyncCacheLoader<in TKey, TValue> where TKey : notnull where TValue : notnull | readonly: False; ref-like: False; record: False
-NamedType: interface global::LoadingCache.IVariableExpirationPolicy<in TKey, in TValue> where TKey : notnull where TValue : notnull
-NamedType: interface global::LoadingCache.IVariableExpirationPolicy<in TKey, in TValue> where TKey : notnull where TValue : notnull | accessibility: Public; abstract: True; sealed: False; static: False; virtual: False; override: False
-NamedType: interface global::LoadingCache.IVariableExpirationPolicy<in TKey, in TValue> where TKey : notnull where TValue : notnull | readonly: False; ref-like: False; record: False
+NamedType: interface global::LoadingCache.IVariableExpirationPolicy<in TKey> where TKey : notnull
+NamedType: interface global::LoadingCache.IVariableExpirationPolicy<in TKey> where TKey : notnull | accessibility: Public; abstract: True; sealed: False; static: False; virtual: False; override: False
+NamedType: interface global::LoadingCache.IVariableExpirationPolicy<in TKey> where TKey : notnull | readonly: False; ref-like: False; record: False
 NamedType: readonly struct global::LoadingCache.CacheMutation<TValue> where TValue : notnull
 NamedType: readonly struct global::LoadingCache.CacheMutation<TValue> where TValue : notnull | accessibility: Public; abstract: False; sealed: True; static: False; virtual: False; override: False
 NamedType: readonly struct global::LoadingCache.CacheMutation<TValue> where TValue : notnull | readonly: True; ref-like: False; record: False
@@ -1252,32 +1062,30 @@ NamedType: readonly struct global::LoadingCache.OwnedCacheDisposalStatistics | r
 NamedType: readonly struct global::LoadingCache.RemovalNotification<TKey, TValue> where TKey : notnull where TValue : notnull
 NamedType: readonly struct global::LoadingCache.RemovalNotification<TKey, TValue> where TKey : notnull where TValue : notnull | accessibility: Public; abstract: False; sealed: True; static: False; virtual: False; override: False
 NamedType: readonly struct global::LoadingCache.RemovalNotification<TKey, TValue> where TKey : notnull where TValue : notnull | readonly: True; ref-like: False; record: False
-Property: global::LoadingCache.CacheStatistics global::LoadingCache.IAsyncCache<TKey, TValue>.Statistics
-Property: global::LoadingCache.CacheStatistics global::LoadingCache.IAsyncCache<TKey, TValue>.Statistics | accessibility: Public; abstract: True; sealed: False; static: False; virtual: False; override: False
-Property: global::LoadingCache.CacheStatistics global::LoadingCache.ICache<TKey, TValue>.Statistics
-Property: global::LoadingCache.CacheStatistics global::LoadingCache.ICache<TKey, TValue>.Statistics | accessibility: Public; abstract: True; sealed: False; static: False; virtual: False; override: False
-Property: global::LoadingCache.ICachePolicy<TKey, TValue> global::LoadingCache.IAsyncCache<TKey, TValue>.Policy
-Property: global::LoadingCache.ICachePolicy<TKey, TValue> global::LoadingCache.IAsyncCache<TKey, TValue>.Policy | accessibility: Public; abstract: True; sealed: False; static: False; virtual: False; override: False
-Property: global::LoadingCache.ICachePolicy<TKey, TValue> global::LoadingCache.ICache<TKey, TValue>.Policy
-Property: global::LoadingCache.ICachePolicy<TKey, TValue> global::LoadingCache.ICache<TKey, TValue>.Policy | accessibility: Public; abstract: True; sealed: False; static: False; virtual: False; override: False
-Property: global::LoadingCache.IEvictionPolicy<TKey, TValue>? global::LoadingCache.ICachePolicy<TKey, TValue>.Eviction
-Property: global::LoadingCache.IEvictionPolicy<TKey, TValue>? global::LoadingCache.ICachePolicy<TKey, TValue>.Eviction | accessibility: Public; abstract: True; sealed: False; static: False; virtual: False; override: False
-Property: global::LoadingCache.IFixedExpirationPolicy<TKey, TValue>? global::LoadingCache.ICachePolicy<TKey, TValue>.ExpireAfterAccess
-Property: global::LoadingCache.IFixedExpirationPolicy<TKey, TValue>? global::LoadingCache.ICachePolicy<TKey, TValue>.ExpireAfterAccess | accessibility: Public; abstract: True; sealed: False; static: False; virtual: False; override: False
-Property: global::LoadingCache.IFixedExpirationPolicy<TKey, TValue>? global::LoadingCache.ICachePolicy<TKey, TValue>.ExpireAfterWrite
-Property: global::LoadingCache.IFixedExpirationPolicy<TKey, TValue>? global::LoadingCache.ICachePolicy<TKey, TValue>.ExpireAfterWrite | accessibility: Public; abstract: True; sealed: False; static: False; virtual: False; override: False
-Property: global::LoadingCache.IFixedExpirationPolicy<TKey, TValue>? global::LoadingCache.ICachePolicy<TKey, TValue>.RefreshAfterWrite
-Property: global::LoadingCache.IFixedExpirationPolicy<TKey, TValue>? global::LoadingCache.ICachePolicy<TKey, TValue>.RefreshAfterWrite | accessibility: Public; abstract: True; sealed: False; static: False; virtual: False; override: False
-Property: global::LoadingCache.IVariableExpirationPolicy<TKey, TValue>? global::LoadingCache.ICachePolicy<TKey, TValue>.VariableExpiration
-Property: global::LoadingCache.IVariableExpirationPolicy<TKey, TValue>? global::LoadingCache.ICachePolicy<TKey, TValue>.VariableExpiration | accessibility: Public; abstract: True; sealed: False; static: False; virtual: False; override: False
+Property: global::LoadingCache.CacheNotificationStatistics global::LoadingCache.ICacheEntries<TKey, TValue>.NotificationStatistics
+Property: global::LoadingCache.CacheNotificationStatistics global::LoadingCache.ICacheEntries<TKey, TValue>.NotificationStatistics | accessibility: Public; abstract: True; sealed: False; static: False; virtual: False; override: False
+Property: global::LoadingCache.CacheStatistics global::LoadingCache.ICacheEntries<TKey, TValue>.Statistics
+Property: global::LoadingCache.CacheStatistics global::LoadingCache.ICacheEntries<TKey, TValue>.Statistics | accessibility: Public; abstract: True; sealed: False; static: False; virtual: False; override: False
+Property: global::LoadingCache.ICachePolicy<TKey, TValue> global::LoadingCache.ICacheEntries<TKey, TValue>.Policy
+Property: global::LoadingCache.ICachePolicy<TKey, TValue> global::LoadingCache.ICacheEntries<TKey, TValue>.Policy | accessibility: Public; abstract: True; sealed: False; static: False; virtual: False; override: False
+Property: global::LoadingCache.IEvictionPolicy<TKey, TValue> global::LoadingCache.ICachePolicy<TKey, TValue>.Eviction
+Property: global::LoadingCache.IEvictionPolicy<TKey, TValue> global::LoadingCache.ICachePolicy<TKey, TValue>.Eviction | accessibility: Public; abstract: True; sealed: False; static: False; virtual: False; override: False
+Property: global::LoadingCache.IFixedExpirationPolicy<TKey>? global::LoadingCache.ICachePolicy<TKey, TValue>.ExpireAfterAccess
+Property: global::LoadingCache.IFixedExpirationPolicy<TKey>? global::LoadingCache.ICachePolicy<TKey, TValue>.ExpireAfterAccess | accessibility: Public; abstract: True; sealed: False; static: False; virtual: False; override: False
+Property: global::LoadingCache.IFixedExpirationPolicy<TKey>? global::LoadingCache.ICachePolicy<TKey, TValue>.ExpireAfterWrite
+Property: global::LoadingCache.IFixedExpirationPolicy<TKey>? global::LoadingCache.ICachePolicy<TKey, TValue>.ExpireAfterWrite | accessibility: Public; abstract: True; sealed: False; static: False; virtual: False; override: False
+Property: global::LoadingCache.IFixedExpirationPolicy<TKey>? global::LoadingCache.ICachePolicy<TKey, TValue>.RefreshAfterWrite
+Property: global::LoadingCache.IFixedExpirationPolicy<TKey>? global::LoadingCache.ICachePolicy<TKey, TValue>.RefreshAfterWrite | accessibility: Public; abstract: True; sealed: False; static: False; virtual: False; override: False
+Property: global::LoadingCache.IVariableExpirationPolicy<TKey>? global::LoadingCache.ICachePolicy<TKey, TValue>.VariableExpiration
+Property: global::LoadingCache.IVariableExpirationPolicy<TKey>? global::LoadingCache.ICachePolicy<TKey, TValue>.VariableExpiration | accessibility: Public; abstract: True; sealed: False; static: False; virtual: False; override: False
 Property: global::LoadingCache.MemoryPressureStatistics? global::LoadingCache.ICachePolicy<TKey, TValue>.MemoryPressureStatistics
 Property: global::LoadingCache.MemoryPressureStatistics? global::LoadingCache.ICachePolicy<TKey, TValue>.MemoryPressureStatistics | accessibility: Public; abstract: True; sealed: False; static: False; virtual: False; override: False
-Property: global::System.TimeSpan global::LoadingCache.IFixedExpirationPolicy<in TKey, TValue>.Duration
-Property: global::System.TimeSpan global::LoadingCache.IFixedExpirationPolicy<in TKey, TValue>.Duration | accessibility: Public; abstract: True; sealed: False; static: False; virtual: False; override: False
-Property: long global::LoadingCache.IAsyncCache<TKey, TValue>.EstimatedCount
-Property: long global::LoadingCache.IAsyncCache<TKey, TValue>.EstimatedCount | accessibility: Public; abstract: True; sealed: False; static: False; virtual: False; override: False
-Property: long global::LoadingCache.ICache<TKey, TValue>.EstimatedCount
-Property: long global::LoadingCache.ICache<TKey, TValue>.EstimatedCount | accessibility: Public; abstract: True; sealed: False; static: False; virtual: False; override: False
+Property: global::System.TimeSpan global::LoadingCache.IFixedExpirationPolicy<in TKey>.Duration
+Property: global::System.TimeSpan global::LoadingCache.IFixedExpirationPolicy<in TKey>.Duration | accessibility: Public; abstract: True; sealed: False; static: False; virtual: False; override: False
+Property: int global::LoadingCache.ICacheEntries<TKey, TValue>.ReservedLoadCount
+Property: int global::LoadingCache.ICacheEntries<TKey, TValue>.ReservedLoadCount | accessibility: Public; abstract: True; sealed: False; static: False; virtual: False; override: False
+Property: long global::LoadingCache.ICacheEntries<TKey, TValue>.EstimatedCount
+Property: long global::LoadingCache.ICacheEntries<TKey, TValue>.EstimatedCount | accessibility: Public; abstract: True; sealed: False; static: False; virtual: False; override: False
 Property: long global::LoadingCache.IEvictionPolicy<TKey, TValue>.Maximum
 Property: long global::LoadingCache.IEvictionPolicy<TKey, TValue>.Maximum | accessibility: Public; abstract: True; sealed: False; static: False; virtual: False; override: False
 Property: long global::LoadingCache.IEvictionPolicy<TKey, TValue>.WeightedSize
@@ -1314,16 +1122,12 @@ Property: public double global::LoadingCache.OwnedCacheOptions<TKey, TValue>.Mem
 Property: public double global::LoadingCache.OwnedCacheOptions<TKey, TValue>.MemoryPressureTrimFraction | accessibility: Public; abstract: False; sealed: False; static: False; virtual: False; override: False
 Property: public global::LoadingCache.CacheMutationKind global::LoadingCache.CacheMutation<TValue>.Kind
 Property: public global::LoadingCache.CacheMutationKind global::LoadingCache.CacheMutation<TValue>.Kind | accessibility: Public; abstract: False; sealed: False; static: False; virtual: False; override: False
-Property: public global::LoadingCache.CacheStatistics global::LoadingCache.AsyncCache<TKey, TValue>.Statistics
-Property: public global::LoadingCache.CacheStatistics global::LoadingCache.AsyncCache<TKey, TValue>.Statistics | accessibility: Public; abstract: False; sealed: False; static: False; virtual: False; override: False
-Property: public global::LoadingCache.CacheStatistics global::LoadingCache.Cache<TKey, TValue>.Statistics
-Property: public global::LoadingCache.CacheStatistics global::LoadingCache.Cache<TKey, TValue>.Statistics | accessibility: Public; abstract: False; sealed: False; static: False; virtual: False; override: False
-Property: public global::LoadingCache.ICachePolicy<TKey, TValue> global::LoadingCache.AsyncCache<TKey, TValue>.Policy
-Property: public global::LoadingCache.ICachePolicy<TKey, TValue> global::LoadingCache.AsyncCache<TKey, TValue>.Policy | accessibility: Public; abstract: False; sealed: False; static: False; virtual: False; override: False
-Property: public global::LoadingCache.ICachePolicy<TKey, TValue> global::LoadingCache.Cache<TKey, TValue>.Policy
-Property: public global::LoadingCache.ICachePolicy<TKey, TValue> global::LoadingCache.Cache<TKey, TValue>.Policy | accessibility: Public; abstract: False; sealed: False; static: False; virtual: False; override: False
+Property: public global::LoadingCache.CacheStatistics global::LoadingCache.OwnedCache<TKey, TValue>.Statistics
+Property: public global::LoadingCache.CacheStatistics global::LoadingCache.OwnedCache<TKey, TValue>.Statistics | accessibility: Public; abstract: False; sealed: False; static: False; virtual: False; override: False
 Property: public global::LoadingCache.IMemoryPressureSource global::LoadingCache.OwnedCacheOptions<TKey, TValue>.MemoryPressureSource
 Property: public global::LoadingCache.IMemoryPressureSource global::LoadingCache.OwnedCacheOptions<TKey, TValue>.MemoryPressureSource | accessibility: Public; abstract: False; sealed: False; static: False; virtual: False; override: False
+Property: public global::LoadingCache.OwnedCacheDisposalStatistics global::LoadingCache.OwnedCache<TKey, TValue>.DisposalStatistics
+Property: public global::LoadingCache.OwnedCacheDisposalStatistics global::LoadingCache.OwnedCache<TKey, TValue>.DisposalStatistics | accessibility: Public; abstract: False; sealed: False; static: False; virtual: False; override: False
 Property: public global::LoadingCache.RemovalCause global::LoadingCache.RemovalNotification<TKey, TValue>.Cause
 Property: public global::LoadingCache.RemovalCause global::LoadingCache.RemovalNotification<TKey, TValue>.Cause | accessibility: Public; abstract: False; sealed: False; static: False; virtual: False; override: False
 Property: public global::System.Collections.Generic.ICollection<TKey> global::LoadingCache.CacheDictionary<TKey, TValue>.Keys
@@ -1362,10 +1166,6 @@ Property: public int? global::LoadingCache.OwnedCacheOptions<TKey, TValue>.Maxim
 Property: public int? global::LoadingCache.OwnedCacheOptions<TKey, TValue>.MaximumResidentCount | accessibility: Public; abstract: False; sealed: False; static: False; virtual: False; override: False
 Property: public int? global::LoadingCache.OwnedCacheOptions<TKey, TValue>.MaximumSize
 Property: public int? global::LoadingCache.OwnedCacheOptions<TKey, TValue>.MaximumSize | accessibility: Public; abstract: False; sealed: False; static: False; virtual: False; override: False
-Property: public long global::LoadingCache.AsyncCache<TKey, TValue>.EstimatedCount
-Property: public long global::LoadingCache.AsyncCache<TKey, TValue>.EstimatedCount | accessibility: Public; abstract: False; sealed: False; static: False; virtual: False; override: False
-Property: public long global::LoadingCache.Cache<TKey, TValue>.EstimatedCount
-Property: public long global::LoadingCache.Cache<TKey, TValue>.EstimatedCount | accessibility: Public; abstract: False; sealed: False; static: False; virtual: False; override: False
 Property: public long global::LoadingCache.CacheNotificationStatistics.Delivered
 Property: public long global::LoadingCache.CacheNotificationStatistics.Delivered | accessibility: Public; abstract: False; sealed: False; static: False; virtual: False; override: False
 Property: public long global::LoadingCache.CacheNotificationStatistics.Dropped
@@ -1472,17 +1272,7 @@ Property: public long? global::LoadingCache.OwnedCacheOptions<TKey, TValue>.Maxi
 Property: public long? global::LoadingCache.OwnedCacheOptions<TKey, TValue>.MaximumWeight | accessibility: Public; abstract: False; sealed: False; static: False; virtual: False; override: False
 Property: public static global::LoadingCache.GcMemoryPressureSource global::LoadingCache.GcMemoryPressureSource.Instance
 Property: public static global::LoadingCache.GcMemoryPressureSource global::LoadingCache.GcMemoryPressureSource.Instance | accessibility: Public; abstract: False; sealed: False; static: True; virtual: False; override: False
-class global::LoadingCache.AsyncCache<TKey, TValue> where TKey : notnull where TValue : notnull | base: object
-class global::LoadingCache.AsyncCache<TKey, TValue> where TKey : notnull where TValue : notnull | interface: interface global::LoadingCache.IAsyncCache<TKey, TValue> where TKey : notnull where TValue : notnull
-class global::LoadingCache.AsyncCache<TKey, TValue> where TKey : notnull where TValue : notnull | interface: interface global::System.IAsyncDisposable
 class global::LoadingCache.AsyncCacheDictionary<TKey, TValue> where TKey : notnull where TValue : notnull | base: class global::LoadingCache.CacheDictionary<TKey, TValue> where TKey : notnull where TValue : notnull
-class global::LoadingCache.AsyncLoadingCache<TKey, TValue> where TKey : notnull where TValue : notnull | base: class global::LoadingCache.AsyncCache<TKey, TValue> where TKey : notnull where TValue : notnull
-class global::LoadingCache.AsyncLoadingCache<TKey, TValue> where TKey : notnull where TValue : notnull | interface: interface global::LoadingCache.IAsyncCache<TKey, TValue> where TKey : notnull where TValue : notnull
-class global::LoadingCache.AsyncLoadingCache<TKey, TValue> where TKey : notnull where TValue : notnull | interface: interface global::LoadingCache.IAsyncLoadingCache<TKey, TValue> where TKey : notnull where TValue : notnull
-class global::LoadingCache.AsyncLoadingCache<TKey, TValue> where TKey : notnull where TValue : notnull | interface: interface global::System.IAsyncDisposable
-class global::LoadingCache.Cache<TKey, TValue> where TKey : notnull where TValue : notnull | base: object
-class global::LoadingCache.Cache<TKey, TValue> where TKey : notnull where TValue : notnull | interface: interface global::LoadingCache.ICache<TKey, TValue> where TKey : notnull where TValue : notnull
-class global::LoadingCache.Cache<TKey, TValue> where TKey : notnull where TValue : notnull | interface: interface global::System.IDisposable
 class global::LoadingCache.CacheBuilder | base: object
 class global::LoadingCache.CacheBuilder<TKey, TValue> where TKey : notnull where TValue : notnull | base: object
 class global::LoadingCache.CacheDictionary<TKey, TValue> where TKey : notnull where TValue : notnull | base: object
@@ -1501,10 +1291,6 @@ class global::LoadingCache.CacheMutation | base: object
 class global::LoadingCache.CacheValue | base: object
 class global::LoadingCache.GcMemoryPressureSource | base: object
 class global::LoadingCache.GcMemoryPressureSource | interface: interface global::LoadingCache.IMemoryPressureSource
-class global::LoadingCache.LoadingCache<TKey, TValue> where TKey : notnull where TValue : notnull | base: class global::LoadingCache.Cache<TKey, TValue> where TKey : notnull where TValue : notnull
-class global::LoadingCache.LoadingCache<TKey, TValue> where TKey : notnull where TValue : notnull | interface: interface global::LoadingCache.ICache<TKey, TValue> where TKey : notnull where TValue : notnull
-class global::LoadingCache.LoadingCache<TKey, TValue> where TKey : notnull where TValue : notnull | interface: interface global::LoadingCache.ILoadingCache<TKey, TValue> where TKey : notnull where TValue : notnull
-class global::LoadingCache.LoadingCache<TKey, TValue> where TKey : notnull where TValue : notnull | interface: interface global::System.IDisposable
 class global::LoadingCache.LoadingCacheReentrancyException | base: class global::System.InvalidOperationException
 class global::LoadingCache.OwnedCache | base: object
 class global::LoadingCache.OwnedCache<TKey, TValue> where TKey : notnull where TValue : class | base: object
@@ -1516,13 +1302,17 @@ enum global::LoadingCache.CacheMutationKind | base: class global::System.Enum
 enum global::LoadingCache.CacheMutationKind | enum-underlying: int
 enum global::LoadingCache.RemovalCause | base: class global::System.Enum
 enum global::LoadingCache.RemovalCause | enum-underlying: int
+interface global::LoadingCache.IAsyncCache<TKey, TValue> where TKey : notnull where TValue : notnull | interface: interface global::LoadingCache.ICacheEntries<TKey, TValue> where TKey : notnull where TValue : notnull
 interface global::LoadingCache.IAsyncCache<TKey, TValue> where TKey : notnull where TValue : notnull | interface: interface global::System.IAsyncDisposable
 interface global::LoadingCache.IAsyncLoadingCache<TKey, TValue> where TKey : notnull where TValue : notnull | interface: interface global::LoadingCache.IAsyncCache<TKey, TValue> where TKey : notnull where TValue : notnull
+interface global::LoadingCache.IAsyncLoadingCache<TKey, TValue> where TKey : notnull where TValue : notnull | interface: interface global::LoadingCache.ICacheEntries<TKey, TValue> where TKey : notnull where TValue : notnull
 interface global::LoadingCache.IAsyncLoadingCache<TKey, TValue> where TKey : notnull where TValue : notnull | interface: interface global::System.IAsyncDisposable
 interface global::LoadingCache.IBulkAsyncCacheLoader<TKey, TValue> where TKey : notnull where TValue : notnull | interface: interface global::LoadingCache.IAsyncCacheLoader<TKey, TValue> where TKey : notnull where TValue : notnull
 interface global::LoadingCache.IBulkSyncCacheLoader<TKey, TValue> where TKey : notnull where TValue : notnull | interface: interface global::LoadingCache.ISyncCacheLoader<TKey, TValue> where TKey : notnull where TValue : notnull
+interface global::LoadingCache.ICache<TKey, TValue> where TKey : notnull where TValue : notnull | interface: interface global::LoadingCache.ICacheEntries<TKey, TValue> where TKey : notnull where TValue : notnull
 interface global::LoadingCache.ICache<TKey, TValue> where TKey : notnull where TValue : notnull | interface: interface global::System.IDisposable
 interface global::LoadingCache.ILoadingCache<TKey, TValue> where TKey : notnull where TValue : notnull | interface: interface global::LoadingCache.ICache<TKey, TValue> where TKey : notnull where TValue : notnull
+interface global::LoadingCache.ILoadingCache<TKey, TValue> where TKey : notnull where TValue : notnull | interface: interface global::LoadingCache.ICacheEntries<TKey, TValue> where TKey : notnull where TValue : notnull
 interface global::LoadingCache.ILoadingCache<TKey, TValue> where TKey : notnull where TValue : notnull | interface: interface global::System.IDisposable
 readonly struct global::LoadingCache.CacheMutation<TValue> where TValue : notnull | base: class global::System.ValueType
 readonly struct global::LoadingCache.CacheNotificationStatistics | base: class global::System.ValueType

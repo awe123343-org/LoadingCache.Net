@@ -17,7 +17,6 @@ internal sealed partial class CacheEngine<TKey, TValue>
 
         TValue value = default!;
         Entry readyEntry = null!;
-        object? policyToken = null;
         long variableTimestamp = 0;
         long variableRevision = 0;
         TimeSpan variableDuration = TimeSpan.MaxValue;
@@ -59,9 +58,8 @@ internal sealed partial class CacheEngine<TKey, TValue>
                     TouchWithoutLock(entry, now);
                     value = liveValue!;
                     readyEntry = entry;
-                    policyToken = entry.PolicyToken;
-                    variableTimestamp = entry.VariableTimestamp;
-                    variableRevision = entry.VariableRevision;
+                    variableTimestamp = entry.DeadlineTimestamp;
+                    variableRevision = entry.DeadlineRevision;
                     variableDuration = _expiry is null
                         ? TimeSpan.MaxValue
                         : GetRemainingDuration(entry, now, ExpirationKind.Variable);
@@ -92,10 +90,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
         }
 
         RecordHit();
-        if (policyToken is not null)
-        {
-            _policy.OnAccess(policyToken);
-        }
+        _policy.OnAccess(readyEntry);
 
         return true;
     }

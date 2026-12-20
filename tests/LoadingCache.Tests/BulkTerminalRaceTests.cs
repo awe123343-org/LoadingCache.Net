@@ -16,8 +16,7 @@ public sealed class BulkTerminalRaceTests
         var time = new BlockingDisposeTimeProvider();
         var backend = Signal<int>();
         IAsyncLoadingCache<int, int> cache = CacheBuilder
-            .Create<int, int>()
-            .MaximumSize(8)
+            .Create<int, int>(8)
             .MaxConcurrentLoads(1)
             .LoadTimeout(TimeSpan.FromSeconds(1))
             .TimeProvider(time)
@@ -83,8 +82,7 @@ public sealed class BulkTerminalRaceTests
         var time = new BlockingDisposeTimeProvider(Watchdog * 3);
         var backend = new BlockingTestHook(Watchdog);
         ILoadingCache<int, int> cache = CacheBuilder
-            .Create<int, int>()
-            .MaximumSize(8)
+            .Create<int, int>(8)
             .MaxConcurrentLoads(1)
             .MaxPendingLoadKeys(2)
             .MaximumBulkKeys(2)
@@ -175,8 +173,7 @@ public sealed class BulkTerminalRaceTests
         var time = new BlockingDisposeTimeProvider();
         var loader = new FaultingBulkLoader();
         await using IAsyncLoadingCache<int, int> cache = CacheBuilder
-            .Create<int, int>()
-            .MaximumSize(8)
+            .Create<int, int>(8)
             .MaxConcurrentLoads(1)
             .MaxPendingLoadKeys(2)
             .MaximumBulkKeys(2)
@@ -192,7 +189,7 @@ public sealed class BulkTerminalRaceTests
             await time.DisposeEntered.Task.WaitAsync(Watchdog);
             loader.Release.TrySetException(new InvalidOperationException("backend failed"));
             await loader.Returned.Task.WaitAsync(Watchdog);
-            Func<CacheStatistics> readStatistics = cache.GetStatistics;
+            Func<CacheStatistics> readStatistics = () => cache.Statistics;
             SpinWait
                 .SpinUntil(() => readStatistics().InFlightLoads == 0, Watchdog)
                 .Should()
@@ -219,8 +216,7 @@ public sealed class BulkTerminalRaceTests
         var time = new BlockingDisposeTimeProvider();
         var loader = new FaultingBulkLoader();
         IAsyncLoadingCache<int, int> cache = CacheBuilder
-            .Create<int, int>()
-            .MaximumSize(8)
+            .Create<int, int>(8)
             .MaxConcurrentLoads(1)
             .MaxPendingLoadKeys(2)
             .MaximumBulkKeys(2)
@@ -282,14 +278,13 @@ public sealed class BulkTerminalRaceTests
         var expiry = new BlockingReadExpiry();
         var loader = new ControlledBulkLoader();
         await using IAsyncLoadingCache<int, string> cache = CacheBuilder
-            .Create<int, string>()
-            .MaximumSize(8)
+            .Create<int, string>(8)
             .MaxConcurrentLoads(1)
             .MaxPendingLoadKeys(2)
             .MaximumBulkKeys(2)
             .ExpireAfter(expiry)
             .BuildAsyncLoading(loader);
-        cache.Set(1, "ready");
+        cache.Put(1, "ready");
         Task<IReadOnlyDictionary<int, string>> bulk = Task
             .Factory.StartNew(
                 static async state =>
@@ -312,11 +307,11 @@ public sealed class BulkTerminalRaceTests
             expiry.Release.TrySetResult(null);
             Func<Task> waitBulk = async () => await bulk;
             await waitBulk.Should().ThrowExactlyAsync<InvalidOperationException>();
-            cache.GetStatistics().InFlightLoads.Should().Be(1);
+            cache.Statistics.InFlightLoads.Should().Be(1);
             loader.Release.TrySetResult(new Dictionary<int, string> { [2] = "late" });
             (await joined).Should().Be("late");
             await loader.Finished.Task.WaitAsync(Watchdog);
-            Func<CacheStatistics> readStatistics = cache.GetStatistics;
+            Func<CacheStatistics> readStatistics = () => cache.Statistics;
             SpinWait
                 .SpinUntil(() => readStatistics().InFlightLoads == 0, Watchdog)
                 .Should()

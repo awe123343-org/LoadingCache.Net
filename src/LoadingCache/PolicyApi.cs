@@ -4,7 +4,7 @@ using JetBrains.Annotations;
 namespace LoadingCache;
 
 /// <summary>
-/// A read-only view over the cache policies enabled by a builder.
+/// Views of the eviction policy and the optional expiration and refresh policies.
 /// </summary>
 [PublicAPI]
 public interface ICachePolicy<TKey, TValue>
@@ -17,21 +17,21 @@ public interface ICachePolicy<TKey, TValue>
     /// <summary>Gets monitor statistics when memory-pressure eviction is enabled; otherwise null.</summary>
     MemoryPressureStatistics? MemoryPressureStatistics { get; }
 
-    /// <summary>Gets the eviction policy view, when eviction is enabled.</summary>
-    IEvictionPolicy<TKey, TValue>? Eviction { get; }
+    /// <summary>Gets the size or weight policy configured for this cache.</summary>
+    IEvictionPolicy<TKey, TValue> Eviction { get; }
 
     /// <summary>Gets the fixed expire-after-access view, when enabled.</summary>
     /// <remarks>Lock-free hits may coalesce accesses within a duration-dependent tolerance capped at one millisecond.</remarks>
-    IFixedExpirationPolicy<TKey, TValue>? ExpireAfterAccess { get; }
+    IFixedExpirationPolicy<TKey>? ExpireAfterAccess { get; }
 
     /// <summary>Gets the fixed expire-after-write view, when enabled.</summary>
-    IFixedExpirationPolicy<TKey, TValue>? ExpireAfterWrite { get; }
+    IFixedExpirationPolicy<TKey>? ExpireAfterWrite { get; }
 
     /// <summary>Gets the request-triggered refresh-after-write view, when enabled.</summary>
-    IFixedExpirationPolicy<TKey, TValue>? RefreshAfterWrite { get; }
+    IFixedExpirationPolicy<TKey>? RefreshAfterWrite { get; }
 
     /// <summary>Gets the variable expiration view, when enabled.</summary>
-    IVariableExpirationPolicy<TKey, TValue>? VariableExpiration { get; }
+    IVariableExpirationPolicy<TKey>? VariableExpiration { get; }
 }
 
 /// <summary>Describes the configured eviction policy.</summary>
@@ -69,9 +69,8 @@ public interface IEvictionPolicy<TKey, TValue>
 /// Other read paths keep exact access timestamps. Expire-after-write and refresh ages are unchanged.
 /// </remarks>
 [PublicAPI]
-public interface IFixedExpirationPolicy<in TKey, TValue>
+public interface IFixedExpirationPolicy<in TKey>
     where TKey : notnull
-    where TValue : notnull
 {
     /// <summary>Gets the configured expiration duration.</summary>
     TimeSpan Duration { get; }
@@ -87,10 +86,6 @@ public interface IFixedExpirationPolicy<in TKey, TValue>
     /// until an actual touch or value replacement. An entry may therefore expire immediately.
     /// </remarks>
     void SetDuration(TimeSpan duration);
-
-    /// <summary>Alias for <see cref="SetDuration"/>.</summary>
-    /// <remarks>Retains the same previously recorded access age as <see cref="SetDuration"/>.</remarks>
-    void SetExpiresAfter(TimeSpan duration);
 
     /// <summary>Gets the age of a resident key.</summary>
     /// <remarks>Expire-after-access reports time since the recorded, potentially coalesced access.</remarks>

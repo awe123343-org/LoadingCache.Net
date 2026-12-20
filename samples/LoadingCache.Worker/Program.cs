@@ -14,15 +14,19 @@ HostApplicationBuilder builder = Host.CreateApplicationBuilder(
 builder.Services.AddSingleton(new WorkerOptions(smoke));
 builder.Services.AddSingleton<TenantLoadMonitor>();
 builder.Services.AddScoped<TenantConfigRepository>();
-builder.Services.AddAsyncLoadingCache<TenantKey, TenantSnapshot>(
-    configure: static cache => cache.MaximumSize(128).MaxConcurrentLoads(8),
-    loader: static async (provider, key, cancellationToken) =>
-    {
-        await using AsyncServiceScope scope = provider.CreateAsyncScope();
-        TenantConfigRepository repository =
-            scope.ServiceProvider.GetRequiredService<TenantConfigRepository>();
-        return await repository.LoadAsync(key, cancellationToken).ConfigureAwait(false);
-    }
+builder.Services.AddAsyncLoadingCache<TenantKey, TenantSnapshot>(static provider =>
+    CacheBuilder
+        .Create<TenantKey, TenantSnapshot>(128)
+        .MaxConcurrentLoads(8)
+        .BuildAsyncLoading(
+            async (key, cancellationToken) =>
+            {
+                await using AsyncServiceScope scope = provider.CreateAsyncScope();
+                TenantConfigRepository repository =
+                    scope.ServiceProvider.GetRequiredService<TenantConfigRepository>();
+                return await repository.LoadAsync(key, cancellationToken).ConfigureAwait(false);
+            }
+        )
 );
 builder.Services.AddHostedService<TenantWorker>();
 

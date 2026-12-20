@@ -80,16 +80,16 @@ internal static class AllocationScenarios
 
     internal static async Task WeakKeyResidentHitDoesNotAllocateLookupProbe()
     {
-        // Keep policy transport out of this measurement: its scheduler and
-        // read-buffer work are separate from the authoritative key lookup.
-        // The rejecting scheduler also prevents an accidental async work item.
+        // Pre-warm one real ring with room for the measured reads. No
+        // asynchronous maintenance or expansion is needed in that interval.
         await using CacheEngine<Key, Value> engine = new(
             new CacheEngineOptions<Key, Value>
             {
                 MaximumSize = 8,
                 MaxConcurrentLoads = 1,
                 WeakKeys = true,
-                Policy = new NoopCacheEnginePolicy(),
+                MaintenanceReadStripeCount = 1,
+                MaintenanceReadStripeCapacity = 16_384,
                 MaintenanceScheduler = new RejectingMaintenanceScheduler(),
             }
         );
@@ -160,8 +160,7 @@ internal static class AllocationScenarios
         }
 
         using ICache<int, int> cache = CacheBuilder
-            .Create<int, int>()
-            .MaximumSize(16_384)
+            .Create<int, int>(16_384)
             .MaxConcurrentLoads(4)
             .RecordStatistics()
             .Build();
@@ -197,31 +196,6 @@ internal static class AllocationScenarios
     private sealed class RejectingMaintenanceScheduler : IMaintenanceScheduler
     {
         public bool TrySchedule(Action callback) => false;
-    }
-
-    private sealed class NoopCacheEnginePolicy : ICacheEnginePolicy
-    {
-        public long Maximum => long.MaxValue;
-        public long WeightedSize => 0;
-        public int ResidentCount => 0;
-
-        public void SetMaximum(long maximum, bool weighted) { }
-
-        public IReadOnlyList<object> Snapshot(bool hottest, int limit) => [];
-
-        public void OnAccess(object? entryToken) { }
-
-        public void OnPublish(object? entryToken, long weight) { }
-
-        public void OnRemove(object? entryToken) { }
-
-        public void Clear() { }
-
-        public bool CleanUp() => false;
-
-        public ReadBufferStatistics GetReadBufferStatistics() => default;
-
-        public void Dispose() { }
     }
 
     private sealed class Value;

@@ -1,11 +1,49 @@
+using System.Diagnostics.CodeAnalysis;
+
 namespace LoadingCache;
 
 internal sealed partial class CacheEngine<TKey, TValue>
     where TKey : notnull
     where TValue : notnull
 {
-    private void PublishPolicyWriteLocked(object? token, long weight)
+    // Publication and retirement are already committed under the key
+    // lock. Try the policy gate once, never wait for it here. From the
+    // first failed attempt onward this stripe always appends, so a
+    // later change can never overtake an earlier one for the same key.
+    // The policy owner may lock a victim in another stripe. No other
+    // stripe owner blocks for policy or takes a second stripe.
+    private void CommitPolicyChange(Entry token, bool retired)
     {
+        KeyStripe stripe = ForHash(token.Hash);
+        if (!stripe.Buffered)
+        {
+            if (Monitor.TryEnter(_gate))
+            {
+                try
+                {
+                    if (retired)
+                        _policy.Reconcile(token, true);
+                    else
+                        _policy.PublishUnit(token);
+                }
+                finally
+                {
+                    Monitor.Exit(_gate);
+                }
+                return;
+            }
+            stripe.Changes = new Entry?[_stripeCapacity];
+        }
+        stripe.Record(token);
+    }
+
+    private void PublishPolicyWriteLocked(Entry token, long weight)
+    {
+        if (HasKeyStripes)
+        {
+            CommitPolicyChange(token, false);
+            return;
+        }
         _policy.OnPublishLocked(token, weight);
         if (_evictionListener is not null || weight > _policy.Maximum)
         {
@@ -16,8 +54,18 @@ internal sealed partial class CacheEngine<TKey, TValue>
         }
     }
 
-    private void RemovePolicyWriteLocked(object? token)
+    private void RemovePolicyWriteLocked(Entry token)
     {
+        if (HasKeyStripes)
+        {
+            // The policy owner can retire a victim or a pressure
+            // candidate directly. Other removals follow the key order.
+            if (Monitor.IsEntered(_gate))
+                _policy.Reconcile(token, true);
+            else
+                CommitPolicyChange(token, true);
+            return;
+        }
         _policy.OnRemoveLocked(token);
         if (_evictionListener is not null)
         {
@@ -25,10 +73,22 @@ internal sealed partial class CacheEngine<TKey, TValue>
         }
     }
 
-    private (bool Found, TValue Value) QuietLookup(TKey key)
+    private bool TryGetQuietly(TKey key, [MaybeNullWhen(false)] out TValue value)
     {
         ArgumentNullException.ThrowIfNull(key);
         ThrowIfDisposed();
+        if (_useAtomicResidentReads)
+        {
+            // Same publication boundary as a plain hit, without counters or policy access.
+            if (_entries.TryGetValue(key, out Entry? current) && Volatile.Read(ref current.IsReady))
+            {
+                value = current.ReadStrongValueAtomic();
+                return true;
+            }
+            value = default;
+            return false;
+        }
+
         using SynchronousEvictionScope evictionScope = BeginSynchronousEvictionScope();
         RemovalNotification<TKey, TValue>? pendingEviction = null;
         if (_entries.TryGetValue(key, out Entry? entry))
@@ -39,10 +99,10 @@ internal sealed partial class CacheEngine<TKey, TValue>
                 if (
                     Volatile.Read(ref entry.IsReady)
                     && !IsExpired(entry, _timeProvider.GetTimestamp())
-                    && entry.TryGetValue(out TValue? value)
+                    && entry.TryGetValue(out value)
                 )
                 {
-                    return (true, value);
+                    return true;
                 }
 
                 collected = Volatile.Read(ref entry.IsReady) && entry.IsValueCollected;
@@ -52,7 +112,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
             {
                 lock (_gate)
                 {
-                    if (_disposed == 0)
+                    if (_disposed == 0 && _entries.IsCurrent(entry) && entry.IsValueCollected)
                     {
                         pendingEviction = RemoveCurrentEntryLocked(entry, collected: true);
                     }
@@ -65,7 +125,8 @@ internal sealed partial class CacheEngine<TKey, TValue>
             DispatchSynchronousEviction(evictionNotification);
         }
         evictionScope.Dispatch();
-        return (false, default!);
+        value = default;
+        return false;
     }
 
     private sealed class EngineEvictionView(CacheEngine<TKey, TValue> engine, bool weighted)
@@ -93,7 +154,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
                 lock (engine._gate)
                 {
                     engine.ThrowIfDisposedLocked();
-                    engine._policy.FlushWrites();
+                    engine.FlushPolicyChanges();
                     return engine._policy.WeightedSize;
                 }
             }
@@ -114,6 +175,8 @@ internal sealed partial class CacheEngine<TKey, TValue>
             lock (engine._gate)
             {
                 engine.ThrowIfDisposedLocked();
+                if (engine.HasKeyStripes)
+                    engine.DrainChanges();
                 engine._policy.SetMaximum(maximum, weighted);
             }
 
@@ -138,10 +201,10 @@ internal sealed partial class CacheEngine<TKey, TValue>
             lock (engine._gate)
             {
                 engine.ThrowIfDisposedLocked();
-                engine._policy.FlushWrites();
+                engine.FlushPolicyChanges();
                 var tokens = engine._policy.Snapshot(hottest, limit);
                 var result = new List<KeyValuePair<TKey, TValue>>(tokens.Count);
-                foreach (object token in tokens)
+                foreach (PolicyEntry token in tokens)
                 {
                     if (
                         token is not Entry entry
@@ -155,7 +218,8 @@ internal sealed partial class CacheEngine<TKey, TValue>
                     lock (entry.Sync)
                     {
                         if (
-                            !Volatile.Read(ref entry.IsReady)
+                            entry.Retired
+                            || !Volatile.Read(ref entry.IsReady)
                             || entry.PolicyDetached
                             || engine.IsExpired(entry, engine._timeProvider.GetTimestamp())
                         )

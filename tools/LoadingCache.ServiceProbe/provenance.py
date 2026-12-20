@@ -10,9 +10,10 @@ from pathlib import Path
 from xml.sax.saxutils import escape
 
 STAGED = Path(__file__).resolve().parents[2]
-# Reviewed PrepareFlightExecution: GetTimestamp assignment, then CreateTimer,
-# with no intervening provider timestamp read. A core change requires re-review.
-TIMEOUT_SOURCE_SHA256 = "51d48b8526bbd4648f7bf9925b73e69b1cbe4258a422e783ec7a366a45311a80"
+# PrepareDeadline stores FlightTimeoutState.StartTimestamp before calling
+# ArmFlightTimeout. Neither execution-context branch asks the provider
+# for a second timestamp before CreateTimer. Re-review on changes.
+TIMEOUT_SOURCE_SHA256 = "63b87d17b74b2c356f68a1b9730136895e57913e12847ce50e6a25853224ee43"
 
 
 def require(condition, message):

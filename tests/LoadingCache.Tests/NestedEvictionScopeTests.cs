@@ -12,8 +12,7 @@ public sealed class NestedEvictionScopeTests
         int notifications = 0;
         bool notifiedBeforeNestedLoad = false;
         using var cache = CacheBuilder
-            .Create<int, int>()
-            .MaximumSize(8)
+            .Create<int, int>(8)
             .MaxConcurrentLoads(2)
             .ExpireAfterWrite(TimeSpan.FromSeconds(1))
             .TimeProvider(time)

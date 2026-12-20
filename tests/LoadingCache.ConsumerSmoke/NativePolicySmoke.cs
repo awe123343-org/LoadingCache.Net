@@ -14,8 +14,7 @@ internal static class NativePolicySmoke
         await AtomicDictionarySmokeAsync();
         SynchronousEvictionSmoke();
         using var manual = CacheBuilder
-            .Create<string, int>()
-            .MaximumSize(4)
+            .Create<string, int>(4)
             .MaxConcurrentLoads(2)
             .Comparer(StringComparer.OrdinalIgnoreCase)
             .MemoryPressureEviction(TimeSpan.FromMinutes(1))
@@ -32,8 +31,7 @@ internal static class NativePolicySmoke
         Require(view.TryRemove("key", 2), "dictionary conditional remove");
 
         await using var asynchronous = CacheBuilder
-            .Create<int, int>()
-            .MaximumSize(4)
+            .Create<int, int>(4)
             .MaxConcurrentLoads(2)
             .BuildAsync();
         var asyncView = asynchronous.AsDictionary();
@@ -47,11 +45,7 @@ internal static class NativePolicySmoke
             TaskCreationOptions.RunContinuationsAsynchronously
         );
         await using var owned = OwnedCache.Create(
-            new OwnedCacheOptions<string, MemoryStream>
-            {
-                MaximumSize = 4,
-                MaximumActiveValues = 8,
-            },
+            new OwnedCacheOptions<string, MemoryStream>(maximumSize: 4, maximumActiveValues: 8),
             stream =>
             {
                 stream.Dispose();
@@ -72,11 +66,7 @@ internal static class NativePolicySmoke
     private static void ResidentPublicationSmoke<TValue>(TValue first, TValue second)
         where TValue : notnull
     {
-        using var cache = CacheBuilder
-            .Create<int, TValue>()
-            .MaximumSize(4)
-            .MaxConcurrentLoads(2)
-            .Build();
+        using var cache = CacheBuilder.Create<int, TValue>(4).MaxConcurrentLoads(2).Build();
         cache.Put(1, first);
         Require(
             cache.TryGet(1, out TValue? before)
@@ -94,8 +84,7 @@ internal static class NativePolicySmoke
     private static void WeakReferenceSmoke()
     {
         using var cache = CacheBuilder
-            .Create<ReferenceToken, ReferenceToken>()
-            .MaximumSize(4)
+            .Create<ReferenceToken, ReferenceToken>(4)
             .MaxConcurrentLoads(2)
             .WeakKeys()
             .WeakValues()
@@ -117,8 +106,7 @@ internal static class NativePolicySmoke
     private static async Task AtomicDictionarySmokeAsync()
     {
         await using var cache = CacheBuilder
-            .Create<string, int>()
-            .MaximumSize(8)
+            .Create<string, int>(8)
             .MaxConcurrentLoads(4)
             .Comparer(StringComparer.OrdinalIgnoreCase)
             .BuildAsync();
@@ -161,11 +149,8 @@ internal static class NativePolicySmoke
     {
         EvictionCounter counter = new();
         using var cache = CacheBuilder
-            .Create<int, int>()
-            .MaximumWeight(1)
-            .MaximumResidentCount(8)
+            .CreateWeighted<int, int>(1, 8, static (_, _) => 2)
             .MaxConcurrentLoads(4)
-            .Weigher(static (_, _) => 2)
             .EvictionListener(counter.OnEviction)
             .Build();
         cache.Put(1, 1);
@@ -198,8 +183,7 @@ internal static class NativePolicySmoke
             TaskCreationOptions.RunContinuationsAsynchronously
         );
         using var cache = CacheBuilder
-            .Create<int, string>()
-            .MaximumSize(4)
+            .Create<int, string>(4)
             .MaxConcurrentLoads(2)
             .RecordStatistics()
             .EnableMetrics("consumer-smoke")
@@ -219,8 +203,7 @@ internal static class NativePolicySmoke
     {
         var syncLoader = new SyncBulkLoader();
         using var synchronous = CacheBuilder
-            .Create<int, int>()
-            .MaximumSize(8)
+            .Create<int, int>(8)
             .MaxConcurrentLoads(1)
             .MaxPendingLoadKeys(4)
             .MaximumBulkKeys(4)
@@ -236,8 +219,7 @@ internal static class NativePolicySmoke
 
         var asyncLoader = new AsyncBulkLoader();
         await using var asynchronous = CacheBuilder
-            .Create<int, int>()
-            .MaximumSize(8)
+            .Create<int, int>(8)
             .MaxConcurrentLoads(1)
             .MaxPendingLoadKeys(4)
             .MaximumBulkKeys(4)

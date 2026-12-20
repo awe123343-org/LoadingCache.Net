@@ -53,8 +53,7 @@ IAsyncLoadingCache<int, TenantConfig>? cache = null;
 if (backend == "cache")
 {
     var cacheBuilder = CacheBuilder
-        .Create<int, TenantConfig>()
-        .MaximumSize(capacity)
+        .Create<int, TenantConfig>(capacity)
         .MaxConcurrentLoads(16)
         .MaxPendingLoadKeys(16);
     if (expiry == "ttl")
@@ -71,7 +70,7 @@ if (backend == "cache")
         }
     );
     foreach (TenantConfig value in values)
-        cache.Set(value.TenantId, value);
+        cache.Put(value.TenantId, value);
     cache.CleanUp();
 }
 
@@ -305,14 +304,14 @@ async Task<Phase> RunPhase(HttpClient client, int durationSeconds)
 
 static async Task<DrainEvidence> DrainCache(IAsyncLoadingCache<int, TenantConfig> valueCache)
 {
-    CacheStatistics initial = valueCache.GetStatistics();
+    CacheStatistics initial = valueCache.Statistics;
     var watch = Stopwatch.StartNew();
     int attempts = 0;
     while (true)
     {
         valueCache.CleanUp();
         attempts++;
-        CacheStatistics snapshot = valueCache.GetStatistics();
+        CacheStatistics snapshot = valueCache.Statistics;
         if (IsQuiescent(snapshot))
         {
             // There are no producers after the client has awaited every response. A worker
@@ -320,8 +319,8 @@ static async Task<DrainEvidence> DrainCache(IAsyncLoadingCache<int, TenantConfig
             // the engine coordination lock after that observation, joining any such policy
             // application before the final zero-backlog snapshot. Dispose is not the drain.
             valueCache.CleanUp();
-            snapshot = valueCache.GetStatistics();
-            CacheNotificationStatistics notifications = valueCache.GetNotificationStatistics();
+            snapshot = valueCache.Statistics;
+            CacheNotificationStatistics notifications = valueCache.NotificationStatistics;
             if (IsQuiescent(snapshot) && notifications is { Queued: 0, HandlerRunning: false })
                 return new DrainEvidence(initial, snapshot, attempts, watch.Elapsed.TotalSeconds);
         }

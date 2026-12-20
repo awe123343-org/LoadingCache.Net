@@ -17,8 +17,7 @@ public sealed class ReplacementCounterTests
     public async Task ConcurrentResidentPutsCountEverySameReferenceReplacement(bool sameKey)
     {
         using ICache<int, string> cache = CacheBuilder
-            .Create<int, string>()
-            .MaximumSize(16)
+            .Create<int, string>(16)
             .MaxConcurrentLoads(4)
             .RecordStatistics()
             .Build();
@@ -106,12 +105,11 @@ public sealed class ReplacementCounterTests
             TaskCreationOptions.RunContinuationsAsynchronously
         );
         await using IAsyncLoadingCache<int, string> cache = CacheBuilder
-            .Create<int, string>()
-            .MaximumSize(16)
+            .Create<int, string>(16)
             .MaxConcurrentLoads(4)
             .RecordStatistics()
             .BuildAsyncLoading((_, _) => result.Task);
-        cache.Set(1, "old");
+        cache.Put(1, "old");
         Task<string> first = cache.RefreshAsync(1).AsTask();
         Task<string> second = cache.RefreshAsync(1).AsTask();
         result.SetResult("refreshed");
@@ -156,7 +154,7 @@ public sealed class ReplacementCounterTests
         await using var cache = new AsyncLoadingCache<int, string>(engine, static (_, _) =>
             Task.FromResult("refreshed")
         );
-        cache.Set(1, "old");
+        cache.Put(1, "old");
         Task<string> refresh = Task
             .Factory.StartNew(
                 static state => ((AsyncLoadingCache<int, string>)state!).RefreshAsync(1).AsTask(),
@@ -244,8 +242,7 @@ public sealed class ReplacementCounterTests
         );
         listener.Start();
         using ICache<int, string> cache = CacheBuilder
-            .Create<int, string>()
-            .MaximumSize(16)
+            .Create<int, string>(16)
             .EnableMetrics(cacheName)
             .MaxConcurrentLoads(4)
             .Build();

@@ -54,7 +54,7 @@ public sealed class WeightPublicationRegressionTests
         });
         try
         {
-            cache.Set(1, new WeightedPayload(3));
+            cache.Put(1, new WeightedPayload(3));
             cache.CleanUp();
             engine.HasActiveFlights.Should().BeFalse();
             clock.Advance(TimeSpan.FromMilliseconds(60));
@@ -69,7 +69,7 @@ public sealed class WeightPublicationRegressionTests
                 read = cache.GetAsync(1).AsTask();
                 read.IsCompletedSuccessfully.Should().BeTrue();
                 cache.CleanUp();
-                CacheStatistics observed = cache.GetStatistics();
+                CacheStatistics observed = cache.Statistics;
                 Volatile.Read(ref active.Value).Should().Be(0);
                 observed.InFlightLoads.Should().Be(0);
                 observed.MaintenanceBacklog.Should().Be(0);
@@ -79,7 +79,7 @@ public sealed class WeightPublicationRegressionTests
                 if (clear)
                 {
                     cache.Clear();
-                    cache.Set(1, new WeightedPayload(9));
+                    cache.Put(1, new WeightedPayload(9));
                     cache.CleanUp();
                     engine.HasActiveFlights.Should().BeTrue();
                     cache.Policy.Eviction.WeightedSize.Should().Be(9);
@@ -91,7 +91,7 @@ public sealed class WeightPublicationRegressionTests
             (await read.WaitAsync(Watchdog)).Weight.Should().Be(3);
             await started.Task.WaitAsync(Watchdog);
             Volatile.Read(ref active.Value).Should().Be(1);
-            cache.GetStatistics().InFlightLoads.Should().Be(1);
+            cache.Statistics.InFlightLoads.Should().Be(1);
             engine.HasActiveFlights.Should().BeTrue();
             release.TrySetResult(new WeightedPayload(16));
             var retirementWatchdog = Stopwatch.StartNew();

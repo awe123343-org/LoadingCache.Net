@@ -18,14 +18,15 @@ internal sealed partial class CacheEngine<TKey, TValue>
             return false;
         }
 
+        var timed = (TimedEntry)entry;
         bool inFailureBackoff =
-            entry.HasRefreshFailure
+            timed.HasRefreshFailure
             && _refreshFailureBackoffTicks > 0
-            && _timeProvider.GetElapsedTime(entry.RefreshFailureTimestamp, now)
+            && _timeProvider.GetElapsedTime(timed.RefreshFailureTimestamp, now)
                 < TimeSpan.FromTicks(_refreshFailureBackoffTicks);
         if (!inFailureBackoff)
         {
-            return _timeProvider.GetElapsedTime(entry.WriteTimestamp, now)
+            return _timeProvider.GetElapsedTime(timed.WriteTimestamp, now)
                 >= TimeSpan.FromTicks(refreshTicks);
         }
 
@@ -55,7 +56,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
         using SynchronousEvictionScope evictionScope = BeginSynchronousEvictionScope();
         AsyncFlight? flight = null;
         bool collected = false;
-        lock (_gate)
+        using (EnterKey(entry.Hash))
         {
             if (_disposed != 0 || !_entries.IsCurrent(entry))
             {
@@ -78,14 +79,8 @@ internal sealed partial class CacheEngine<TKey, TValue>
                 }
                 else
                 {
-                    TimeSpan oldDuration = _expiry is null
-                        ? TimeSpan.MaxValue
-                        : GetRemainingDuration(entry, now, ExpirationKind.Variable);
-                    flight = CreateRefreshFlightLocked(
-                        entry,
-                        (key, cancellationToken) =>
-                            reloadFactory(key, oldValue!, cancellationToken),
-                        oldDuration
+                    flight = CreateRefreshFlightLocked(entry, (key, cancellationToken) =>
+                        reloadFactory(key, oldValue!, cancellationToken)
                     );
                 }
             }
@@ -105,7 +100,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
         using SynchronousEvictionScope evictionScope = BeginSynchronousEvictionScope();
         SyncFlight? flight = null;
         bool collected = false;
-        lock (_gate)
+        using (EnterKey(entry.Hash))
         {
             if (_disposed != 0 || !_entries.IsCurrent(entry))
             {
@@ -128,14 +123,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
                 }
                 else
                 {
-                    TimeSpan oldDuration = _expiry is null
-                        ? TimeSpan.MaxValue
-                        : GetRemainingDuration(entry, now, ExpirationKind.Variable);
-                    flight = CreateRefreshFlightLocked(
-                        entry,
-                        key => reloadFactory(key, oldValue!),
-                        oldDuration
-                    );
+                    flight = CreateRefreshFlightLocked(entry, key => reloadFactory(key, oldValue!));
                 }
             }
         }
@@ -151,8 +139,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
 
     private AsyncFlight CreateRefreshFlightLocked(
         Entry entry,
-        Func<TKey, CancellationToken, Task<TValue>> factory,
-        TimeSpan oldDuration
+        Func<TKey, CancellationToken, Task<TValue>> factory
     )
     {
         if (!entry.TryGetKey(out TKey? entryKey))
@@ -160,47 +147,49 @@ internal sealed partial class CacheEngine<TKey, TValue>
             throw new InvalidOperationException("A refresh entry no longer has a live key.");
         }
 
-        var flight = new AsyncFlight(entryKey, _epoch, ++_nextGeneration, factory)
+        var flight = new AsyncFlight(entryKey, _epoch, factory)
         {
             IsRefresh = true,
-            RefreshEntry = entry,
-            PreviousVariableDuration = oldDuration,
+            Mapping = entry,
         };
         // A refresh reservation is itself a new publication generation for
         // rollback fencing.  This prevents a late failure from an earlier
         // refresh from restoring over a newer refresh that has already
         // started and then failed without publishing a value.
-        _testHooks?.BeforeEntryPublicationCommit?.Invoke(entry.Sync);
-        entry.PublicationRevision++;
-        entry.RefreshFlight = flight;
-        _activeFlights.Add(flight);
-        _reservedLoads++;
+        InstallRefreshLocked(entry, flight);
         return flight;
     }
 
-    private SyncFlight CreateRefreshFlightLocked(
-        Entry entry,
-        Func<TKey, TValue> factory,
-        TimeSpan oldDuration
-    )
+    private SyncFlight CreateRefreshFlightLocked(Entry entry, Func<TKey, TValue> factory)
     {
         if (!entry.TryGetKey(out TKey? entryKey))
         {
             throw new InvalidOperationException("A refresh entry no longer has a live key.");
         }
 
-        var flight = new SyncFlight(entryKey, _epoch, ++_nextGeneration, factory)
+        var flight = new SyncFlight(entryKey, _epoch, factory)
         {
             IsRefresh = true,
-            RefreshEntry = entry,
-            PreviousVariableDuration = oldDuration,
+            Mapping = entry,
         };
-        _testHooks?.BeforeEntryPublicationCommit?.Invoke(entry.Sync);
+        InstallRefreshLocked(entry, flight);
+        return flight;
+    }
+
+    private void InstallRefreshLocked(Entry entry, Flight flight)
+    {
+        try
+        {
+            _testHooks?.BeforeEntryPublicationCommit?.Invoke(entry.Sync);
+            RegisterFlightLocked(flight);
+        }
+        catch
+        {
+            ReleaseSingleLoadLocked();
+            throw;
+        }
         entry.PublicationRevision++;
         entry.RefreshFlight = flight;
-        _activeFlights.Add(flight);
-        _reservedLoads++;
-        return flight;
     }
 
     private void QueueAutomaticRefresh(AsyncFlight flight)
@@ -213,7 +202,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
             )
         )
         {
-            CompleteFailure(
+            RejectUnstartedFlight(
                 flight,
                 new InvalidOperationException("The refresh scheduler rejected work.")
             );
@@ -256,10 +245,11 @@ internal sealed partial class CacheEngine<TKey, TValue>
         bool start = false;
         bool cold = false;
         using SynchronousEvictionScope evictionScope = BeginSynchronousEvictionScope();
-        lock (_gate)
+        uint hash = _entries.Hash(key);
+        using (EnterKey(hash))
         {
             ThrowIfDisposedLocked();
-            if (_entries.TryGetValue(key, out Entry? current))
+            if (_entries.TryGetValue(key, hash, out Entry? current))
             {
                 if (!Volatile.Read(ref current.IsReady))
                 {
@@ -275,7 +265,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
                 }
                 else
                 {
-                    if (!CanReserveFlightsLocked(1))
+                    if (!TryReserveSingleLoadLocked())
                     {
                         RecordCounter(CacheCounterKind.LoadRejections);
                         throw new CacheLoadRejectedException();
@@ -283,7 +273,6 @@ internal sealed partial class CacheEngine<TKey, TValue>
 
                     lock (current.Sync)
                     {
-                        long now = _timeProvider.GetTimestamp();
                         if (!current.TryGetValue(out TValue? oldValue))
                         {
                             RemoveCurrentEntryLocked(current, collected: true);
@@ -291,14 +280,10 @@ internal sealed partial class CacheEngine<TKey, TValue>
                         }
                         else
                         {
-                            TimeSpan oldDuration = _expiry is null
-                                ? TimeSpan.MaxValue
-                                : GetRemainingDuration(current, now, ExpirationKind.Variable);
                             flight = CreateRefreshFlightLocked(
                                 current,
                                 (refreshKey, refreshToken) =>
-                                    reloadFactory(refreshKey, oldValue!, refreshToken),
-                                oldDuration
+                                    reloadFactory(refreshKey, oldValue!, refreshToken)
                             );
                             start = true;
                         }
@@ -380,14 +365,15 @@ internal sealed partial class CacheEngine<TKey, TValue>
         bool start = false;
         bool cold = false;
         using SynchronousEvictionScope evictionScope = BeginSynchronousEvictionScope();
-        lock (_gate)
+        uint hash = _entries.Hash(key);
+        using (EnterKey(hash))
         {
             ThrowIfDisposedLocked();
-            if (_entries.TryGetValue(key, out Entry? current))
+            if (_entries.TryGetValue(key, hash, out Entry? current))
             {
                 if (!Volatile.Read(ref current.IsReady))
                 {
-                    flight = (SyncFlight)current.Flight!;
+                    flight = (SyncFlight)JoinPendingLocked(current);
                     RecordMiss();
                     RecordCoalescedWaiter();
                 }
@@ -399,7 +385,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
                 }
                 else
                 {
-                    if (!CanReserveFlightsLocked(1))
+                    if (!TryReserveSingleLoadLocked())
                     {
                         RecordCounter(CacheCounterKind.LoadRejections);
                         throw new CacheLoadRejectedException();
@@ -407,7 +393,6 @@ internal sealed partial class CacheEngine<TKey, TValue>
 
                     lock (current.Sync)
                     {
-                        long now = _timeProvider.GetTimestamp();
                         if (!current.TryGetValue(out TValue? oldValue))
                         {
                             RemoveCurrentEntryLocked(current, collected: true);
@@ -415,13 +400,8 @@ internal sealed partial class CacheEngine<TKey, TValue>
                         }
                         else
                         {
-                            TimeSpan oldDuration = _expiry is null
-                                ? TimeSpan.MaxValue
-                                : GetRemainingDuration(current, now, ExpirationKind.Variable);
-                            flight = CreateRefreshFlightLocked(
-                                current,
-                                refreshKey => reloadFactory(refreshKey, oldValue!),
-                                oldDuration
+                            flight = CreateRefreshFlightLocked(current, refreshKey =>
+                                reloadFactory(refreshKey, oldValue!)
                             );
                             start = true;
                         }
@@ -430,16 +410,17 @@ internal sealed partial class CacheEngine<TKey, TValue>
             }
             else
             {
-                if (!CanReserveFlightsLocked(1))
+                if (!TryReserveSingleLoadLocked())
                 {
                     RecordCounter(CacheCounterKind.LoadRejections);
                     throw new CacheLoadRejectedException();
                 }
 
-                flight = new SyncFlight(key, _epoch, ++_nextGeneration, loadFactory);
-                _entries[key] = Entry.Loading(key, _epoch, flight.Generation, flight, _weakKeys);
-                _activeFlights.Add(flight);
-                _reservedLoads++;
+                flight = new SyncFlight(key, _epoch, loadFactory);
+                Entry entry = CreateLoadingEntry(key, flight);
+                entry.InitializePolicyHash(hash);
+                _entries.Insert(entry);
+                RegisterFlightLocked(flight);
                 start = true;
             }
         }
@@ -473,11 +454,42 @@ internal sealed partial class CacheEngine<TKey, TValue>
             )
         )
         {
-            CompleteFailure(
+            RejectUnstartedFlight(
                 flight,
                 new InvalidOperationException("The sync load scheduler rejected work.")
             );
         }
+    }
+
+    // A read or policy operation can replace the duration while the loader
+    // or update callback is running. The refresh reservation owns the value,
+    // but changing that duration does not require a new reservation.
+    private TimeSpan PrepareRefreshDuration(Flight flight, TValue value, out long revision)
+    {
+        revision = 0;
+        if (_expiry is null)
+            return TimeSpan.MaxValue;
+
+        TimeSpan remaining;
+        using (EnterFlight(flight))
+        {
+            if (
+                _disposed != 0
+                || flight.Mapping is not { } entry
+                || !IsCurrentRefreshFlightLocked(entry, flight)
+            )
+                return TimeSpan.MaxValue;
+            lock (entry.Sync)
+            {
+                revision = entry.DeadlineRevision;
+                remaining = GetRemainingDuration(
+                    entry,
+                    _timeProvider.GetTimestamp(),
+                    ExpirationKind.Variable
+                );
+            }
+        }
+        return ComputeUpdateDuration(flight.Key, value, remaining);
     }
 
     private void CompleteRefreshSuccess(Flight flight, TValue value)
@@ -501,75 +513,94 @@ internal sealed partial class CacheEngine<TKey, TValue>
         try
         {
             long weight = ComputeWeight(flight.Key, value);
-            TimeSpan variableDuration = _expiry is null
-                ? TimeSpan.MaxValue
-                : ComputeUpdateDuration(flight.Key, value, flight.PreviousVariableDuration);
-            lock (_gate)
+            for (int attempt = 0; ; ++attempt)
             {
-                claimed = Interlocked.CompareExchange(ref flight.TerminalClaimed, 1, 0) == 0;
-                if (claimed)
+                CheckExpiryAttempt(attempt);
+                TimeSpan variableDuration = PrepareRefreshDuration(
+                    flight,
+                    value,
+                    out long revision
+                );
+                using (EnterFlight(flight))
                 {
-                    Entry? entry = flight.RefreshEntry;
+                    // All deadline commits take the engine gate. Validate
+                    // before claiming terminal ownership so a timeout or
+                    // shutdown can still win during the next callback.
                     if (
-                        _disposed == 0
-                        && entry is not null
-                        && IsCurrentRefreshFlightLocked(entry, flight)
+                        _expiry is not null
+                        && _disposed == 0
+                        && flight.Mapping is { } current
+                        && IsCurrentRefreshFlightLocked(current, flight)
+                        && current.DeadlineRevision != revision
                     )
+                        continue;
+                    claimed = Interlocked.CompareExchange(ref flight.TerminalClaimed, 1, 0) == 0;
+                    if (claimed)
                     {
-                        // Capture the identity before any timestamp or
-                        // callback can fail.  A claimed refresh failure must
-                        // either restore this exact snapshot or clear only
-                        // this flight's ownership.
-                        publishedEntry = entry;
-                        long timestamp = _timeProvider.GetTimestamp();
-                        lock (entry.Sync)
+                        Entry? entry = flight.Mapping;
+                        if (
+                            _disposed == 0
+                            && entry is not null
+                            && IsCurrentRefreshFlightLocked(entry, flight)
+                        )
                         {
-                            if (IsCurrentRefreshFlightSnapshot(entry, flight))
+                            // Capture the identity before any timestamp or
+                            // callback can fail.  A claimed refresh failure must
+                            // either restore this exact snapshot or clear only
+                            // this flight's ownership.
+                            publishedEntry = entry;
+                            long timestamp = _timeProvider.GetTimestamp();
+                            lock (entry.Sync)
                             {
-                                previousSnapshot = new RefreshPublicationSnapshot(entry);
-                                previousSnapshotCaptured = true;
-                                entry.PublicationPending = true;
-                                if (_useFixedWriteSnapshots)
+                                if (IsCurrentRefreshFlightSnapshot(entry, flight))
                                 {
-                                    entry.PrepareWriteSnapshotUpdate();
+                                    previousSnapshot = new RefreshPublicationSnapshot(entry);
+                                    previousSnapshotCaptured = true;
+                                    entry.PublicationPending = true;
+                                    if (_useFixedWriteSnapshots)
+                                    {
+                                        ((TimedEntry)entry).PrepareWriteSnapshotUpdate();
+                                    }
+                                    entry.SharedTask = null;
+                                    entry.SetPublication(
+                                        value,
+                                        _weakValues,
+                                        weight,
+                                        timestamp,
+                                        variableDuration
+                                    );
+                                    publishedRevision = entry.PublicationRevision;
+                                    _entries.SetPolicyDetached(entry, false);
+                                    entry.RefreshFlight = null;
+                                    entry.SharedTask = _weakValues ? null : Task.FromResult(value);
+                                    InvokeHook(_testHooks?.BeforeRefreshSnapshotPublished);
+                                    if (_useFixedWriteSnapshots)
+                                    {
+                                        ((TimedEntry)entry).PublishWriteSnapshot(value, timestamp);
+                                    }
+                                    published = true;
                                 }
-                                entry.SetValue(value, _weakValues);
-                                entry.Weight = weight;
-                                entry.WriteTimestamp = timestamp;
-                                entry.AccessTimestamp = timestamp;
-                                entry.VariableTimestamp = timestamp;
-                                entry.VariableDuration = variableDuration;
-                                entry.VariableRevision++;
-                                entry.PublicationRevision++;
-                                publishedRevision = entry.PublicationRevision;
-                                entry.RefreshFailureTimestamp = 0;
-                                entry.HasRefreshFailure = false;
-                                entry.PolicyDetached = false;
-                                entry.RefreshFlight = null;
-                                entry.SharedTask = _weakValues ? null : Task.FromResult(value);
-                                InvokeHook(_testHooks?.BeforeRefreshSnapshotPublished);
-                                if (_useFixedWriteSnapshots)
-                                {
-                                    entry.PublishWriteSnapshot(value, timestamp);
-                                }
-                                published = true;
-                            }
 
-                            if (published)
-                            {
-                                _testHooks?.BeforeEntryPublicationCommit?.Invoke(entry.Sync);
-                                PublishPolicyWriteLocked(entry.PolicyToken, entry.Weight);
-                                if (_expirationWheel is not null)
+                                if (published)
                                 {
-                                    ulong normalizedNow = GetExpirationNowLocked();
-                                    AdvanceExpirationLocked(normalizedNow);
-                                    ScheduleExpirationNodeLocked(entry, normalizedNow);
+                                    _testHooks?.BeforeEntryPublicationCommit?.Invoke(entry.Sync);
+                                    // An untimed, unit-weight refresh changes only the value.
+                                    // Its earlier admission follows the same identity.
+                                    if (!HasKeyStripes)
+                                        PublishPolicyWriteLocked(entry, entry.ResidentWeight);
+                                    if (_expirationWheel is not null)
+                                    {
+                                        ulong normalizedNow = GetExpirationNowLocked();
+                                        AdvanceExpirationLocked(normalizedNow);
+                                        ScheduleExpirationNodeLocked(entry, normalizedNow);
+                                    }
+                                    entry.PublicationPending = false;
                                 }
-                                entry.PublicationPending = false;
                             }
                         }
                     }
                 }
+                break;
             }
 
             if (!claimed)
@@ -596,7 +627,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
 
             if (published && publishedEntry is not null && previousSnapshotCaptured)
             {
-                lock (_gate)
+                using (EnterFlight(flight))
                 {
                     QueueReplacementNotificationLocked(flight, previousSnapshot);
                 }
@@ -607,11 +638,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
                 RecordCounter(CacheCounterKind.LoadSuccesses);
             }
 
-            CompletePromise(
-                flight,
-                static (current, result) => current.Completion.TrySetResult(result),
-                value
-            );
+            CompletePromise(flight, value);
         }
         catch (Exception exception)
         {
@@ -645,15 +672,10 @@ internal sealed partial class CacheEngine<TKey, TValue>
     {
         using SynchronousEvictionScope evictionScope = BeginSynchronousEvictionScope();
         bool requestTimer = false;
-        lock (_gate)
+        using (EnterFlight(flight))
         {
-            Entry? entry = publishedEntry ?? flight.RefreshEntry;
-            if (
-                entry is not null
-                && entry.Epoch == _epoch
-                && _entries.TryGetValue(flight.Key, out Entry? current)
-                && ReferenceEquals(current, entry)
-            )
+            Entry? entry = publishedEntry ?? flight.Mapping;
+            if (entry is not null && entry.Epoch == _epoch && _entries.IsCurrent(entry))
             {
                 bool restored = false;
                 lock (entry.Sync)
@@ -666,6 +688,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
                     {
                         entry.PublicationPending = true;
                         previousSnapshot.Restore(entry, _testHooks?.BeforeRefreshSnapshotRestored);
+                        _entries.SetPolicyDetached(entry, previousSnapshot.PolicyDetached);
                         restored = true;
                     }
                     else if (ReferenceEquals(entry.RefreshFlight, flight))
@@ -676,22 +699,23 @@ internal sealed partial class CacheEngine<TKey, TValue>
                         entry.RefreshFlight = null;
                         try
                         {
-                            entry.RefreshFailureTimestamp = _timeProvider.GetTimestamp();
-                            entry.HasRefreshFailure = true;
+                            entry.RecordRefreshFailure(_timeProvider.GetTimestamp());
                         }
                         catch
                         {
                             // A failing time provider must not strand the
                             // claimed flight.  The value remains governed by
                             // its original expiration timestamps.
-                            entry.HasRefreshFailure = false;
+                            if (entry is TimedEntry timed)
+                                timed.HasRefreshFailure = false;
                         }
                     }
 
                     if (restored)
                     {
                         _testHooks?.BeforeEntryPublicationCommit?.Invoke(entry.Sync);
-                        bool policyRestored = RestoreRefreshPolicyLocked(entry, previousSnapshot);
+                        bool policyRestored =
+                            HasKeyStripes || RestoreRefreshPolicyLocked(entry, previousSnapshot);
                         if (!policyRestored)
                         {
                             // A policy exception must not leave a resident value
@@ -705,9 +729,9 @@ internal sealed partial class CacheEngine<TKey, TValue>
                             catch
                             {
                                 RetireExpirationNodeLocked(entry);
-                                if (_entries.TryRemoveExact(entry))
+                                if (_entries.TryExchangeExact(entry, null))
                                 {
-                                    RecordDictionaryMutationLocked();
+                                    RecordDictionaryMutationLocked(entry.Hash);
                                 }
 
                                 Volatile.Write(ref entry.Retired, true);
@@ -771,21 +795,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
             );
         }
 
-        CompletePromise(
-            flight,
-            static (current, error) =>
-            {
-                if (error is OperationCanceledException canceled)
-                {
-                    current.Completion.TrySetCanceled(GetCancellationToken(canceled));
-                }
-                else
-                {
-                    current.TrySetException(error);
-                }
-            },
-            exception
-        );
+        CompletePromise(flight, default!, exception, exception is OperationCanceledException);
     }
 
     private bool RestoreRefreshPolicyLocked(
@@ -798,21 +808,19 @@ internal sealed partial class CacheEngine<TKey, TValue>
             // OnPublish may have updated an existing node or admitted a node
             // that was detached while the value was hard-expired.  Reconcile
             // the exact token before exposing the restored snapshot.
-            RemovePolicyWriteLocked(entry.PolicyToken);
+            RemovePolicyWriteLocked(entry);
             if (!previousSnapshot.PolicyDetached)
             {
-                PublishPolicyWriteLocked(entry.PolicyToken, previousSnapshot.Weight);
+                PublishPolicyWriteLocked(entry, previousSnapshot.Weight);
             }
 
-            entry.PolicyDetached = previousSnapshot.PolicyDetached;
             return true;
         }
         catch
         {
-            entry.PolicyDetached = previousSnapshot.PolicyDetached;
             try
             {
-                RemovePolicyWriteLocked(entry.PolicyToken);
+                RemovePolicyWriteLocked(entry);
             }
             catch
             {
@@ -830,12 +838,12 @@ internal sealed partial class CacheEngine<TKey, TValue>
         using SynchronousEvictionScope evictionScope = BeginSynchronousEvictionScope();
         bool claimed;
         bool removeExpired = false;
-        lock (_gate)
+        using (EnterFlight(flight))
         {
             claimed = Interlocked.CompareExchange(ref flight.TerminalClaimed, 1, 0) == 0;
             if (claimed)
             {
-                Entry? entry = flight.RefreshEntry;
+                Entry? entry = flight.Mapping;
                 if (entry is not null && IsCurrentRefreshFlightLocked(entry, flight))
                 {
                     lock (entry.Sync)
@@ -843,8 +851,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
                         if (IsCurrentRefreshFlightSnapshot(entry, flight))
                         {
                             entry.RefreshFlight = null;
-                            entry.RefreshFailureTimestamp = _timeProvider.GetTimestamp();
-                            entry.HasRefreshFailure = true;
+                            entry.RecordRefreshFailure(_timeProvider.GetTimestamp());
                             removeExpired = IsExpired(entry, _timeProvider.GetTimestamp());
                         }
                     }
@@ -873,21 +880,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
             );
         }
 
-        CompletePromise(
-            flight,
-            static (current, error) =>
-            {
-                if (error is OperationCanceledException canceled)
-                {
-                    current.Completion.TrySetCanceled(GetCancellationToken(canceled));
-                }
-                else
-                {
-                    current.TrySetException(error);
-                }
-            },
-            exception
-        );
+        CompletePromise(flight, default!, exception, exception is OperationCanceledException);
     }
 
     private readonly struct RefreshPublicationSnapshot
@@ -901,15 +894,18 @@ internal sealed partial class CacheEngine<TKey, TValue>
 
             Value = liveValue!;
             _weakValue = entry.WeakValue is not null;
-            Weight = entry.Weight;
-            _writeTimestamp = entry.WriteTimestamp;
-            _accessTimestamp = entry.AccessTimestamp;
-            _variableTimestamp = entry.VariableTimestamp;
-            _variableDuration = entry.VariableDuration;
+            Weight = entry.ResidentWeight;
             _sharedTask = entry.SharedTask;
             PolicyDetached = entry.PolicyDetached;
-            _refreshFailureTimestamp = entry.RefreshFailureTimestamp;
-            _hasRefreshFailure = entry.HasRefreshFailure;
+            if (entry is TimedEntry timed)
+            {
+                _writeTimestamp = timed.WriteTimestamp;
+                _accessTimestamp = timed.AccessTimestamp;
+                _variableTimestamp = timed.VariableTimestamp;
+                _variableDuration = timed.VariableDuration;
+                _refreshFailureTimestamp = timed.RefreshFailureTimestamp;
+                _hasRefreshFailure = timed.HasRefreshFailure;
+            }
         }
 
         internal TValue Value { get; }
@@ -926,22 +922,28 @@ internal sealed partial class CacheEngine<TKey, TValue>
 
         internal void Restore(Entry entry, Action? beforeSnapshotRestored)
         {
-            if (entry.PublishedWrite is not null)
+            var timed = entry as TimedEntry;
+            if (timed?.PublishedWrite is not null)
             {
-                entry.PrepareWriteSnapshotUpdate();
+                timed.PrepareWriteSnapshotUpdate();
             }
+            entry.SharedTask = null;
             entry.SetValue(Value, _weakValue);
             InvokeHook(beforeSnapshotRestored);
-            entry.Weight = Weight;
-            entry.WriteTimestamp = _writeTimestamp;
-            entry.AccessTimestamp = _accessTimestamp;
-            entry.VariableTimestamp = _variableTimestamp;
-            // Restoring the old value is a new publication. Never reuse an
-            // earlier revision: a reader may have captured the failed value
-            // before rollback and still be computing outside our locks.
-            entry.VariableRevision++;
+            entry.ResidentWeight = Weight;
+            // A reader of the failed value may still be computing outside
+            // our locks. Rollback advances both applicable revisions.
             entry.PublicationRevision++;
-            entry.VariableDuration = _variableDuration;
+            if (timed is not null)
+            {
+                timed.WriteTimestamp = _writeTimestamp;
+                timed.AccessTimestamp = _accessTimestamp;
+                timed.VariableTimestamp = _variableTimestamp;
+                timed.VariableRevision++;
+                timed.VariableDuration = _variableDuration;
+                timed.RefreshFailureTimestamp = _refreshFailureTimestamp;
+                timed.HasRefreshFailure = _hasRefreshFailure;
+            }
             // A refresh can snapshot a cold completion while that cold flight
             // is concurrently claimed-failed.  Its task may still be pending
             // when this rollback runs, so checking IsFaulted is too late.  A
@@ -953,15 +955,9 @@ internal sealed partial class CacheEngine<TKey, TValue>
                 _weakValue ? null
                 : _sharedTask is { IsCompletedSuccessfully: true } ? _sharedTask
                 : Task.FromResult(Value);
-            entry.PolicyDetached = PolicyDetached;
-            entry.RefreshFailureTimestamp = _refreshFailureTimestamp;
-            entry.HasRefreshFailure = _hasRefreshFailure;
             entry.RefreshFlight = null;
-            if (entry.PublishedWrite is not null)
-            {
-                // Rollback is a new publication, not a restoration of an old reference.
-                entry.PublishWriteSnapshot(Value, _writeTimestamp);
-            }
+            if (timed?.PublishedWrite is not null)
+                timed.PublishWriteSnapshot(Value, _writeTimestamp);
         }
     }
 

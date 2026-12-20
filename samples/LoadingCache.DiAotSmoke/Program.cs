@@ -36,22 +36,33 @@ static async Task RunSmokeAsync()
     services.AddSingleton(coordinator);
     services.AddScoped<ScopedLoadValue>();
 
-    services.AddAsyncLoadingCache<TenantKey, string>(
-        static builder => builder.MaximumSize(16).MaxConcurrentLoads(4),
-        static (provider, key, cancellationToken) =>
-            provider
-                .GetRequiredService<LoadCoordinator>()
-                .LoadAsync(provider, key, "default", cancellationToken)
+    services.AddAsyncLoadingCache<TenantKey, string>(static provider =>
+        CacheBuilder
+            .Create<TenantKey, string>(16)
+            .MaxConcurrentLoads(4)
+            .BuildAsyncLoading(
+                (key, cancellationToken) =>
+                    provider
+                        .GetRequiredService<LoadCoordinator>()
+                        .LoadAsync(provider, key, "default", cancellationToken)
+            )
     );
     services.AddAsyncLoadingCache<TenantKey, string>(
-        static builder => builder.MaximumSize(16).MaxConcurrentLoads(4),
-        static (provider, key, cancellationToken) =>
-            provider
-                .GetRequiredService<LoadCoordinator>()
-                .LoadAsync(provider, key, "named", cancellationToken),
+        static provider =>
+            CacheBuilder
+                .Create<TenantKey, string>(16)
+                .MaxConcurrentLoads(4)
+                .BuildAsyncLoading(
+                    (key, cancellationToken) =>
+                        provider
+                            .GetRequiredService<LoadCoordinator>()
+                            .LoadAsync(provider, key, "named", cancellationToken)
+                ),
         "named"
     );
-    services.AddCache<int, string>(static builder => builder.MaximumSize(4).MaxConcurrentLoads(1));
+    services.AddCache<int, string>(static _ =>
+        CacheBuilder.Create<int, string>(4).MaxConcurrentLoads(1).Build()
+    );
 
     ServiceProvider provider = services.BuildServiceProvider(
         new ServiceProviderOptions { ValidateScopes = true }

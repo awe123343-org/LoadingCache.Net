@@ -1,90 +1,54 @@
-using JetBrains.Annotations;
-
 namespace LoadingCache;
 
 /// <summary>Entry point for the typed cache builder.</summary>
 public static class CacheBuilder
 {
-    /// <summary>Creates a builder for the specified key and value types.</summary>
-    public static CacheBuilder<TKey, TValue> Create<TKey, TValue>()
+    /// <summary>Creates a builder with a positive resident entry limit.</summary>
+    /// <exception cref="ArgumentOutOfRangeException">The limit is zero or negative.</exception>
+    public static CacheBuilder<TKey, TValue> Create<TKey, TValue>(int maximumSize)
         where TKey : notnull
-        where TValue : notnull => new();
+        where TValue : notnull
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maximumSize);
+        return new(new CacheEngineOptions<TKey, TValue> { MaximumSize = maximumSize });
+    }
+
+    /// <summary>Creates a builder with both weight and resident entry limits.</summary>
+    /// <param name="maximumWeight">Positive maximum total weight.</param>
+    /// <param name="maximumResidentCount">Positive entry limit including zero-weight values.</param>
+    /// <param name="weigher">Calculates a nonnegative weight when publishing a value.</param>
+    /// <remarks>The weigher runs outside cache locks. Mutating a cached value does not recalculate its weight.</remarks>
+    public static CacheBuilder<TKey, TValue> CreateWeighted<TKey, TValue>(
+        long maximumWeight,
+        int maximumResidentCount,
+        Func<TKey, TValue, long> weigher
+    )
+        where TKey : notnull
+        where TValue : notnull
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maximumWeight);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maximumResidentCount);
+        ArgumentNullException.ThrowIfNull(weigher);
+        return new(
+            new CacheEngineOptions<TKey, TValue>
+            {
+                MaximumWeight = maximumWeight,
+                MaximumResidentCount = maximumResidentCount,
+                Weigher = weigher,
+            }
+        );
+    }
 }
 
-/// <summary>
-/// Fluent configuration shared by the synchronous and asynchronous cache
-/// personalities.
-/// </summary>
+/// <summary>Configures synchronous and asynchronous caches with a fixed capacity policy.</summary>
+/// <remarks>Each build takes an independent snapshot. Configure the builder from one thread.</remarks>
 public sealed class CacheBuilder<TKey, TValue>
     where TKey : notnull
     where TValue : notnull
 {
-    private int? _maximumSize;
-    private long? _maximumWeight;
-    private int? _maximumResidentCount;
-    private Func<TKey, TValue, long>? _weigher;
-    private int? _maxConcurrentLoads;
-    private int? _maxPendingLoadKeys;
-    private int? _maximumBulkKeys;
-    private bool _weakKeys;
-    private bool _weakValues;
-    private bool _hasCustomComparer;
-    private Action<RemovalNotification<TKey, TValue>>? _removalListener;
-    private Action<RemovalNotification<TKey, TValue>>? _evictionListener;
-    private int _notificationCapacity = 1024;
-    private bool _enableMetrics;
-    private string? _metricsName;
-    private TimeSpan? _expireAfterWrite;
-    private TimeSpan? _expireAfterAccess;
-    private TimeSpan? _refreshAfterWrite;
-    private TimeSpan? _loadTimeout;
-    private TimeSpan _refreshFailureBackoff = TimeSpan.FromSeconds(1);
-    private IExpiry<TKey, TValue>? _expiry;
-    private TimeProvider _timeProvider = System.TimeProvider.System;
-    private bool _recordStatistics;
-    private bool _enableExpirationScheduler;
-    private bool _enableCoarseExpirationChecks;
-    private TimeSpan? _memoryPressureSamplingInterval;
-    private double _memoryPressureThreshold = 0.9;
-    private double _memoryPressureTrimFraction = 0.1;
-    private int _memoryPressureMaximumTrimCount = 256;
-    private IMemoryPressureSource _memoryPressureSource = GcMemoryPressureSource.Instance;
-    private IEqualityComparer<TKey> _comparer = EqualityComparer<TKey>.Default;
+    private readonly CacheEngineOptions<TKey, TValue> _options;
 
-    /// <summary>Sets the maximum resident entry count.</summary>
-    public CacheBuilder<TKey, TValue> MaximumSize(int maximumSize)
-    {
-        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maximumSize);
-        _maximumSize = maximumSize;
-        return this;
-    }
-
-    /// <summary>Sets the maximum weighted capacity.</summary>
-    public CacheBuilder<TKey, TValue> MaximumWeight(long maximumWeight)
-    {
-        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maximumWeight);
-        _maximumWeight = maximumWeight;
-        return this;
-    }
-
-    /// <summary>
-    /// Sets a separate resident count bound for a weighted cache.  This bound
-    /// prevents zero-weight values from making metadata unbounded.
-    /// </summary>
-    public CacheBuilder<TKey, TValue> MaximumResidentCount(int maximumResidentCount)
-    {
-        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maximumResidentCount);
-        _maximumResidentCount = maximumResidentCount;
-        return this;
-    }
-
-    /// <summary>Sets the user callback used to calculate a value weight.</summary>
-    public CacheBuilder<TKey, TValue> Weigher(Func<TKey, TValue, long> weigher)
-    {
-        ArgumentNullException.ThrowIfNull(weigher);
-        _weigher = weigher;
-        return this;
-    }
+    internal CacheBuilder(CacheEngineOptions<TKey, TValue> options) => _options = options;
 
     /// <summary>Opts into a maximum number of distinct load flights.</summary>
     /// <remarks>
@@ -95,7 +59,7 @@ public sealed class CacheBuilder<TKey, TValue>
     public CacheBuilder<TKey, TValue> MaxConcurrentLoads(int maximumConcurrentLoads)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maximumConcurrentLoads);
-        _maxConcurrentLoads = maximumConcurrentLoads;
+        _options.MaxConcurrentLoads = maximumConcurrentLoads;
         return this;
     }
 
@@ -108,7 +72,7 @@ public sealed class CacheBuilder<TKey, TValue>
     public CacheBuilder<TKey, TValue> MaxPendingLoadKeys(int maximumPendingLoadKeys)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maximumPendingLoadKeys);
-        _maxPendingLoadKeys = maximumPendingLoadKeys;
+        _options.MaxPendingLoadKeys = maximumPendingLoadKeys;
         return this;
     }
 
@@ -116,7 +80,7 @@ public sealed class CacheBuilder<TKey, TValue>
     public CacheBuilder<TKey, TValue> MaximumBulkKeys(int maximumBulkKeys)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maximumBulkKeys);
-        _maximumBulkKeys = maximumBulkKeys;
+        _options.MaximumBulkKeys = maximumBulkKeys;
         return this;
     }
 
@@ -128,7 +92,7 @@ public sealed class CacheBuilder<TKey, TValue>
         {
             throw new InvalidOperationException("Weak keys require a reference key type.");
         }
-        _weakKeys = true;
+        _options.WeakKeys = true;
         return this;
     }
 
@@ -140,15 +104,15 @@ public sealed class CacheBuilder<TKey, TValue>
         {
             throw new InvalidOperationException("Weak values require a reference value type.");
         }
-        _weakValues = true;
+        _options.WeakValues = true;
         return this;
     }
 
     /// <summary>Enables expire-after-write.</summary>
     public CacheBuilder<TKey, TValue> ExpireAfterWrite(TimeSpan duration)
     {
-        ValidateDuration(duration, nameof(duration));
-        _expireAfterWrite = duration;
+        CacheEngine<TKey, TValue>.ValidateDuration(duration, nameof(duration));
+        _options.ExpireAfterWrite = duration;
         return this;
     }
 
@@ -156,36 +120,36 @@ public sealed class CacheBuilder<TKey, TValue>
     /// <remarks>
     /// Lock-free fixed-expiration hits may coalesce accesses within a tolerance of at most
     /// duration / 2^20, capped at one millisecond. Expiration can occur this much early.
-    /// See <see cref="IFixedExpirationPolicy{TKey,TValue}"/> for policy age and duration-change semantics.
+    /// See <see cref="IFixedExpirationPolicy{TKey}"/> for policy age and duration-change semantics.
     /// </remarks>
     public CacheBuilder<TKey, TValue> ExpireAfterAccess(TimeSpan duration)
     {
-        ValidateDuration(duration, nameof(duration));
-        _expireAfterAccess = duration;
+        CacheEngine<TKey, TValue>.ValidateDuration(duration, nameof(duration));
+        _options.ExpireAfterAccess = duration;
         return this;
     }
 
     /// <summary>Enables request-triggered refresh after a successful publication.</summary>
     public CacheBuilder<TKey, TValue> RefreshAfterWrite(TimeSpan duration)
     {
-        ValidateDuration(duration, nameof(duration));
-        _refreshAfterWrite = duration;
+        CacheEngine<TKey, TValue>.ValidateDuration(duration, nameof(duration));
+        _options.RefreshAfterWrite = duration;
         return this;
     }
 
     /// <summary>Sets the cache-owned load and refresh flight deadline.</summary>
     public CacheBuilder<TKey, TValue> LoadTimeout(TimeSpan duration)
     {
-        ValidateDuration(duration, nameof(duration));
-        _loadTimeout = duration;
+        CacheEngine<TKey, TValue>.ValidateDuration(duration, nameof(duration));
+        _options.LoadTimeout = duration;
         return this;
     }
 
     /// <summary>Sets the automatic refresh failure retry backoff.</summary>
     public CacheBuilder<TKey, TValue> RefreshFailureBackoff(TimeSpan duration)
     {
-        ValidateDuration(duration, nameof(duration));
-        _refreshFailureBackoff = duration;
+        CacheEngine<TKey, TValue>.ValidateDuration(duration, nameof(duration));
+        _options.RefreshFailureBackoff = duration;
         return this;
     }
 
@@ -193,7 +157,7 @@ public sealed class CacheBuilder<TKey, TValue>
     public CacheBuilder<TKey, TValue> ExpireAfter(IExpiry<TKey, TValue> expiry)
     {
         ArgumentNullException.ThrowIfNull(expiry);
-        _expiry = expiry;
+        _options.Expiry = expiry;
         return this;
     }
 
@@ -203,7 +167,7 @@ public sealed class CacheBuilder<TKey, TValue>
     /// </summary>
     public CacheBuilder<TKey, TValue> EnableExpirationScheduler()
     {
-        _enableExpirationScheduler = true;
+        _options.EnableExpirationScheduler = true;
         return this;
     }
 
@@ -219,7 +183,7 @@ public sealed class CacheBuilder<TKey, TValue>
     /// </remarks>
     public CacheBuilder<TKey, TValue> EnableCoarseExpirationChecks()
     {
-        _enableCoarseExpirationChecks = true;
+        _options.EnableCoarseExpirationChecks = true;
         return this;
     }
 
@@ -242,16 +206,16 @@ public sealed class CacheBuilder<TKey, TValue>
         int maximumTrimCount = 256
     )
     {
-        ValidateMemoryPressureOptions(
+        MemoryPressureController<TKey, TValue>.ValidateOptions(
             samplingInterval,
             pressureThreshold,
             trimFraction,
             maximumTrimCount
         );
-        _memoryPressureSamplingInterval = samplingInterval;
-        _memoryPressureThreshold = pressureThreshold;
-        _memoryPressureTrimFraction = trimFraction;
-        _memoryPressureMaximumTrimCount = maximumTrimCount;
+        _options.MemoryPressureSamplingInterval = samplingInterval;
+        _options.MemoryPressureThreshold = pressureThreshold;
+        _options.MemoryPressureTrimFraction = trimFraction;
+        _options.MemoryPressureMaximumTrimCount = maximumTrimCount;
         return this;
     }
 
@@ -262,7 +226,7 @@ public sealed class CacheBuilder<TKey, TValue>
     public CacheBuilder<TKey, TValue> MemoryPressureSource(IMemoryPressureSource source)
     {
         ArgumentNullException.ThrowIfNull(source);
-        _memoryPressureSource = source;
+        _options.MemoryPressureSource = source;
         return this;
     }
 
@@ -270,7 +234,7 @@ public sealed class CacheBuilder<TKey, TValue>
     public CacheBuilder<TKey, TValue> TimeProvider(TimeProvider timeProvider)
     {
         ArgumentNullException.ThrowIfNull(timeProvider);
-        _timeProvider = timeProvider;
+        _options.TimeProvider = timeProvider;
         return this;
     }
 
@@ -278,15 +242,14 @@ public sealed class CacheBuilder<TKey, TValue>
     public CacheBuilder<TKey, TValue> Comparer(IEqualityComparer<TKey> comparer)
     {
         ArgumentNullException.ThrowIfNull(comparer);
-        _comparer = comparer;
-        _hasCustomComparer = true;
+        _options.Comparer = comparer;
         return this;
     }
 
     /// <summary>Enables cache statistics.</summary>
     public CacheBuilder<TKey, TValue> RecordStatistics()
     {
-        _recordStatistics = true;
+        _options.RecordStatistics = true;
         return this;
     }
 
@@ -297,7 +260,7 @@ public sealed class CacheBuilder<TKey, TValue>
     )
     {
         ArgumentNullException.ThrowIfNull(listener);
-        _removalListener = listener;
+        _options.RemovalListener = listener;
         return this;
     }
 
@@ -313,7 +276,7 @@ public sealed class CacheBuilder<TKey, TValue>
     )
     {
         ArgumentNullException.ThrowIfNull(listener);
-        _evictionListener = listener;
+        _options.EvictionListener = listener;
         return this;
     }
 
@@ -321,7 +284,7 @@ public sealed class CacheBuilder<TKey, TValue>
     public CacheBuilder<TKey, TValue> NotificationCapacity(int capacity)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(capacity);
-        _notificationCapacity = capacity;
+        _options.NotificationCapacity = capacity;
         return this;
     }
 
@@ -330,20 +293,23 @@ public sealed class CacheBuilder<TKey, TValue>
     public CacheBuilder<TKey, TValue> EnableMetrics(string cacheName)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(cacheName);
-        _enableMetrics = true;
-        _metricsName = cacheName;
+        _options.EnableMetrics = true;
+        _options.MetricsName = cacheName;
         return this;
     }
 
     /// <summary>Builds a manual synchronous cache.</summary>
     public ICache<TKey, TValue> Build() =>
-        new Cache<TKey, TValue>(CreateEngine(supportsBulkLoading: false));
+        new Cache<TKey, TValue>(CreateEngine(supportsBulkLoading: false, supportsRefresh: false));
 
     /// <summary>Builds a synchronous loading cache.</summary>
     public ILoadingCache<TKey, TValue> BuildLoading(Func<TKey, TValue> loader)
     {
         ArgumentNullException.ThrowIfNull(loader);
-        return BuildLoading(new DelegateSyncCacheLoader<TKey, TValue>(loader));
+        return new LoadingCache<TKey, TValue>(
+            CreateEngine(hasFixedLoader: true, supportsBulkLoading: false),
+            loader
+        );
     }
 
     /// <summary>Builds a synchronous loading cache from a load/reload contract.</summary>
@@ -362,7 +328,9 @@ public sealed class CacheBuilder<TKey, TValue>
 
     /// <summary>Builds a manual asynchronous cache.</summary>
     public IAsyncCache<TKey, TValue> BuildAsync() =>
-        new AsyncCache<TKey, TValue>(CreateEngine(isAsync: true, supportsBulkLoading: false));
+        new AsyncCache<TKey, TValue>(
+            CreateEngine(isAsync: true, supportsBulkLoading: false, supportsRefresh: false)
+        );
 
     /// <summary>Builds an asynchronous loading cache.</summary>
     public IAsyncLoadingCache<TKey, TValue> BuildAsyncLoading(
@@ -370,7 +338,10 @@ public sealed class CacheBuilder<TKey, TValue>
     )
     {
         ArgumentNullException.ThrowIfNull(loader);
-        return BuildAsyncLoading(new DelegateAsyncCacheLoader<TKey, TValue>(loader));
+        return new AsyncLoadingCache<TKey, TValue>(
+            CreateEngine(hasFixedLoader: true, isAsync: true, supportsBulkLoading: false),
+            loader
+        );
     }
 
     /// <summary>Builds an asynchronous loading cache from a load/reload contract.</summary>
@@ -397,50 +368,22 @@ public sealed class CacheBuilder<TKey, TValue>
         LoadingCacheTestHooks? testHooks = null,
         bool hasFixedLoader = false,
         bool isAsync = false,
-        bool supportsBulkLoading = true
+        bool supportsBulkLoading = true,
+        bool supportsRefresh = true
     )
     {
         ValidateBuild(hasFixedLoader);
-        if (_weakValues && isAsync)
+        if (_options.WeakValues && isAsync)
         {
             throw new InvalidOperationException(
                 "Weak values cannot be used with asynchronous caches."
             );
         }
         return new CacheEngine<TKey, TValue>(
-            new CacheEngineOptions<TKey, TValue>
+            _options with
             {
-                MaximumSize = _maximumSize,
-                MaximumWeight = _maximumWeight,
-                MaximumResidentCount = _maximumResidentCount,
-                Weigher = _weigher,
-                MaxConcurrentLoads = _maxConcurrentLoads,
-                MaxPendingLoadKeys = _maxPendingLoadKeys,
-                MaximumBulkKeys = _maximumBulkKeys,
                 SupportsBulkLoading = supportsBulkLoading,
-                WeakKeys = _weakKeys,
-                WeakValues = _weakValues,
-                ExpireAfterWrite = _expireAfterWrite,
-                ExpireAfterAccess = _expireAfterAccess,
-                RefreshAfterWrite = _refreshAfterWrite,
-                LoadTimeout = _loadTimeout,
-                RefreshFailureBackoff = _refreshFailureBackoff,
-                Expiry = _expiry,
-                TimeProvider = _timeProvider,
-                RecordStatistics = _recordStatistics,
-                RemovalListener = _removalListener,
-                EvictionListener = _evictionListener,
-                NotificationCapacity = _notificationCapacity,
-                EnableMetrics = _enableMetrics,
-                MetricsName = _metricsName,
-                EnableExpirationScheduler = _enableExpirationScheduler,
-                EnableCoarseExpirationChecks = _enableCoarseExpirationChecks,
-                MemoryPressureSamplingInterval = _memoryPressureSamplingInterval,
-                MemoryPressureThreshold = _memoryPressureThreshold,
-                MemoryPressureTrimFraction = _memoryPressureTrimFraction,
-                MemoryPressureMaximumTrimCount = _memoryPressureMaximumTrimCount,
-                MemoryPressureSource = _memoryPressureSource,
-                Comparer = _weakKeys ? null : _comparer,
+                SupportsRefresh = supportsRefresh,
                 TestHooks = testHooks,
             }
         );
@@ -449,8 +392,8 @@ public sealed class CacheBuilder<TKey, TValue>
     private void ValidateBuild(bool hasFixedLoader)
     {
         if (
-            _enableCoarseExpirationChecks
-            && !ReferenceEquals(_timeProvider, System.TimeProvider.System)
+            _options.EnableCoarseExpirationChecks
+            && !ReferenceEquals(_options.TimeProvider, System.TimeProvider.System)
         )
         {
             throw new InvalidOperationException(
@@ -458,52 +401,31 @@ public sealed class CacheBuilder<TKey, TValue>
             );
         }
 
-        if (_weakKeys && _hasCustomComparer)
+        if (_options.WeakKeys && _options.Comparer is not null)
         {
             throw new InvalidOperationException(
                 "Weak keys use identity equality and cannot use a custom comparer."
             );
         }
 
-        if (_maximumBulkKeys > _maxPendingLoadKeys)
+        if (_options.MaximumBulkKeys > _options.MaxPendingLoadKeys)
         {
             throw new InvalidOperationException(
                 "MaximumBulkKeys cannot exceed MaxPendingLoadKeys."
             );
         }
 
-        if (_maximumSize.HasValue == _maximumWeight.HasValue)
-        {
-            throw new InvalidOperationException(
-                "Configure exactly one of MaximumSize or MaximumWeight before Build."
-            );
-        }
-
-        if (_maximumWeight.HasValue && _maximumResidentCount is null)
-        {
-            throw new InvalidOperationException(
-                "Weighted caches require MaximumResidentCount to bound zero-weight entries."
-            );
-        }
-
-        if (_maximumWeight.HasValue && _weigher is null)
-        {
-            throw new InvalidOperationException("Weighted caches require a Weigher callback.");
-        }
-
-        if (_maximumSize.HasValue && _weigher is not null)
-        {
-            throw new InvalidOperationException("Weigher is only valid with MaximumWeight.");
-        }
-
-        if (_expiry is not null && (_expireAfterWrite.HasValue || _expireAfterAccess.HasValue))
+        if (
+            _options.Expiry is not null
+            && (_options.ExpireAfterWrite.HasValue || _options.ExpireAfterAccess.HasValue)
+        )
         {
             throw new InvalidOperationException(
                 "Variable expiration cannot be combined with fixed expiration."
             );
         }
 
-        if (_refreshAfterWrite.HasValue && !hasFixedLoader)
+        if (_options.RefreshAfterWrite.HasValue && !hasFixedLoader)
         {
             throw new InvalidOperationException(
                 "RefreshAfterWrite requires a fixed loading cache loader."
@@ -513,64 +435,14 @@ public sealed class CacheBuilder<TKey, TValue>
 
     private void ValidateBulkCapability(bool hasBulkLoader)
     {
-        if (hasBulkLoader && (!_maxPendingLoadKeys.HasValue || !_maximumBulkKeys.HasValue))
+        if (
+            hasBulkLoader
+            && (!_options.MaxPendingLoadKeys.HasValue || !_options.MaximumBulkKeys.HasValue)
+        )
         {
             throw new InvalidOperationException(
                 "Bulk loaders require explicit MaxPendingLoadKeys and MaximumBulkKeys limits."
             );
         }
-    }
-
-    private static void ValidateDuration(TimeSpan? duration, string parameterName)
-    {
-        if (
-            duration.HasValue
-            && (duration.Value <= TimeSpan.Zero || duration.Value == Timeout.InfiniteTimeSpan)
-        )
-        {
-            throw new ArgumentOutOfRangeException(
-                parameterName,
-                "Expiration duration must be finite and positive."
-            );
-        }
-    }
-
-    [AssertionMethod]
-    private static void ValidateMemoryPressureOptions(
-        TimeSpan samplingInterval,
-        double pressureThreshold,
-        double trimFraction,
-        int maximumTrimCount
-    )
-    {
-        if (
-            samplingInterval <= TimeSpan.Zero
-            || samplingInterval == Timeout.InfiniteTimeSpan
-            || samplingInterval > TimeSpan.FromMilliseconds(uint.MaxValue - 1d)
-        )
-        {
-            throw new ArgumentOutOfRangeException(
-                nameof(samplingInterval),
-                "The memory-pressure sampling interval must be positive and timer-compatible."
-            );
-        }
-
-        if (!double.IsFinite(pressureThreshold) || pressureThreshold <= 0 || pressureThreshold > 1)
-        {
-            throw new ArgumentOutOfRangeException(
-                nameof(pressureThreshold),
-                "The memory-pressure threshold must be finite and in the (0, 1] range."
-            );
-        }
-
-        if (!double.IsFinite(trimFraction) || trimFraction <= 0 || trimFraction > 1)
-        {
-            throw new ArgumentOutOfRangeException(
-                nameof(trimFraction),
-                "The memory-pressure trim fraction must be finite and in the (0, 1] range."
-            );
-        }
-
-        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maximumTrimCount);
     }
 }

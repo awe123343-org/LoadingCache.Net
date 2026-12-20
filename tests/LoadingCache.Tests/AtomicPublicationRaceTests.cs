@@ -16,8 +16,7 @@ public sealed class AtomicPublicationRaceTests
     {
         await using var publication = new BlockingTestHook(Watchdog);
         CacheEngine<int, string> engine = CacheBuilder
-            .Create<int, string>()
-            .MaximumSize(8)
+            .Create<int, string>(8)
             .MaxConcurrentLoads(2)
             .CreateEngine(
                 new LoadingCacheTestHooks { BeforeResidentValuePublished = publication.Invoke },
@@ -37,7 +36,7 @@ public sealed class AtomicPublicationRaceTests
         bool materializeOldTask
     )
     {
-        cache.Set(1, "old");
+        cache.Put(1, "old");
         Task<string>? oldTask = null;
         if (materializeOldTask)
         {
@@ -46,7 +45,7 @@ public sealed class AtomicPublicationRaceTests
 
         var readerEntered = NewSignal();
         Task<TaskObservation<string>>? reader = null;
-        Task writer = Task.Run(() => cache.Set(1, "new"));
+        Task writer = Task.Run(() => cache.Put(1, "new"));
         try
         {
             await publication.Entered.WaitAsync(Watchdog);
@@ -121,7 +120,7 @@ public sealed class AtomicPublicationRaceTests
         await using var cache = new AsyncLoadingCache<int, TValue>(engine, (_, _) =>
             Task.FromResult(refreshedValue)
         );
-        cache.Set(1, oldValue);
+        cache.Put(1, oldValue);
         cache.TryGetTask(1, out Task<TValue>? oldTask).Should().BeTrue();
         Task<TValue> refresh = Task
             .Factory.StartNew(
@@ -141,7 +140,7 @@ public sealed class AtomicPublicationRaceTests
             published.Should().Be(refreshedValue);
             cache.TryGetTask(1, out Task<TValue>? publishedTask).Should().BeTrue();
             (await publishedTask!).Should().Be(refreshedValue);
-            cache.Set(1, replacement);
+            cache.Put(1, replacement);
             cache.TryGetTask(1, out Task<TValue>? replacementTask).Should().BeTrue();
             (await replacementTask!).Should().Be(replacement);
             (await publishedTask).Should().Be(refreshedValue);
@@ -268,7 +267,7 @@ public sealed class AtomicPublicationRaceTests
         await using var cache = new AsyncLoadingCache<int, TValue>(engine, (_, _) =>
             Task.FromResult(refreshedValue)
         );
-        cache.Set(1, oldValue);
+        cache.Put(1, oldValue);
         cache.TryGetTask(1, out Task<TValue>? oldTask).Should().BeTrue();
         Task<TValue> refresh = Task
             .Factory.StartNew(
@@ -290,7 +289,7 @@ public sealed class AtomicPublicationRaceTests
             (await publishedTask!).Should().Be(refreshedValue);
             if (replaceBeforeFailure)
             {
-                cache.Set(1, replacement);
+                cache.Put(1, replacement);
             }
         }
         finally
@@ -307,7 +306,7 @@ public sealed class AtomicPublicationRaceTests
         if (!replaceBeforeFailure)
         {
             current.Should().BeSameAs(oldTask);
-            cache.Set(1, replacement);
+            cache.Put(1, replacement);
         }
 
         (await oldTask!).Should().Be(oldValue);
@@ -327,7 +326,7 @@ public sealed class AtomicPublicationRaceTests
         await using var cache = new AsyncLoadingCache<int, string>(engine, static (_, _) =>
             Task.FromResult("refresh")
         );
-        cache.Set(1, "old");
+        cache.Put(1, "old");
         Task<string> refresh = Task
             .Factory.StartNew(
                 static async state =>
@@ -357,7 +356,7 @@ public sealed class AtomicPublicationRaceTests
         publication.TimedOut.Should().BeFalse();
         cache.TryGet(1, out string? restored).Should().BeTrue();
         restored.Should().Be("old");
-        cache.Set(1, "new");
+        cache.Put(1, "new");
         engine.TrimForMemoryPressure(stale).Should().Be(0);
         cache.TryGet(1, out string? current).Should().BeTrue();
         current.Should().Be("new");
@@ -375,7 +374,7 @@ public sealed class AtomicPublicationRaceTests
         );
         using var manual = new Cache<int, string>(engine);
         SyncCacheDictionary<int, string> dictionary = manual.AsDictionary();
-        cache.Set(1, "old");
+        cache.Put(1, "old");
         Task<string> refresh = Task
             .Factory.StartNew(
                 static async state =>
@@ -406,7 +405,7 @@ public sealed class AtomicPublicationRaceTests
             await transform.Entered.WaitAsync(Watchdog);
             publication.Release();
             await ObserveControlledFailure(refresh);
-            cache.Set(1, "new");
+            cache.Put(1, "new");
             transform.Release();
             (await compute.WaitAsync(Watchdog)).Kind.Should().Be(CacheMutationKind.Keep);
             callbacks.Should().Be(2);
@@ -459,7 +458,7 @@ public sealed class AtomicPublicationRaceTests
         await using var cache = new AsyncLoadingCache<int, string>(engine, (_, _) =>
             Task.FromResult(Interlocked.Increment(ref reloads) == 1 ? "failed refresh" : "retry")
         );
-        cache.Set(1, "old");
+        cache.Put(1, "old");
         long timestamp = clock.GetTimestamp();
         Task<string> refresh = Task
             .Factory.StartNew(
@@ -527,20 +526,27 @@ public sealed class AtomicPublicationRaceTests
     public async Task OldResidentReadCannotTouchReplacementPolicyIdentity(bool clear)
     {
         await using var access = new BlockingTestHook(Watchdog);
-        using var policy = new GatedAccessPolicy(access);
+        var scheduler = new ManualScheduler();
         var engine = new CacheEngine<int, string>(
             new CacheEngineOptions<int, string>
             {
                 MaximumSize = 2,
                 MaxConcurrentLoads = 2,
-                Policy = policy,
+                MaintenanceScheduler = scheduler,
+                RecordStatistics = true,
+                MaintenanceReadStripeCount = 1,
+                MaintenanceReadStripeCapacity = 16,
                 SupportsBulkLoading = false,
             }
         );
         using var cache = new Cache<int, string>(engine);
         cache.Put(1, "old");
         cache.CleanUp();
-        policy.BlockNextAccess();
+        // Prime the real ring so the hook pauses the next producer
+        // before its reservation, with no policy or entry lock held.
+        cache.TryGet(1, out _).Should().BeTrue();
+        cache.CleanUp();
+        engine.ReadBufferForTesting.SetHooksForTesting(access.Invoke, null);
         Task<string> reader = Task.Factory.StartNew(
             static state =>
             {
@@ -557,20 +563,21 @@ public sealed class AtomicPublicationRaceTests
             await access.Entered.WaitAsync(Watchdog);
             ReplaceSlot(cache, clear);
             cache.CleanUp();
-            policy.ResidentCount.Should().Be(2);
+            cache.Policy.Eviction.WeightedSize.Should().Be(2);
         }
         finally
         {
+            engine.ReadBufferForTesting.SetHooksForTesting(null, null);
             access.Release();
             await reader.WaitAsync(Watchdog);
         }
 
         access.TimedOut.Should().BeFalse();
         (await reader).Should().Be("old");
-        policy.GetReadBufferStatistics().Enqueued.Should().Be(1);
+        engine.GetPolicyReadBufferStatistics().Enqueued.Should().Be(2);
         cache.CleanUp();
         AssertReplacementResidents(cache);
-        policy.GetReadBufferStatistics().Queued.Should().Be(0);
+        engine.GetPolicyReadBufferStatistics().Queued.Should().Be(0);
     }
 
     [Test]
@@ -701,64 +708,6 @@ public sealed class AtomicPublicationRaceTests
             readExpiry.Invoke();
             return TimeSpan.Zero;
         }
-    }
-
-    private sealed class GatedAccessPolicy(BlockingTestHook access)
-        : ICacheEnginePolicy,
-            IDisposable
-    {
-        private readonly WindowTinyLfuEnginePolicy _inner = new(
-            maximum: 2,
-            maximumResidentCount: 2,
-            static _ => throw new InvalidOperationException("This test must not evict a resident."),
-            static () => false,
-            beforeMaintenance: null,
-            beforeMaintenanceSignalClear: null,
-            readStripeCount: 1,
-            readStripeCapacity: 16
-        );
-        private int _blockNext;
-
-        internal void BlockNextAccess() => Volatile.Write(ref _blockNext, 1);
-
-        public long Maximum => _inner.Maximum;
-        public long WeightedSize => _inner.WeightedSize;
-        public int ResidentCount => _inner.ResidentCount;
-
-        public void SetMaximum(long maximum, bool weighted) => _inner.SetMaximum(maximum, weighted);
-
-        public IReadOnlyList<object> Snapshot(bool hottest, int limit) =>
-            _inner.Snapshot(hottest, limit);
-
-        public void OnAccess(object? entryToken)
-        {
-            if (Interlocked.Exchange(ref _blockNext, 0) != 0)
-            {
-                access.Invoke();
-            }
-
-            _inner.OnAccess(entryToken);
-        }
-
-        public void OnPublish(object? entryToken, long weight)
-        {
-            _inner.OnPublish(entryToken, weight);
-            _inner.FlushWrites();
-        }
-
-        public void OnRemove(object? entryToken)
-        {
-            _inner.OnRemove(entryToken);
-            _inner.FlushWrites();
-        }
-
-        public void Clear() => _inner.Clear();
-
-        public bool CleanUp() => _inner.CleanUp();
-
-        public ReadBufferStatistics GetReadBufferStatistics() => _inner.GetReadBufferStatistics();
-
-        public void Dispose() => _inner.Dispose();
     }
 
     private sealed class ManualScheduler : IMaintenanceScheduler

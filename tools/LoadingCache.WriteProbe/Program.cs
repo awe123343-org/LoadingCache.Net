@@ -155,25 +155,21 @@ internal static class Program
 
         if (options.Suite is not ("caffeine" or "all"))
             yield break;
-        foreach (int capacity in new[] { 1024, 16384 })
+        // Preserve the published matrix by default. Explicit dimensions
+        // also allow a trace that outgrows the last-level cache.
+        int[] capacities = options.CaffeineCapacity is { } size ? [size] : [1024, 16384];
+        int[] widths = options.CaffeineWritesPerWorker is { } writes ? [writes] : [512, 4096];
+        foreach (int capacity in capacities)
         {
             foreach (int workers in new[] { 1, 4, 10 })
             {
-                foreach (int operations in new[] { 512, 4096 })
+                foreach (int operations in widths)
                 {
                     foreach (bool statistics in new[] { false, true })
                     {
                         foreach (string valueMode in new[] { "same", "changed" })
                         {
-                            if (
-                                !options.MatchesCaffeine(
-                                    capacity,
-                                    workers,
-                                    operations,
-                                    statistics,
-                                    valueMode
-                                )
-                            )
+                            if (!options.MatchesCaffeine(workers, statistics, valueMode))
                             {
                                 continue;
                             }
@@ -284,8 +280,7 @@ internal static class Program
     private static ICache<int, int> BuildCache(WorkloadSpec workload)
     {
         CacheBuilder<int, int> builder = CacheBuilder
-            .Create<int, int>()
-            .MaximumSize(workload.Capacity)
+            .Create<int, int>(workload.Capacity)
             .MaxConcurrentLoads(1);
         if (workload.Statistics)
         {
@@ -380,8 +375,7 @@ internal static class Program
             foreach (bool failDuringStart in new[] { true, false })
             {
                 ICache<int, int> cache = CacheBuilder
-                    .Create<int, int>()
-                    .MaximumSize(16)
+                    .Create<int, int>(16)
                     .MaxConcurrentLoads(1)
                     .Build();
                 WorkloadSpec workload = new("original", 16, 2, 1, 8, false, "unique", "default");
@@ -468,11 +462,8 @@ internal static class Program
             }
             using CleanupControl faultControl = new(false, null, false);
             ICache<int, int> faultCache = CacheBuilder
-                .Create<int, int>()
-                .MaximumWeight(16)
-                .MaximumResidentCount(16)
+                .CreateWeighted<int, int>(16, 16, faultControl.FailPut)
                 .MaxConcurrentLoads(16)
-                .Weigher(faultControl.FailPut)
                 .Build();
             try
             {
@@ -1007,16 +998,8 @@ internal static class Program
         public required string? OutputPath { get; init; }
         public required bool NoProgress { get; init; }
 
-        public bool MatchesCaffeine(
-            int capacity,
-            int workers,
-            int writesPerWorker,
-            bool statistics,
-            string valueMode
-        ) =>
-            (CaffeineCapacity is null || CaffeineCapacity == capacity)
-            && (CaffeineWorkers is null || CaffeineWorkers == workers)
-            && (CaffeineWritesPerWorker is null || CaffeineWritesPerWorker == writesPerWorker)
+        public bool MatchesCaffeine(int workers, bool statistics, string valueMode) =>
+            (CaffeineWorkers is null || CaffeineWorkers == workers)
             && (CaffeineStatistics is null || CaffeineStatistics == statistics)
             && (CaffeineValueMode is null || CaffeineValueMode == valueMode);
 

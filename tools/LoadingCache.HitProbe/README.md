@@ -65,6 +65,41 @@ the actual cache instances, not a processor-count estimate, and are null when
 statistics are disabled. Readers sharing an index may contend on that counter;
 this metadata alone does not establish the cause of a throughput difference.
 
+## Repeat the five-backend comparison
+
+Both LoadingCache builds run the same workload. The [reference script](../../docs/benchmarks/redesign-20261219/reference.sh)
+builds the current probe against 67ae5c7 with [only the old API calls](../../docs/benchmarks/redesign-20261219/reference.patch).
+The runner checks the two runtime configurations and each probe and backend
+hash. Omit `--reference-driver` for a compatible build. MemoryCache uses the
+current driver. Run from the repository root.
+
+```sh
+set -eu
+root=$(mktemp -d)
+bash docs/benchmarks/redesign-20261219/reference.sh "$root/reference" Hit
+old="$root/reference/tools/LoadingCache.HitProbe/bin/Release/net10.0/LoadingCache.HitProbe.dll"
+dotnet build tools/LoadingCache.HitProbe -c Release -f net10.0
+./gradlew :jvm-benchmarks:installDist
+base="$root/reference/src/LoadingCache/bin/Release/net8.0/LoadingCache.dll"
+runner=tools/LoadingCache.HitProbe/compare.py
+uv run --no-project python "$runner" --reference-driver "$old" --reference "$base" --smoke --output "$root/smoke.jsonl"
+uv run --no-project python "$runner" --reference-driver "$old" --reference "$base" --cases cycle1 cycle10 --output "$root/cycles.jsonl"
+```
+
+Omit `--cases` for the full [18-case comparison](../../docs/benchmarks/scaling-20261219/methodology.md).
+The full run rotates launch order over five fresh processes per backend
+and case, or 450 processes. Each uses seven warmups and five 350 ms
+measurements. The script independently recomputes checksums from each
+worker's operation count, checks resident bounds and statistics, and saves
+every process result with binary hashes. Output paths must be new.
+Summary costs are the median and range of process medians including public
+cleanup. The short smoke mode only checks wiring.
+
+All five use preboxed keys. Guava uses a single segment at full occupancy
+and four segments in the half-full controls. The JDK, .NET runtime, OS,
+scheduler and background work affect these comparisons. Wall time per hit
+with multiple workers measures the inverse of aggregate throughput.
+
 See the [MemoryCache comparison](../../docs/benchmarks/parallel-resident-put-20260916/README.md)
 for the matched scenarios and measurement limits. Aggregate wall time per operation
 is not a request-latency percentile.

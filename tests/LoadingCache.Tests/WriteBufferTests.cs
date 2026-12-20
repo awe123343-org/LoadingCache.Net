@@ -133,7 +133,7 @@ public sealed class WriteBufferTests
             readStripeCapacity: 4,
             writeBufferCapacity: 1
         );
-        WindowTinyLfuEnginePolicy.EngineEntryToken first = new(new object(), 1);
+        PolicyEntry first = new(1);
         policy.OnPublish(first, 1);
         first.Node.Should().BeNull();
         policy.HasPendingWrites.Should().BeTrue();
@@ -161,8 +161,8 @@ public sealed class WriteBufferTests
             readStripeCapacity: 4,
             writeBufferCapacity: 1
         );
-        WindowTinyLfuEnginePolicy.EngineEntryToken first = new(new object(), 1);
-        WindowTinyLfuEnginePolicy.EngineEntryToken second = new(new object(), 2);
+        PolicyEntry first = new(1);
+        PolicyEntry second = new(2);
         policy.OnPublish(first, 1);
         policy.OnPublish(second, 1);
         WriteBufferStatistics beforeFlush = policy.GetWriteBufferStatistics();
@@ -179,6 +179,67 @@ public sealed class WriteBufferTests
     }
 
     [Test]
+    [Arguments(1)]
+    [Arguments(7)]
+    [Arguments(300)]
+    public void RemovalCancelsOnlyABoundedPrefixForThatExactToken(int updates)
+    {
+        using var policy = new WindowTinyLfuEnginePolicy(
+            2,
+            2,
+            static _ => throw new InvalidOperationException("A cancelled entry cannot evict."),
+            static () => false,
+            null,
+            null,
+            1,
+            4,
+            writeBufferCapacity: 512
+        );
+        var removing = new PolicyEntry(42);
+        var other = new PolicyEntry(42);
+        for (int i = 0; i < updates; i++)
+            policy.OnPublish(removing, 1);
+        policy.OnPublish(other, 1);
+        policy.OnRemove(removing);
+        var pending = policy.GetWriteBufferStatistics();
+        pending.Dequeued.Should().Be(Math.Min(updates, 256));
+        pending.Queued.Should().Be(updates <= 256 ? 1 : updates - 256 + 2);
+        other.PendingPolicyWrites.Should().Be(1);
+        policy.FlushWrites();
+        policy.Snapshot(false, 2).Should().Equal(other);
+        removing.PendingPolicyWrites.Should().Be(0);
+        policy.GetWriteBufferStatistics().Dropped.Should().Be(0);
+        policy.AssertInvariants();
+    }
+
+    [Test]
+    public void RemovalCannotCancelAcrossAnInterveningWrite()
+    {
+        using var policy = new WindowTinyLfuEnginePolicy(
+            2,
+            2,
+            static _ => throw new InvalidOperationException("A cancelled entry cannot evict."),
+            static () => false,
+            null,
+            null,
+            1,
+            4,
+            writeBufferCapacity: 4
+        );
+        var first = new PolicyEntry(0);
+        var other = new PolicyEntry(0);
+        policy.OnPublish(first, 2);
+        policy.OnPublish(other, 2);
+        policy.OnPublish(first, 1);
+        policy.OnRemove(first);
+        policy.GetWriteBufferStatistics().Dequeued.Should().Be(1);
+        policy.FlushWrites();
+        policy.WeightedSize.Should().Be(2);
+        policy.Snapshot(false, 2).Should().Equal(other);
+        policy.AssertInvariants();
+    }
+
+    [Test]
     public void RemoveThenRepublishSameTokenRetainsTheNewerQueuedState()
     {
         using WindowTinyLfuEnginePolicy policy = new(
@@ -192,7 +253,7 @@ public sealed class WriteBufferTests
             readStripeCapacity: 4,
             writeBufferCapacity: 2
         );
-        WindowTinyLfuEnginePolicy.EngineEntryToken token = new(new object(), 1);
+        PolicyEntry token = new(1);
         policy.OnPublish(token, 1);
         policy.FlushWrites();
         policy.OnRemove(token);
@@ -218,8 +279,8 @@ public sealed class WriteBufferTests
             readStripeCapacity: 4,
             writeBufferCapacity: 4
         );
-        WindowTinyLfuEnginePolicy.EngineEntryToken resident = new(new object(), 1);
-        WindowTinyLfuEnginePolicy.EngineEntryToken invalidated = new(new object(), 2);
+        PolicyEntry resident = new(1);
+        PolicyEntry invalidated = new(2);
         policy.OnPublish(resident, 1);
         policy.FlushWrites();
         policy.OnPublish(invalidated, 1);
@@ -247,8 +308,7 @@ public sealed class WriteBufferTests
             readStripeCapacity: 4,
             writeBufferCapacity: 4
         );
-        object entry = new();
-        WindowTinyLfuEnginePolicy.EngineEntryToken token = new(entry, 1);
+        PolicyEntry token = new(1);
         policy.OnPublish(token, 1);
         policy.FlushWrites();
         policy.OnPublish(token, 3);
@@ -256,7 +316,7 @@ public sealed class WriteBufferTests
         token.Node.Should().BeNull();
         policy.ResidentCount.Should().Be(0);
         policy.WeightedSize.Should().Be(0);
-        evicted.Should().ContainSingle().Which.Should().BeSameAs(entry);
+        evicted.Should().ContainSingle().Which.Should().BeSameAs(token);
         policy.AssertInvariants();
     }
 
@@ -275,10 +335,8 @@ public sealed class WriteBufferTests
             readStripeCapacity: 4,
             writeBufferCapacity: 4
         );
-        object residentEntry = new();
-        object rejectedEntry = new();
-        WindowTinyLfuEnginePolicy.EngineEntryToken resident = new(residentEntry, 1);
-        WindowTinyLfuEnginePolicy.EngineEntryToken rejected = new(rejectedEntry, 2);
+        PolicyEntry resident = new(1);
+        PolicyEntry rejected = new(2);
         policy.OnPublish(resident, long.MaxValue);
         policy.OnPublish(rejected, 1);
         policy.FlushWrites();
@@ -286,7 +344,7 @@ public sealed class WriteBufferTests
         rejected.Node.Should().BeNull();
         policy.ResidentCount.Should().Be(1);
         policy.WeightedSize.Should().Be(long.MaxValue);
-        evicted.Should().ContainSingle().Which.Should().BeSameAs(rejectedEntry);
+        evicted.Should().ContainSingle().Which.Should().BeSameAs(rejected);
         policy.AssertInvariants();
     }
 
@@ -304,9 +362,9 @@ public sealed class WriteBufferTests
             readStripeCapacity: 4,
             writeBufferCapacity: 4
         );
-        WindowTinyLfuEnginePolicy.EngineEntryToken first = new(new object(), 1);
-        WindowTinyLfuEnginePolicy.EngineEntryToken second = new(new object(), 2);
-        WindowTinyLfuEnginePolicy.EngineEntryToken third = new(new object(), 3);
+        PolicyEntry first = new(1);
+        PolicyEntry second = new(2);
+        PolicyEntry third = new(3);
         policy.OnPublish(first, 0);
         policy.OnPublish(second, 0);
         policy.OnPublish(third, 0);
@@ -332,14 +390,13 @@ public sealed class WriteBufferTests
             readStripeCapacity: 4,
             writeBufferCapacity: 4
         );
-        object entry = new();
-        WindowTinyLfuEnginePolicy.EngineEntryToken token = new(entry, 1);
+        PolicyEntry token = new(1);
         policy.OnPublish(token, 3);
         policy.FlushWrites();
         token.Node.Should().BeNull();
         policy.ResidentCount.Should().Be(0);
         policy.WeightedSize.Should().Be(0);
-        evicted.Should().ContainSingle().Which.Should().BeSameAs(entry);
+        evicted.Should().ContainSingle().Which.Should().BeSameAs(token);
         policy.AssertInvariants();
     }
 
@@ -357,7 +414,7 @@ public sealed class WriteBufferTests
             readStripeCapacity: 4,
             writeBufferCapacity: 4
         );
-        WindowTinyLfuEnginePolicy.EngineEntryToken token = new(new object(), 1);
+        PolicyEntry token = new(1);
         policy.Invoking(p => p.OnPublish(token, -1)).Should().Throw<ArgumentOutOfRangeException>();
         token.PendingPolicyWrites.Should().Be(0);
         policy.HasPendingWrites.Should().BeFalse();
@@ -386,9 +443,9 @@ public sealed class WriteBufferTests
             readStripeCapacity: 4,
             writeBufferCapacity: 4
         );
-        WindowTinyLfuEnginePolicy.EngineEntryToken first = new(new object(), 1);
-        WindowTinyLfuEnginePolicy.EngineEntryToken second = new(new object(), 2);
-        WindowTinyLfuEnginePolicy.EngineEntryToken third = new(new object(), 3);
+        PolicyEntry first = new(1);
+        PolicyEntry second = new(2);
+        PolicyEntry third = new(3);
         policy.OnPublish(first, 1);
         policy.OnPublish(second, 1);
         policy.OnPublish(third, 1);
@@ -425,8 +482,8 @@ public sealed class WriteBufferTests
             readStripeCapacity: 4,
             writeBufferCapacity: 4
         );
-        WindowTinyLfuEnginePolicy.EngineEntryToken first = new(new object(), 1);
-        WindowTinyLfuEnginePolicy.EngineEntryToken second = new(new object(), 2);
+        PolicyEntry first = new(1);
+        PolicyEntry second = new(2);
         policy.OnPublish(first, 2);
         policy.OnPublish(second, 2);
         policy.FlushWrites();
@@ -464,9 +521,9 @@ public sealed class WriteBufferTests
             readStripeCapacity: 4,
             writeBufferCapacity: 4
         );
-        WindowTinyLfuEnginePolicy.EngineEntryToken first = new(new object(), 1);
-        WindowTinyLfuEnginePolicy.EngineEntryToken second = new(new object(), 2);
-        WindowTinyLfuEnginePolicy.EngineEntryToken third = new(new object(), 3);
+        PolicyEntry first = new(1);
+        PolicyEntry second = new(2);
+        PolicyEntry third = new(3);
         policy.OnPublish(first, 1);
         policy.OnPublish(second, 1);
         policy.OnPublish(third, 1);
@@ -478,7 +535,7 @@ public sealed class WriteBufferTests
     }
 
     [Test]
-    public void FullFallbackInstallsSequenceBeforeApplyingOlderEvent()
+    public void FullFallbackReservesRemovalBeforeApplyingOlderEvent()
     {
         List<object> evicted = [];
         using WindowTinyLfuEnginePolicy policy = new(
@@ -492,9 +549,8 @@ public sealed class WriteBufferTests
             readStripeCapacity: 4,
             writeBufferCapacity: 1
         );
-        object residentEntry = new();
-        WindowTinyLfuEnginePolicy.EngineEntryToken resident = new(residentEntry, 1);
-        WindowTinyLfuEnginePolicy.EngineEntryToken invalidated = new(new object(), 2);
+        PolicyEntry resident = new(1);
+        PolicyEntry invalidated = new(2);
         policy.OnPublish(resident, 1);
         policy.FlushWrites();
         policy.OnPublish(invalidated, 1);
@@ -521,8 +577,8 @@ public sealed class WriteBufferTests
             readStripeCapacity: 4,
             writeBufferCapacity: 2
         );
-        WindowTinyLfuEnginePolicy.EngineEntryToken first = new(new object(), 1);
-        WindowTinyLfuEnginePolicy.EngineEntryToken second = new(new object(), 2);
+        PolicyEntry first = new(1);
+        PolicyEntry second = new(2);
         policy.OnPublish(first, 1);
         policy.OnPublish(second, 1);
         policy.FlushWrites();
@@ -532,7 +588,7 @@ public sealed class WriteBufferTests
     }
 
     [Test]
-    public void SequenceRolloverResetsLiveNodeFencesBeforeIssuingNewEvents()
+    public void ReusingQueueSlotsPreservesOnlyTheLastIntentForEachLiveToken()
     {
         using WindowTinyLfuEnginePolicy policy = new(
             maximum: 2,
@@ -545,14 +601,21 @@ public sealed class WriteBufferTests
             readStripeCapacity: 4,
             writeBufferCapacity: 4
         );
-        WindowTinyLfuEnginePolicy.EngineEntryToken first = new(new object(), 1);
-        WindowTinyLfuEnginePolicy.EngineEntryToken second = new(new object(), 2);
+        PolicyEntry first = new(1);
+        PolicyEntry second = new(2);
         policy.OnPublish(first, 1);
         policy.FlushWrites();
-        policy.SetWriteSequenceForTesting(long.MaxValue - 1);
-        policy.OnPublish(first, 1);
-        policy.OnPublish(second, 1);
+        for (int i = 0; i < 1024; ++i)
+        {
+            policy.OnPublish(first, long.MaxValue);
+            policy.OnRemove(first);
+            policy.OnPublish(second, 1);
+            policy.OnPublish(first, 1);
+        }
         policy.FlushWrites();
+        first.PendingPolicyWrites.Should().Be(0);
+        second.PendingPolicyWrites.Should().Be(0);
+        policy.WeightedSize.Should().Be(2);
         first.Node.Should().NotBeNull();
         second.Node.Should().NotBeNull();
         policy.ResidentCount.Should().Be(2);

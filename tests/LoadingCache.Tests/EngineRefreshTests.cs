@@ -12,20 +12,95 @@ public sealed class EngineRefreshTests
     {
         Action sync = () =>
             CacheBuilder
-                .Create<int, string>()
-                .MaximumSize(4)
+                .Create<int, string>(4)
                 .MaxConcurrentLoads(2)
                 .RefreshAfterWrite(TimeSpan.FromSeconds(1))
                 .Build();
         Action async = () =>
             CacheBuilder
-                .Create<int, string>()
-                .MaximumSize(4)
+                .Create<int, string>(4)
                 .MaxConcurrentLoads(2)
                 .RefreshAfterWrite(TimeSpan.FromSeconds(1))
                 .BuildAsync();
         sync.Should().ThrowExactly<InvalidOperationException>();
         async.Should().ThrowExactly<InvalidOperationException>();
+    }
+
+    [Test]
+    public async Task FreshSnapshotTracksTheEarlierOfTwoMutableDeadlines()
+    {
+        var clock = new FakeTimeProvider(DateTimeOffset.UnixEpoch);
+        var entered = NewSignal();
+        var release = NewSignal<string>();
+        var loader = new TestLoader(
+            (_, _) => Task.FromResult("cold"),
+            (_, _, _) =>
+            {
+                entered.TrySetResult(true);
+                return release.Task;
+            }
+        );
+        await using var cache = CacheBuilder
+            .Create<int, string>(8)
+            .ExpireAfterWrite(TimeSpan.FromSeconds(10))
+            .RefreshAfterWrite(TimeSpan.FromSeconds(8))
+            .RecordStatistics()
+            .TimeProvider(clock)
+            .BuildAsyncLoading(loader);
+        cache.Put(1, "first");
+        var refresh = cache.Policy.RefreshAfterWrite!;
+        var ttl = cache.Policy.ExpireAfterWrite!;
+        clock.Advance(TimeSpan.FromSeconds(3));
+        refresh.SetDuration(TimeSpan.FromSeconds(3));
+        ttl.SetDuration(TimeSpan.FromSeconds(20));
+        try
+        {
+            (await cache.GetAsync(1)).Should().Be("first");
+            await entered.Task.WaitAsync(Watchdog);
+            Task<string> joined = cache.RefreshAsync(1).AsTask();
+            release.SetResult("refreshed");
+            (await joined.WaitAsync(Watchdog)).Should().Be("refreshed");
+        }
+        finally
+        {
+            release.TrySetResult("refreshed");
+        }
+
+        refresh.SetDuration(TimeSpan.FromSeconds(15));
+        clock.Advance(TimeSpan.FromSeconds(4));
+        (await cache.GetAsync(1)).Should().Be("refreshed");
+        cache.Statistics.RefreshAttempts.Should().Be(1);
+        ttl.SetDuration(TimeSpan.FromSeconds(5));
+        clock.Advance(TimeSpan.FromSeconds(1));
+        cache.TryGet(1, out _).Should().BeFalse();
+        (await cache.GetAsync(1)).Should().Be("cold");
+        cache.Statistics.RefreshAttempts.Should().Be(1);
+    }
+
+    [Test]
+    public async Task FailedExplicitRefreshCountsBackoffBeforeTheAutomaticDeadline()
+    {
+        var clock = new FakeTimeProvider(DateTimeOffset.UnixEpoch);
+        var loader = new TestLoader(
+            (_, _) => Task.FromResult("cold"),
+            (_, _, _) => Task.FromException<string>(new InvalidOperationException("reload"))
+        );
+        await using var cache = CacheBuilder
+            .Create<int, string>(8)
+            .RefreshAfterWrite(TimeSpan.FromMinutes(1))
+            .RefreshFailureBackoff(TimeSpan.FromSeconds(5))
+            .RecordStatistics()
+            .TimeProvider(clock)
+            .BuildAsyncLoading(loader);
+        cache.Put(1, "first");
+        Func<Task> refresh = () => cache.RefreshAsync(1).AsTask();
+        await refresh.Should().ThrowExactlyAsync<InvalidOperationException>();
+        (await cache.GetAsync(1)).Should().Be("first");
+        cache.Statistics.RefreshBackoff.Should().Be(1);
+        clock.Advance(TimeSpan.FromSeconds(5));
+        (await cache.GetAsync(1)).Should().Be("first");
+        cache.Statistics.RefreshBackoff.Should().Be(1);
+        cache.Statistics.RefreshAttempts.Should().Be(1);
     }
 
     [Test]
@@ -50,8 +125,7 @@ public sealed class EngineRefreshTests
             }
         );
         await using IAsyncLoadingCache<int, string> cache = CacheBuilder
-            .Create<int, string>()
-            .MaximumSize(4)
+            .Create<int, string>(4)
             .MaxConcurrentLoads(2)
             .ExpireAfterWrite(TimeSpan.FromSeconds(10))
             .RefreshAfterWrite(TimeSpan.FromSeconds(1))
@@ -83,8 +157,7 @@ public sealed class EngineRefreshTests
             }
         );
         await using IAsyncLoadingCache<int, string> cache = CacheBuilder
-            .Create<int, string>()
-            .MaximumSize(4)
+            .Create<int, string>(4)
             .MaxConcurrentLoads(2)
             .RefreshAfterWrite(TimeSpan.FromSeconds(1))
             .TimeProvider(clock)
@@ -118,8 +191,7 @@ public sealed class EngineRefreshTests
             }
         );
         await using IAsyncLoadingCache<int, string> cache = CacheBuilder
-            .Create<int, string>()
-            .MaximumSize(4)
+            .Create<int, string>(4)
             .MaxConcurrentLoads(2)
             .ExpireAfterWrite(TimeSpan.FromSeconds(2))
             .RefreshAfterWrite(TimeSpan.FromSeconds(1))
@@ -158,8 +230,7 @@ public sealed class EngineRefreshTests
             }
         );
         await using IAsyncLoadingCache<int, string> cache = CacheBuilder
-            .Create<int, string>()
-            .MaximumSize(4)
+            .Create<int, string>(4)
             .MaxConcurrentLoads(2)
             .RefreshAfterWrite(TimeSpan.FromSeconds(1))
             .RefreshFailureBackoff(TimeSpan.FromSeconds(5))
@@ -199,8 +270,7 @@ public sealed class EngineRefreshTests
             }
         );
         await using IAsyncLoadingCache<int, string> cache = CacheBuilder
-            .Create<int, string>()
-            .MaximumSize(4)
+            .Create<int, string>(4)
             .MaxConcurrentLoads(2)
             .RefreshAfterWrite(TimeSpan.FromSeconds(1))
             .TimeProvider(clock)
@@ -210,7 +280,7 @@ public sealed class EngineRefreshTests
         (await cache.GetAsync(1)).Should().Be("old");
         await reloadEntered.Task.WaitAsync(Watchdog);
         Task<string> joinedRefresh = cache.RefreshAsync(1).AsTask();
-        cache.Set(1, "set");
+        cache.Put(1, "set");
         releaseReload.SetResult("late");
         await reloadCompleted.Task.WaitAsync(Watchdog);
         await joinedRefresh.WaitAsync(Watchdog);
@@ -223,8 +293,7 @@ public sealed class EngineRefreshTests
     {
         var loader = new SameKeyRefreshLoader();
         await using var cache = CacheBuilder
-            .Create<int, string>()
-            .MaximumSize(4)
+            .Create<int, string>(4)
             .MaxConcurrentLoads(2)
             .BuildAsyncLoading(loader.LoadAsync);
         loader.Cache = cache;
@@ -239,8 +308,7 @@ public sealed class EngineRefreshTests
     {
         var loader = new CyclicRefreshLoader();
         await using var cache = CacheBuilder
-            .Create<string, int>()
-            .MaximumSize(4)
+            .Create<string, int>(4)
             .MaxConcurrentLoads(4)
             .BuildAsyncLoading(loader.LoadAsync);
         loader.Cache = cache;
@@ -255,8 +323,7 @@ public sealed class EngineRefreshTests
     {
         var loader = new SyncReentrantRefreshLoader();
         using var cache = CacheBuilder
-            .Create<int, string>()
-            .MaximumSize(4)
+            .Create<int, string>(4)
             .MaxConcurrentLoads(2)
             .BuildLoading(loader.Load);
         loader.Cache = cache;
@@ -306,8 +373,7 @@ public sealed class EngineRefreshTests
             }
         );
         using ILoadingCache<int, string> cache = CacheBuilder
-            .Create<int, string>()
-            .MaximumSize(4)
+            .Create<int, string>(4)
             .MaxConcurrentLoads(2)
             .BuildLoading(loader);
         cache.Get(1).Should().Be("old");

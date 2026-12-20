@@ -27,15 +27,19 @@ builder.WebHost.ConfigureKestrel(options =>
 );
 builder.Services.AddGrpc();
 builder.Services.AddScoped<TenantConfigRepository>(_ => new TenantConfigRepository("config"));
-builder.Services.AddAsyncLoadingCache<TenantKey, TenantSnapshot>(
-    configure: static cache => cache.MaximumSize(128).MaxConcurrentLoads(8),
-    loader: static async (provider, key, cancellationToken) =>
-    {
-        await using AsyncServiceScope scope = provider.CreateAsyncScope();
-        TenantConfigRepository repository =
-            scope.ServiceProvider.GetRequiredService<TenantConfigRepository>();
-        return await repository.LoadAsync(key, cancellationToken).ConfigureAwait(false);
-    }
+builder.Services.AddAsyncLoadingCache<TenantKey, TenantSnapshot>(static provider =>
+    CacheBuilder
+        .Create<TenantKey, TenantSnapshot>(128)
+        .MaxConcurrentLoads(8)
+        .BuildAsyncLoading(
+            async (key, cancellationToken) =>
+            {
+                await using AsyncServiceScope scope = provider.CreateAsyncScope();
+                TenantConfigRepository repository =
+                    scope.ServiceProvider.GetRequiredService<TenantConfigRepository>();
+                return await repository.LoadAsync(key, cancellationToken).ConfigureAwait(false);
+            }
+        )
 );
 
 WebApplication app = builder.Build();

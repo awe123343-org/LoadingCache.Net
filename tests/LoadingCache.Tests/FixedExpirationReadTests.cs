@@ -120,11 +120,7 @@ public sealed class FixedExpirationReadTests
     public void CustomTimestampFrequencyPreservesSubTickExpiration(string expiration)
     {
         var clock = new SubTickTimeProvider();
-        var builder = CacheBuilder
-            .Create<int, string>()
-            .MaximumSize(8)
-            .MaxConcurrentLoads(2)
-            .TimeProvider(clock);
+        var builder = CacheBuilder.Create<int, string>(8).MaxConcurrentLoads(2).TimeProvider(clock);
         if (expiration is "write" or "both")
         {
             builder.ExpireAfterWrite(TimeSpan.FromTicks(1));
@@ -154,8 +150,7 @@ public sealed class FixedExpirationReadTests
         var clock = new SubTickTimeProvider();
         clock.SetTimestamp(30);
         using ICache<int, string> cache = CacheBuilder
-            .Create<int, string>()
-            .MaximumSize(8)
+            .Create<int, string>(8)
             .MaxConcurrentLoads(2)
             .TimeProvider(clock)
             .ExpireAfterAccess(TimeSpan.FromTicks(2))

@@ -17,11 +17,8 @@ public sealed class SynchronousEvictionRaceTests
         Action pauseSecond = second.Invoke;
         var notifications = new ConcurrentQueue<int>();
         using var cache = CacheBuilder
-            .Create<int, int>()
-            .MaximumWeight(1)
-            .MaximumResidentCount(8)
+            .CreateWeighted<int, int>(1, 8, static (_, _) => 2)
             .MaxConcurrentLoads(4)
-            .Weigher(static (_, _) => 2)
             .EvictionListener(notification =>
             {
                 notifications.Enqueue(notification.Key);
@@ -73,11 +70,8 @@ public sealed class SynchronousEvictionRaceTests
         var notifications = new ConcurrentQueue<int>();
         var mutation = new ReentrantMutation();
         using var cache = CacheBuilder
-            .Create<int, int>()
-            .MaximumWeight(1)
-            .MaximumResidentCount(8)
+            .CreateWeighted<int, int>(1, 8, static (_, _) => 2)
             .MaxConcurrentLoads(4)
-            .Weigher(static (_, _) => 2)
             .EvictionListener(notification =>
             {
                 notifications.Enqueue(notification.Key);
@@ -108,11 +102,8 @@ public sealed class SynchronousEvictionRaceTests
         );
         int calls = 0;
         await using var cache = CacheBuilder
-            .Create<int, int>()
-            .MaximumWeight(1)
-            .MaximumResidentCount(8)
+            .CreateWeighted<int, int>(1, 8, static (_, _) => 2)
             .MaxConcurrentLoads(4)
-            .Weigher(static (_, _) => 2)
             .EvictionListener(_ =>
             {
                 Interlocked.Increment(ref calls);
@@ -144,11 +135,8 @@ public sealed class SynchronousEvictionRaceTests
         var loader = new GatedBulkLoader();
         var notifications = new ConcurrentQueue<int>();
         await using var cache = CacheBuilder
-            .Create<int, int>()
-            .MaximumWeight(1)
-            .MaximumResidentCount(8)
+            .CreateWeighted<int, int>(1, 8, static (_, _) => 2)
             .MaxConcurrentLoads(4)
-            .Weigher(static (_, _) => 2)
             .MaxConcurrentLoads(1)
             .MaxPendingLoadKeys(4)
             .MaximumBulkKeys(4)
@@ -188,13 +176,10 @@ public sealed class SynchronousEvictionRaceTests
         var callback = new BlockingTestHook(Timeout);
         var loader = new GatedBulkLoader();
         var cache = CacheBuilder
-            .Create<int, int>()
-            .MaximumWeight(1)
-            .MaximumResidentCount(8)
+            .CreateWeighted<int, int>(1, 8, static (_, _) => 2)
             .MaxConcurrentLoads(1)
             .MaxPendingLoadKeys(4)
             .MaximumBulkKeys(4)
-            .Weigher(static (_, _) => 2)
             .EvictionListener(_ => callback.Invoke())
             .BuildAsyncLoading(loader);
         Task<IReadOnlyDictionary<int, int>> bulk = cache.GetAllAsync([1, 2]).AsTask();
@@ -258,13 +243,10 @@ public sealed class SynchronousEvictionRaceTests
         var backend = new BlockingTestHook(Timeout);
         var callback = new BlockingTestHook(Timeout);
         var cache = CacheBuilder
-            .Create<int, int>()
-            .MaximumWeight(1)
-            .MaximumResidentCount(8)
+            .CreateWeighted<int, int>(1, 8, static (_, _) => 2)
             .MaxConcurrentLoads(1)
             .MaxPendingLoadKeys(2)
             .MaximumBulkKeys(2)
-            .Weigher(static (_, _) => 2)
             .EvictionListener(_ => callback.Invoke())
             .RecordStatistics()
             .BuildLoading(new GatedSyncBulkLoader(backend));
@@ -323,8 +305,7 @@ public sealed class SynchronousEvictionRaceTests
     {
         var notifications = new ConcurrentQueue<int>();
         using var cache = CacheBuilder
-            .Create<int, int>()
-            .MaximumSize(100)
+            .Create<int, int>(100)
             .MaxConcurrentLoads(4)
             .NotificationCapacity(1)
             .EvictionListener(notification => notifications.Enqueue(notification.Key))
@@ -346,8 +327,7 @@ public sealed class SynchronousEvictionRaceTests
         var mutation = new ReentrantMutation();
         int calls = 0;
         using var cache = CacheBuilder
-            .Create<int, int>()
-            .MaximumSize(10)
+            .Create<int, int>(10)
             .MaxConcurrentLoads(4)
             .ExpireAfterWrite(TimeSpan.FromSeconds(1))
             .TimeProvider(time)

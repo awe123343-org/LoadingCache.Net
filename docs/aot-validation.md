@@ -9,11 +9,14 @@ consumer samples:
 The default matrix is eight jobs: both samples, `net8.0` and `net10.0`, and
 managed trimmed plus Native AOT publish. Every publish targets `osx-arm64`,
 uses `--self-contained true`, and sets the runtime framework explicitly:
-`8.0.31` for `net8.0` and `10.0.12` for `net10.0`.
+`8.0.34` for `net8.0` and `10.0.16` for `net10.0`. The older pins selected
+ILCompiler versions affected by [GHSA-p3jp-9v83-76w9](https://github.com/advisories/GHSA-p3jp-9v83-76w9).
+Keep NuGet audit enabled. Extract the matching macOS arm64 runtime-only
+archives into `artifacts/runtime-8.0.34` and `artifacts/runtime-10.0.16`,
+each with a `dotnet` executable at the top level.
 The SDK-bearing `dotnet` remains the build driver. For linker/compiler child
 processes, the runner passes `_DotNetHostDirectory` to the matching local
-runtime-only host (`artifacts/runtime8` or `artifacts/runtime10`); this keeps
-the SDK `NetCoreRoot` and targeting-pack resolution unchanged while selecting
+runtime-only host. This keeps the SDK `NetCoreRoot` and targeting-pack resolution unchanged while selecting
 the requested servicing runtime for the child tool.
 
 The runner requires a fresh output directory and writes complete command logs,
