@@ -42,7 +42,7 @@ public sealed class ExpiredReadPublicationTests
                 return Task.FromResult("refreshed");
             }
         );
-        cache.Set(1, "old");
+        cache.Put(1, "old");
         cache.CleanUp();
         cache.TryGetTask(1, out Task<string>? oldTask).Should().BeTrue();
         clock.Advance(duration);
@@ -157,7 +157,7 @@ public sealed class ExpiredReadPublicationTests
             TaskCreationOptions.DenyChildAttach,
             TaskScheduler.Default
         );
-        IFixedExpirationPolicy<int, string> policy = extendWriteDuration
+        IFixedExpirationPolicy<int> policy = extendWriteDuration
             ? cache.Policy.ExpireAfterWrite!
             : cache.Policy.ExpireAfterAccess!;
         try

@@ -16,23 +16,50 @@ public sealed class OwnedCacheOptions<TKey, TValue>
     where TKey : notnull
     where TValue : class
 {
-    /// <summary>Gets or sets the maximum resident entry count.</summary>
-    public int? MaximumSize { get; init; }
+    /// <summary>Bounds resident entries and all distinct values still owned by the cache.</summary>
+    public OwnedCacheOptions(int maximumSize, int maximumActiveValues)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maximumSize);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maximumActiveValues);
+        MaximumSize = maximumSize;
+        MaximumActiveValues = maximumActiveValues;
+    }
 
-    /// <summary>Gets or sets the maximum resident weight.</summary>
-    public long? MaximumWeight { get; init; }
+    /// <summary>Bounds weight, resident entries including zero-weight entries, and all active value identities.</summary>
+    public OwnedCacheOptions(
+        long maximumWeight,
+        int maximumResidentCount,
+        int maximumActiveValues,
+        Func<TKey, TValue, long> weigher
+    )
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maximumWeight);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maximumResidentCount);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maximumActiveValues);
+        ArgumentNullException.ThrowIfNull(weigher);
+        MaximumWeight = maximumWeight;
+        MaximumResidentCount = maximumResidentCount;
+        MaximumActiveValues = maximumActiveValues;
+        Weigher = weigher;
+    }
+
+    /// <summary>Gets the maximum resident entry count for a size-bounded cache.</summary>
+    public int? MaximumSize { get; }
+
+    /// <summary>Gets the maximum resident weight.</summary>
+    public long? MaximumWeight { get; }
 
     /// <summary>
-    /// Gets or sets the resident entry bound used together with
+    /// Gets the resident entry bound used together with
     /// <see cref="MaximumWeight"/>.
     /// </summary>
-    public int? MaximumResidentCount { get; init; }
+    public int? MaximumResidentCount { get; }
 
-    /// <summary>Gets or sets the value weight function.</summary>
-    public Func<TKey, TValue, long>? Weigher { get; init; }
+    /// <summary>Gets the value weight function.</summary>
+    public Func<TKey, TValue, long>? Weigher { get; }
 
     /// <summary>
-    /// Gets or sets the bound for distinct active value identities. This must
+    /// Gets the bound for distinct active value identities. This must
     /// be positive and should include headroom above the resident bound for
     /// replacement values and live leases.
     /// </summary>
@@ -40,7 +67,7 @@ public sealed class OwnedCacheOptions<TKey, TValue>
     /// The bound includes resident values, retired values with live leases,
     /// and values whose disposer is still running.
     /// </remarks>
-    public int MaximumActiveValues { get; init; }
+    public int MaximumActiveValues { get; }
 
     /// <summary>Gets or sets the expire-after-write duration.</summary>
     public TimeSpan? ExpireAfterWrite { get; init; }
@@ -166,7 +193,7 @@ public sealed class OwnedCache<TKey, TValue> : IDisposable, IAsyncDisposable
             );
         }
 
-        int maximumActiveValues = ResolveMaximumActiveValues(options);
+        int maximumActiveValues = options.MaximumActiveValues;
         Func<TKey, TValue, long>? configuredWeigher = options.Weigher;
         _ownership = disposeValue is not null
             ? new ValueOwnership<TValue>(
@@ -323,7 +350,7 @@ public sealed class OwnedCache<TKey, TValue> : IDisposable, IAsyncDisposable
     public bool Invalidate(TKey key) => _engine.Invalidate(key);
 
     /// <summary>Invalidates the current values for a sequence of keys.</summary>
-    public int Invalidate(IEnumerable<TKey> keys) => _engine.Invalidate(keys);
+    public int InvalidateAll(IEnumerable<TKey> keys) => _engine.InvalidateAll(keys);
 
     /// <summary>Removes every resident value.</summary>
     public void Clear() => _engine.Clear();
@@ -346,10 +373,10 @@ public sealed class OwnedCache<TKey, TValue> : IDisposable, IAsyncDisposable
     public long EstimatedCount => _engine.EstimatedCount;
 
     /// <summary>Gets a point-in-time statistics snapshot.</summary>
-    public CacheStatistics GetStatistics() => _engine.GetStatistics();
+    public CacheStatistics Statistics => _engine.GetStatistics();
 
     /// <summary>Gets a point-in-time value-disposal activity snapshot.</summary>
-    public OwnedCacheDisposalStatistics GetDisposalStatistics() => _ownership.GetStatistics();
+    public OwnedCacheDisposalStatistics DisposalStatistics => _ownership.GetStatistics();
 
     /// <summary>
     /// Stops the cache and schedules disposal of retired values. It does not
@@ -384,12 +411,6 @@ public sealed class OwnedCache<TKey, TValue> : IDisposable, IAsyncDisposable
         {
             _ownership.Dispose();
         }
-    }
-
-    private static int ResolveMaximumActiveValues(OwnedCacheOptions<TKey, TValue> options)
-    {
-        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(options.MaximumActiveValues);
-        return options.MaximumActiveValues;
     }
 
     private static void ValidateKey(TKey key)

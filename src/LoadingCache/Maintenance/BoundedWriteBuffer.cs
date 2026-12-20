@@ -31,7 +31,7 @@ internal sealed class BoundedWriteBuffer<TEvent> : IDisposable
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(capacity);
         Capacity = capacity;
         _gate = coordinationGate ?? new object();
-        _queue = new Queue<TEvent>(capacity);
+        _queue = new Queue<TEvent>();
     }
 
     internal int Capacity { get; }
@@ -76,6 +76,12 @@ internal sealed class BoundedWriteBuffer<TEvent> : IDisposable
         Volatile.Write(ref _queued, _queued + 1);
         SaturatingIncrement(ref _enqueued);
         return true;
+    }
+
+    internal bool TryPeekLocked(out TEvent value)
+    {
+        Debug.Assert(Monitor.IsEntered(_gate));
+        return _queue.TryPeek(out value!);
     }
 
     internal bool TryDequeue(out TEvent value)

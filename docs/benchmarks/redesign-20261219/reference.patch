@@ -1,0 +1,118 @@
+--- a/tools/LoadingCache.HitProbe/Program.cs
++++ b/tools/LoadingCache.HitProbe/Program.cs
+@@ -167,5 +167,5 @@
+     {
+         CacheBuilder<TKey, int> builder = CacheBuilder
+-            .Create<TKey, int>(options.Capacity)
++            .Create<TKey, int>().MaximumSize(options.Capacity)
+             .MaxConcurrentLoads(1);
+         if (options.Statistics)
+--- a/tools/LoadingCache.ScenarioProbe/Program.cs
++++ b/tools/LoadingCache.ScenarioProbe/Program.cs
+@@ -149,5 +149,5 @@
+         CallbackCounter callbacks = new();
+         var builder = CacheBuilder
+-            .Create<Key, Value>(options.Capacity)
++            .Create<Key, Value>().MaximumSize(options.Capacity)
+             .MaxConcurrentLoads(32)
+             .MaxPendingLoadKeys(64)
+@@ -158,9 +158,5 @@
+         if (name.StartsWith("weight", StringComparison.Ordinal))
+             builder = CacheBuilder
+-                .CreateWeighted<Key, Value>(
+-                    options.Capacity,
+-                    options.Capacity * 4,
+-                    static (_, value) => value.Weight
+-                )
++                .Create<Key, Value>().MaximumWeight(options.Capacity).MaximumResidentCount(options.Capacity * 4).Weigher(static (_, value) => value.Weight)
+                 .MaxConcurrentLoads(32)
+                 .TimeProvider(clock);
+@@ -783,5 +779,5 @@
+     private static Sample ReferenceCleanup(string name, Options options, int index)
+     {
+-        var builder = CacheBuilder.Create<Key, Value>(options.Capacity).MaxConcurrentLoads(1);
++        var builder = CacheBuilder.Create<Key, Value>().MaximumSize(options.Capacity).MaxConcurrentLoads(1);
+         if (name == "weak-key-cleanup")
+             builder.WeakKeys();
+@@ -876,5 +872,5 @@
+             {
+                 var builder = CacheBuilder
+-                    .Create<Key, Value>(_options.Capacity)
++                    .Create<Key, Value>().MaximumSize(_options.Capacity)
+                     .MaxConcurrentLoads(32);
+                 if (_options.Statistics)
+--- a/tools/LoadingCache.ScalingProbe/Program.cs
++++ b/tools/LoadingCache.ScalingProbe/Program.cs
+@@ -74,5 +74,5 @@
+             if (args[5] == "loadingcache")
+             {
+-                using var cache = CacheBuilder.Create<object, int>(size).Build();
++                using var cache = CacheBuilder.Create<object, int>().MaximumSize(size).Build();
+                 Observe(
+                     new LoadingReader(cache),
+@@ -205,5 +205,5 @@
+         for (int round = 0; round < warmups + runs; round++)
+         {
+-            var builder = CacheBuilder.Create<StreamKey, StreamKey>(capacity);
++            var builder = CacheBuilder.Create<StreamKey, StreamKey>().MaximumSize(capacity);
+             if (readsPerAddition.HasValue)
+                 builder.RecordStatistics();
+@@ -466,5 +466,5 @@
+                 int shift = shifts[(i + j + processIndex) % shifts.Length];
+                 using var cache = CacheBuilder
+-                    .Create<int, int>(capacity)
++                    .Create<int, int>().MaximumSize(capacity)
+                     .RecordStatistics()
+                     .Build();
+@@ -574,5 +574,5 @@
+         var loader = new Loader(size, fanout);
+         var builder = CacheBuilder
+-            .Create<int, int>(capacity)
++            .Create<int, int>().MaximumSize(capacity)
+             .MaxConcurrentLoads(4)
+             .MaxPendingLoadKeys(2 * size)
+@@ -706,5 +706,5 @@
+     {
+         const int key = 1024;
+-        var builder = CacheBuilder.Create<int, int>(1024).MaxConcurrentLoads(1);
++        var builder = CacheBuilder.Create<int, int>().MaximumSize(1024).MaxConcurrentLoads(1);
+         if (statistics)
+             builder.RecordStatistics();
+@@ -768,5 +768,5 @@
+     )
+     {
+-        var builder = CacheBuilder.Create<int, int>(size);
++        var builder = CacheBuilder.Create<int, int>().MaximumSize(size);
+         if (scenario == "refresh")
+             builder.RefreshAfterWrite(TimeSpan.FromHours(1));
+@@ -787,5 +787,5 @@
+         {
+             if (useAsync)
+-                asyncCache.Put(i, i + 1);
++                asyncCache.Set(i, i + 1);
+             else
+                 cache.Put(i, i + 1);
+--- a/tools/LoadingCache.WriteProbe/Program.cs
++++ b/tools/LoadingCache.WriteProbe/Program.cs
+@@ -281,5 +281,5 @@
+     {
+         CacheBuilder<int, int> builder = CacheBuilder
+-            .Create<int, int>(workload.Capacity)
++            .Create<int, int>().MaximumSize(workload.Capacity)
+             .MaxConcurrentLoads(1);
+         if (workload.Statistics)
+@@ -376,5 +376,5 @@
+             {
+                 ICache<int, int> cache = CacheBuilder
+-                    .Create<int, int>(16)
++                    .Create<int, int>().MaximumSize(16)
+                     .MaxConcurrentLoads(1)
+                     .Build();
+@@ -463,6 +463,5 @@
+             using CleanupControl faultControl = new(false, null, false);
+             ICache<int, int> faultCache = CacheBuilder
+-                .CreateWeighted<int, int>(16, 16, faultControl.FailPut)
+-                .MaxConcurrentLoads(16)
++                .Create<int, int>().MaximumWeight(16).MaximumResidentCount(16).MaxConcurrentLoads(16).Weigher(faultControl.FailPut)
+                 .Build();
+             try

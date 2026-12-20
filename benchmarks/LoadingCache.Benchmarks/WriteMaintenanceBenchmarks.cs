@@ -37,8 +37,7 @@ public class WriteMaintenanceBenchmarks : IDisposable
     public void Setup()
     {
         _cache = CacheBuilder
-            .Create<int, int>()
-            .MaximumSize(Capacity)
+            .Create<int, int>(Capacity)
             .MaxConcurrentLoads(1)
             .RecordStatistics()
             .Build();
@@ -157,7 +156,7 @@ public class WriteMaintenanceHitBenchmarks : IDisposable
     [GlobalSetup]
     public void Setup()
     {
-        _cache = CacheBuilder.Create<int, int>().MaximumSize(1024).MaxConcurrentLoads(1).Build();
+        _cache = CacheBuilder.Create<int, int>(1024).MaxConcurrentLoads(1).Build();
         for (int key = 0; key < ResidentEntries; key++)
         {
             _cache.Put(key, 42);

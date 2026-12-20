@@ -1,5 +1,7 @@
-using System.Collections.ObjectModel;
-using System.Runtime.CompilerServices;
+using System.Buffers;
+using System.Collections;
+using System.Diagnostics.CodeAnalysis;
+using System.Runtime.InteropServices;
 using LoadingCache.Diagnostics;
 using LoadingCache.ReferenceStorage;
 
@@ -15,13 +17,11 @@ internal sealed partial class CacheEngine<TKey, TValue>
     where TKey : notnull
     where TValue : notnull
 {
-    private readonly ConditionalWeakTable<AsyncFlight, BulkAsyncGroup> _bulkAsyncGroups = new();
-    private readonly ConditionalWeakTable<SyncFlight, BulkSyncGroup> _bulkSyncGroups = new();
     private int _bulkPendingKeyCount;
     private int _bulkGroupCount;
-    private int _bulkPendingKeyLimit;
-    private int _bulkInputKeyLimit;
-    private int? _configuredBulkInputKeyLimit;
+    private readonly int _bulkPendingKeyLimit;
+    private readonly int _bulkInputKeyLimit;
+    private readonly int _fallbackInputLimit;
     private Dictionary<TKey, long>? _strongBulkMutationVersions;
     private Dictionary<object, long>? _weakBulkMutationVersions;
     private long _bulkMutationSequence;
@@ -29,36 +29,33 @@ internal sealed partial class CacheEngine<TKey, TValue>
     private const int FallbackBulkInputKeyLimit = 1024;
     private const int MaximumBulkMutationKeys = FallbackBulkInputKeyLimit;
 
-    private int BulkPendingKeyLimit =>
-        Volatile.Read(ref _bulkPendingKeyLimit) > 0
-            ? Volatile.Read(ref _bulkPendingKeyLimit)
-            : _maxConcurrentLoads;
-
-    private int BulkInputKeyLimit =>
-        Volatile.Read(ref _bulkInputKeyLimit) > 0
-            ? Volatile.Read(ref _bulkInputKeyLimit)
-            : BulkPendingKeyLimit;
-
-    private int BulkFallbackInputLimit => _configuredBulkInputKeyLimit ?? FallbackBulkInputKeyLimit;
-
     private int PendingLoadKeyCountLocked() =>
-        _activeFlights.Count - _bulkGroupCount + _bulkPendingKeyCount;
+        ReservationCountLocked - _bulkGroupCount + _bulkPendingKeyCount;
 
     private bool CanReserveFlightsLocked(int pendingKeyCount)
     {
-        if (pendingKeyCount <= 0 || pendingKeyCount > BulkPendingKeyLimit)
+        if (pendingKeyCount <= 0 || pendingKeyCount > _bulkPendingKeyLimit)
         {
             return false;
         }
 
-        return _reservedLoads < _maxConcurrentLoads
-            && PendingLoadKeyCountLocked() <= BulkPendingKeyLimit - pendingKeyCount;
+        if (
+            !_supportsBulkLoading
+            && _maxConcurrentLoads == int.MaxValue
+            && _bulkPendingKeyLimit == int.MaxValue
+        )
+            return true;
+        return ReservationCountLocked < _maxConcurrentLoads
+            && PendingLoadKeyCountLocked() <= _bulkPendingKeyLimit - pendingKeyCount;
     }
 
-    /// <summary>Applies the explicit bulk resource limits selected by the builder.</summary>
-    private void ConfigureBulkLimits(int? maxPendingLoadKeys, int? maximumBulkKeys)
+    private static (int Pending, int Input, int Fallback) ValidateBulkLimits(
+        int concurrentLoads,
+        int? maxPendingLoadKeys,
+        int? maximumBulkKeys
+    )
     {
-        int pending = maxPendingLoadKeys ?? _maxConcurrentLoads;
+        int pending = maxPendingLoadKeys ?? concurrentLoads;
         int input = maximumBulkKeys ?? pending;
         if (maxPendingLoadKeys is null && maximumBulkKeys.HasValue)
         {
@@ -74,26 +71,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
             throw new ArgumentOutOfRangeException(nameof(maxPendingLoadKeys));
         }
 
-        Volatile.Write(ref _bulkPendingKeyLimit, pending);
-        Volatile.Write(ref _bulkInputKeyLimit, input);
-        _configuredBulkInputKeyLimit = maximumBulkKeys;
-    }
-
-    /// <summary>
-    /// Starts bounded mutation tracking for a new active bulk group. The
-    /// caller holds the engine gate.
-    /// </summary>
-    private void BeginBulkMutationTrackingLocked()
-    {
-        if (_bulkGroupCount != 0)
-        {
-            return;
-        }
-
-        _strongBulkMutationVersions?.Clear();
-        _weakBulkMutationVersions?.Clear();
-        _bulkMutationSequence = 0;
-        _bulkMutationLedgerToken = new object();
+        return (pending, input, maximumBulkKeys ?? FallbackBulkInputKeyLimit);
     }
 
     /// <summary>
@@ -210,48 +188,36 @@ internal sealed partial class CacheEngine<TKey, TValue>
         ThrowIfDisposed();
         TKey[] requested = SnapshotBulkKeys(
             keys,
-            bulkLoader is null ? BulkFallbackInputLimit : BulkInputKeyLimit
+            bulkLoader is null ? _fallbackInputLimit : _bulkInputKeyLimit,
+            out BulkKeyIndex<TKey> distinct
         );
-        EnsureBulkReentrancy(requested);
+        EnsureBulkReentrancy(distinct);
 
+        var result = new BulkSnapshot(requested, distinct);
         if (bulkLoader is null)
         {
-            var fallback = new Dictionary<TKey, TValue>(Comparer);
-            foreach (TKey key in requested)
-            {
-                fallback[key] = GetOrAdd(key, singleLoader, reloadFactory);
-            }
-
-            return fallback;
+            for (int i = 0; i < requested.Length; i++)
+                result.Items[i] = GetOrAdd(requested[i], singleLoader, reloadFactory);
+            return result;
         }
 
-        if (!_supportsBulkLoading)
+        BulkPlan plan = InstallBulk(result, bulkLoader, null);
+        if (plan.SingleGroup is { } group)
         {
-            throw new InvalidOperationException(
-                "This cache was constructed without a bulk loader capability."
-            );
+            var owner = (SyncFlight)group.Owner;
+            StartSyncFlight(owner);
+            owner.Wait();
+            return result;
         }
-        BulkPlan plan = InstallSyncBulk(requested, bulkLoader);
-        ApplyBulkReadyReadsSafely(plan, reloadFactory);
-        StartPendingSyncFlights(plan);
 
-        var result = new Dictionary<TKey, TValue>(requested.Length, Comparer);
-        foreach (TKey key in requested)
+        ApplyBulkReads(plan, reloadFactory, null);
+        if (plan.Pending is { } pending)
         {
-            if (plan.ReadyValues.TryGetValue(key, out TValue? ready))
-            {
-                result[key] = ready;
-                continue;
-            }
-
-            if (!plan.PendingFlights.TryGetValue(key, out Flight? pending))
-            {
-                throw new InvalidOperationException("The bulk operation lost a key flight.");
-            }
-
-            result[key] = WaitForBulkSync((SyncFlight)pending, key);
+            StartPendingFlights(plan);
+            for (int i = 0; i < pending.Length; i++)
+                if (pending[i] is { } flight)
+                    result.Items[i] = WaitForBulkSync((SyncFlight)flight, requested[i]);
         }
-
         return result;
     }
 
@@ -259,8 +225,11 @@ internal sealed partial class CacheEngine<TKey, TValue>
     {
         ArgumentNullException.ThrowIfNull(keys);
         ThrowIfDisposed();
-        TKey[] requested = SnapshotBulkKeys(keys, BulkFallbackInputLimit);
-        var result = new Dictionary<TKey, TValue>(Comparer);
+        TKey[] requested = SnapshotBulkKeys(keys, _fallbackInputLimit, out _);
+        var result = new Dictionary<TKey, TValue>(
+            Math.Min(requested.Length, _entries.ResidentCount),
+            Comparer
+        );
         foreach (TKey key in requested)
         {
             if (TryGet(key, out TValue? value))
@@ -280,11 +249,11 @@ internal sealed partial class CacheEngine<TKey, TValue>
         int examined = 0;
         foreach (KeyValuePair<TKey, TValue> pair in values)
         {
-            if (++examined > BulkFallbackInputLimit)
+            if (++examined > _fallbackInputLimit)
             {
                 throw new ArgumentOutOfRangeException(
                     nameof(values),
-                    $"A bulk operation cannot examine more than {BulkFallbackInputLimit} input values."
+                    $"A bulk operation cannot examine more than {_fallbackInputLimit} input values."
                 );
             }
 
@@ -299,7 +268,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
         }
     }
 
-    internal async ValueTask<IReadOnlyDictionary<TKey, TValue>> GetAllAsync(
+    internal ValueTask<IReadOnlyDictionary<TKey, TValue>> GetAllAsync(
         Func<TKey, CancellationToken, Task<TValue>> singleLoader,
         Func<TKey, TValue, CancellationToken, Task<TValue>>? reloadFactory,
         Func<
@@ -311,391 +280,342 @@ internal sealed partial class CacheEngine<TKey, TValue>
         CancellationToken cancellationToken
     )
     {
-        ArgumentNullException.ThrowIfNull(singleLoader);
-        ArgumentNullException.ThrowIfNull(keys);
-        ThrowIfDisposed();
-        cancellationToken.ThrowIfCancellationRequested();
-        TKey[] requested = SnapshotBulkKeys(
-            keys,
-            bulkLoader is null ? BulkFallbackInputLimit : BulkInputKeyLimit
-        );
-        EnsureBulkReentrancy(requested);
-
-        if (bulkLoader is null)
+        // Only sequential fallback needs the engine to issue future loads.
+        // Once a real batch starts, waiters retain their own result and tasks.
+        try
         {
-            var fallback = new Dictionary<TKey, TValue>(Comparer);
-            foreach (TKey key in requested)
+            ArgumentNullException.ThrowIfNull(singleLoader);
+            ArgumentNullException.ThrowIfNull(keys);
+            ThrowIfDisposed();
+            cancellationToken.ThrowIfCancellationRequested();
+            TKey[] requested = SnapshotBulkKeys(
+                keys,
+                bulkLoader is null ? _fallbackInputLimit : _bulkInputKeyLimit,
+                out BulkKeyIndex<TKey> distinct
+            );
+            EnsureBulkReentrancy(distinct);
+            var result = new BulkSnapshot(requested, distinct);
+            if (bulkLoader is null)
+                return LoadIndividuallyAsync(
+                    result,
+                    singleLoader,
+                    reloadFactory,
+                    cancellationToken
+                );
+
+            var plan = InstallBulk(result, null, bulkLoader);
+            if (plan.SingleGroup is { } group)
             {
-                fallback[key] = await GetAsync(key, singleLoader, reloadFactory, cancellationToken)
-                    .ConfigureAwait(false);
+                var owner = (AsyncFlight)group.Owner;
+                StartAsyncFlight(owner);
+                return owner.TryGetResult(out _)
+                    ? new(result)
+                    : WaitForGroupAsync(result, owner.SharedTask, cancellationToken);
             }
 
-            return fallback;
-        }
+            ApplyBulkReads(plan, null, reloadFactory);
+            if (plan.Pending is null)
+                return new(result);
 
-        if (!_supportsBulkLoading)
+            StartPendingFlights(plan);
+            return WaitForKeysAsync(plan, cancellationToken);
+        }
+        catch (OperationCanceledException canceled)
         {
-            throw new InvalidOperationException(
-                "This cache was constructed without a bulk loader capability."
+            return ValueTask.FromCanceled<IReadOnlyDictionary<TKey, TValue>>(
+                LoadCompletion<TValue>.CancellationTokenFor(canceled)
             );
         }
-        BulkPlan plan = InstallAsyncBulk(requested, bulkLoader);
-        ApplyBulkReadyReadsSafely(plan, reloadFactory);
-        StartPendingAsyncFlights(plan);
-
-        Task<TValue>[] waits = new Task<TValue>[requested.Length];
-        for (int index = 0; index < requested.Length; index++)
+        catch (Exception exception)
         {
-            TKey key = requested[index];
-            if (plan.ReadyValues.TryGetValue(key, out TValue? ready))
-            {
-                waits[index] = Task.FromResult(ready);
-                continue;
-            }
-
-            if (!plan.PendingFlights.TryGetValue(key, out Flight? pending))
-            {
-                throw new InvalidOperationException("The bulk operation lost a key flight.");
-            }
-
-            waits[index] = GetBulkTask((AsyncFlight)pending, key);
+            return ValueTask.FromException<IReadOnlyDictionary<TKey, TValue>>(exception);
         }
+    }
 
-        Task<TValue>[] callerWaits = new Task<TValue>[waits.Length];
-        for (int index = 0; index < waits.Length; index++)
-        {
-            callerWaits[index] = cancellationToken.CanBeCanceled
-                ? waits[index].WaitAsync(cancellationToken)
-                : waits[index];
-        }
-
-        TValue[] values = await Task.WhenAll(callerWaits).ConfigureAwait(false);
-        var result = new Dictionary<TKey, TValue>(requested.Length, Comparer);
-        for (int index = 0; index < requested.Length; index++)
-        {
-            result[requested[index]] = values[index];
-        }
-
+    private async ValueTask<IReadOnlyDictionary<TKey, TValue>> LoadIndividuallyAsync(
+        BulkSnapshot result,
+        Func<TKey, CancellationToken, Task<TValue>> loader,
+        Func<TKey, TValue, CancellationToken, Task<TValue>>? reloadFactory,
+        CancellationToken cancellationToken
+    )
+    {
+        for (int i = 0; i < result.Count; i++)
+            result.Items[i] = await GetAsync(
+                    result.OrderedKeys[i],
+                    loader,
+                    reloadFactory,
+                    cancellationToken
+                )
+                .ConfigureAwait(false);
         return result;
     }
 
-    private TKey[] SnapshotBulkKeys(IEnumerable<TKey> keys, int limit)
-    {
-        var seen = new HashSet<TKey>(Comparer);
-        var snapshot = new List<TKey>();
-        int examined = 0;
-        foreach (TKey key in keys)
-        {
-            if (++examined > limit)
-            {
-                throw new ArgumentOutOfRangeException(
-                    nameof(keys),
-                    $"A bulk operation cannot examine more than {limit} input keys."
-                );
-            }
-
-            ArgumentNullException.ThrowIfNull(key);
-            if (!seen.Add(key))
-            {
-                continue;
-            }
-
-            snapshot.Add(key);
-        }
-
-        return [.. snapshot];
-    }
-
-    private BulkPlan InstallSyncBulk(
-        TKey[] requested,
-        Func<IReadOnlyCollection<TKey>, IReadOnlyDictionary<TKey, TValue>> bulkLoader
+    private static async ValueTask<IReadOnlyDictionary<TKey, TValue>> WaitForGroupAsync(
+        BulkSnapshot result,
+        Task<TValue> owner,
+        CancellationToken cancellationToken
     )
     {
-        using SynchronousEvictionScope evictionScope = BeginSynchronousEvictionScope();
-        var plan = new BulkPlan(Comparer);
-        lock (_gate)
-        {
-            ThrowIfDisposedLocked();
-            CollectBulkStateLocked(requested, plan);
-            if (plan.OwnedKeys.Count == 0)
-            {
-                return plan;
-            }
-
-            EnsureBulkCapacityLocked(plan.OwnedKeys.Count);
-            plan.PendingFlights.EnsureCapacity(plan.PendingFlights.Count + plan.OwnedKeys.Count);
-            BeginBulkMutationTrackingLocked();
-            BulkSyncGroup group = new(
-                [.. plan.OwnedKeys],
-                _epoch,
-                _bulkMutationSequence,
-                _bulkMutationLedgerToken,
-                bulkLoader,
-                Comparer
-            );
-            SyncFlight owner = new(plan.OwnedKeys[0], _epoch, ++_nextGeneration, key =>
-                ExecuteSyncBulk(group, key)
-            );
-            group.Owner = owner;
-            _bulkSyncGroups.Add(owner, group);
-
-            foreach (TKey key in group.OwnedKeys)
-            {
-                Entry entry = Entry.Loading(key, _epoch, owner.Generation, owner, _weakKeys);
-                entry.SharedTask = null;
-                _entries[key] = entry;
-                plan.PendingFlights[key] = owner;
-            }
-
-            _activeFlights.Add(owner);
-            _reservedLoads++;
-            _bulkPendingKeyCount += group.OwnedKeys.Length;
-            _bulkGroupCount++;
-        }
-
-        return plan;
+        await owner.WaitAsync(cancellationToken).ConfigureAwait(false);
+        return result;
     }
 
-    private BulkPlan InstallAsyncBulk(
-        TKey[] requested,
+    private static async ValueTask<IReadOnlyDictionary<TKey, TValue>> WaitForKeysAsync(
+        BulkPlan plan,
+        CancellationToken cancellationToken
+    )
+    {
+        var result = plan.Request;
+        var pending = plan.Pending!;
+        var waits = new Task<TValue>[plan.PendingCount];
+        int next = 0;
+        for (int i = 0; i < pending.Length; i++)
+            if (pending[i] is { } flight)
+                waits[next++] = GetBulkTask((AsyncFlight)flight, result.OrderedKeys[i]);
+
+        // Do not leave a cancelled aggregate attached to shared work.
+        if (cancellationToken.CanBeCanceled)
+            for (int i = 0; i < waits.Length; i++)
+                waits[i] = waits[i].WaitAsync(cancellationToken);
+
+        TValue[] values = await Task.WhenAll(waits).ConfigureAwait(false);
+        next = 0;
+        for (int i = 0; i < pending.Length; ++i)
+            if (pending[i] is not null)
+                result.Items[i] = values[next++];
+        return result;
+    }
+
+    private TKey[] SnapshotBulkKeys(IEnumerable<TKey> keys, int limit, out BulkKeyIndex<TKey> seen)
+    {
+        seen = BulkKeyIndex<TKey>.Capture(keys, limit, Comparer);
+        return seen.Keys;
+    }
+
+    private BulkPlan InstallBulk(
+        BulkSnapshot request,
+        Func<IReadOnlyCollection<TKey>, IReadOnlyDictionary<TKey, TValue>>? sync,
         Func<
             IReadOnlyCollection<TKey>,
             CancellationToken,
             Task<IReadOnlyDictionary<TKey, TValue>>
-        > bulkLoader
+        >? asyncLoader
     )
     {
-        using SynchronousEvictionScope evictionScope = BeginSynchronousEvictionScope();
-        var plan = new BulkPlan(Comparer);
-        lock (_gate)
+        if (!_supportsBulkLoading)
+            throw new InvalidOperationException(
+                "This cache was constructed without a bulk loader capability."
+            );
+
+        var plan = new BulkPlan(request);
+        try
         {
-            ThrowIfDisposedLocked();
-            CollectBulkStateLocked(requested, plan);
-            if (plan.OwnedKeys.Count == 0)
+            using SynchronousEvictionScope evictionScope = BeginSynchronousEvictionScope();
+            lock (_gate)
             {
+                ThrowIfDisposedLocked();
+                CollectBulkStateLocked(plan);
+                if (plan.OwnedCount == 0)
+                    return plan;
+
+                EnsureBulkCapacityLocked(plan.OwnedCount);
+                var (owned, index) = plan.PrepareOwnedKeys();
+                var group = new BulkGroup(
+                    owned,
+                    _epoch,
+                    _bulkMutationSequence,
+                    _bulkMutationLedgerToken,
+                    index
+                );
+                group.Owner = sync is not null
+                    ? new BulkSyncFlight(group, sync)
+                    : new BulkAsyncFlight(group, asyncLoader!);
+
+                // All fallible user hashes precede installation. Even a late
+                // comparer exception cannot leave a partially installed batch.
+                for (int i = 0; i < owned.Length; ++i)
+                {
+                    Entry entry = CreateEntry(owned[i]);
+                    entry.Flight = group.Owner;
+                    entry.InitializePolicyHash(_entries.Hash(owned[i]));
+                    group.Entries[i] = entry;
+                }
+
+                plan.AssignOwner(group);
+                _entries.Reserve(owned.Length);
+                foreach (Entry entry in group.Entries)
+                    _entries.Insert(entry);
+                RegisterFlightLocked(group.Owner);
+                _bulkPendingKeyCount += owned.Length;
+                _bulkGroupCount++;
                 return plan;
             }
-
-            EnsureBulkCapacityLocked(plan.OwnedKeys.Count);
-            plan.PendingFlights.EnsureCapacity(plan.PendingFlights.Count + plan.OwnedKeys.Count);
-            BeginBulkMutationTrackingLocked();
-            BulkAsyncGroup group = new(
-                [.. plan.OwnedKeys],
-                _epoch,
-                _bulkMutationSequence,
-                _bulkMutationLedgerToken,
-                bulkLoader,
-                Comparer
-            );
-            AsyncFlight owner = new(
-                plan.OwnedKeys[0],
-                _epoch,
-                ++_nextGeneration,
-                (_, cancellationToken) => ExecuteAsyncBulk(group, cancellationToken)
-            );
-            group.Owner = owner;
-            _bulkAsyncGroups.Add(owner, group);
-
-            foreach (TKey key in group.OwnedKeys)
-            {
-                _entries[key] = Entry.Loading(key, _epoch, owner.Generation, owner, _weakKeys);
-                plan.PendingFlights[key] = owner;
-            }
-
-            _activeFlights.Add(owner);
-            _reservedLoads++;
-            _bulkPendingKeyCount += group.OwnedKeys.Length;
-            _bulkGroupCount++;
         }
-
-        return plan;
+        catch
+        {
+            plan.ReturnAccesses();
+            throw;
+        }
     }
 
-    private void CollectBulkStateLocked(TKey[] requested, BulkPlan plan)
+    private void CollectBulkStateLocked(BulkPlan plan)
     {
-        foreach (TKey key in requested)
+        TKey[] requested = plan.Request.OrderedKeys;
+        int hits = 0;
+        try
         {
-            if (_entries.TryGetValue(key, out Entry? current))
+            for (int i = 0; i < requested.Length; i++)
             {
-                if (Volatile.Read(ref current.IsReady))
+                TKey key = requested[i];
+                if (_entries.TryGetValue(key, out Entry? current))
                 {
-                    RemovalCause staleCause;
-                    lock (current.Sync)
+                    if (Volatile.Read(ref current.IsReady))
                     {
-                        long now = _timeProvider.GetTimestamp();
-                        if (
-                            Volatile.Read(ref current.IsReady)
-                            && !IsExpired(current, now)
-                            && current.TryGetValue(out TValue? value)
-                        )
+                        if (_useAtomicResidentReads)
                         {
-                            TouchWithoutLock(current, now);
-                            plan.ReadyValues[key] = value;
-                            plan.ReadyReads[key] = new BulkReadyRead(
-                                key,
-                                current,
-                                value,
-                                current.VariableTimestamp,
-                                current.VariableRevision,
-                                _expiry is null
-                                    ? TimeSpan.MaxValue
-                                    : GetRemainingDuration(current, now, ExpirationKind.Variable),
-                                current.PolicyToken,
-                                IsRefreshEligibleLocked(current, now)
+                            // Exact map membership is stable under the engine gate. Retain
+                            // only the token needed for policy replay outside that gate.
+                            plan.AtomicAccesses ??= ArrayPool<Entry>.Shared.Rent(
+                                Math.Min(requested.Length, _entries.ResidentCount)
                             );
-                            RecordHit();
+                            plan.Request.Items[i] = current.ReadStrongValueAtomic();
+                            plan.AtomicAccesses[plan.AccessCount++] = current;
+                            hits++;
                             continue;
                         }
-
-                        bool collected =
-                            (_weakKeys && !current.TryGetKey(out _))
-                            || (_weakValues && !current.TryGetValue(out _));
-                        staleCause = collected ? RemovalCause.Collected : RemovalCause.Expired;
-
                         if (
-                            current.RefreshFlight is not null
-                            && IsCurrentRefreshFlightLocked(current, current.RefreshFlight)
+                            TryCaptureReadyLocked(
+                                current,
+                                key,
+                                out ReadyRead read,
+                                out var staleCause
+                            )
                         )
                         {
-                            AddExistingFlight(plan, key, current.RefreshFlight);
-                            RecordMiss();
-                            RecordCoalescedWaiter();
+                            plan.Request.Items[i] = read.Value;
+                            (plan.ReadyReads ??= []).Add(read);
+                            hits++;
                             continue;
                         }
+                        if (
+                            current.RefreshFlight is { } refresh
+                            && IsCurrentRefreshFlightLocked(current, refresh)
+                        )
+                        {
+                            plan.Join(i, refresh);
+                            continue;
+                        }
+
+                        RemoveCurrentEntryLocked(current, staleCause);
                     }
+                    else
+                    {
+                        plan.Join(i, JoinPendingLocked(current));
+                        continue;
+                    }
+                }
 
-                    RemoveCurrentEntryLocked(current, staleCause);
-                }
-                else if (current.Flight is { } flight)
-                {
-                    AddExistingFlight(plan, key, flight);
-                    RecordMiss();
-                    RecordCoalescedWaiter();
-                    continue;
-                }
+                // The leading cold prefix is already present in the private
+                // request array. Record only cold keys after the first gap.
+                if (plan.OwnedCount != i)
+                    (plan.OwnedTail ??= []).Add(i);
+                plan.OwnedCount++;
             }
-
-            plan.OwnedKeys.Add(key);
-            RecordMiss();
+        }
+        finally
+        {
+            if (_counters is not null)
+            {
+                if (hits > 0)
+                    RecordCounter(CacheCounterKind.Hits, hits);
+                if (plan.PendingCount + plan.OwnedCount > 0)
+                    RecordCounter(CacheCounterKind.Misses, plan.PendingCount + plan.OwnedCount);
+                if (plan.PendingCount > 0)
+                    RecordCounter(CacheCounterKind.CoalescedWaiters, plan.PendingCount);
+            }
         }
     }
 
-    private void ApplyBulkReadyReadsSafely(BulkPlan plan, Func<TKey, TValue, TValue>? reloadFactory)
-    {
-        try
-        {
-            ApplyBulkReadyReads(plan, reloadFactory);
-        }
-        catch
-        {
-            StartPendingSyncFlights(plan);
-            StartPendingAsyncFlights(plan);
-            throw;
-        }
-    }
-
-    private void ApplyBulkReadyReadsSafely(
+    private void ApplyBulkReads(
         BulkPlan plan,
-        Func<TKey, TValue, CancellationToken, Task<TValue>>? reloadFactory
+        Func<TKey, TValue, TValue>? sync,
+        Func<TKey, TValue, CancellationToken, Task<TValue>>? asyncLoader
     )
     {
         try
         {
-            ApplyBulkReadyReads(plan, reloadFactory);
-        }
-        catch
-        {
-            StartPendingSyncFlights(plan);
-            StartPendingAsyncFlights(plan);
-            throw;
-        }
-    }
-
-    private void ApplyBulkReadyReads(BulkPlan plan, Func<TKey, TValue, TValue>? reloadFactory)
-    {
-        foreach (BulkReadyRead read in plan.ReadyReads.Values)
-        {
-            ApplyReadExpiryUpdate(
-                read.Entry,
-                read.Key,
-                read.Value,
-                read.VariableTimestamp,
-                read.VariableRevision,
-                read.VariableDuration
-            );
-            _policy.OnAccess(read.PolicyToken);
-            if (read.RefreshEligible && reloadFactory is not null)
+            if (plan.AtomicAccesses is { } entries)
             {
-                StartAutomaticRefresh(read.Entry, reloadFactory);
+                _policy.OnBulkAccess(entries, plan.AccessCount);
+                return;
             }
-        }
-    }
+            if (plan.ReadyReads is null)
+                return;
 
-    private void ApplyBulkReadyReads(
-        BulkPlan plan,
-        Func<TKey, TValue, CancellationToken, Task<TValue>>? reloadFactory
-    )
-    {
-        foreach (BulkReadyRead read in plan.ReadyReads.Values)
-        {
-            ApplyReadExpiryUpdate(
-                read.Entry,
-                read.Key,
-                read.Value,
-                read.VariableTimestamp,
-                read.VariableRevision,
-                read.VariableDuration
-            );
-            _policy.OnAccess(read.PolicyToken);
-            if (read.RefreshEligible && reloadFactory is not null)
+            foreach (ReadyRead read in plan.ReadyReads)
             {
-                StartAutomaticRefresh(read.Entry, reloadFactory);
-            }
-        }
-    }
-
-    private void StartPendingSyncFlights(BulkPlan plan)
-    {
-        HashSet<SyncFlight> started = [];
-        foreach (Flight pending in plan.PendingFlights.Values)
-        {
-            if (pending is SyncFlight syncFlight && started.Add(syncFlight))
-            {
-                StartSyncFlight(syncFlight);
-            }
-        }
-    }
-
-    private void StartPendingAsyncFlights(BulkPlan plan)
-    {
-        HashSet<AsyncFlight> started = [];
-        foreach (Flight pending in plan.PendingFlights.Values)
-        {
-            if (pending is AsyncFlight asyncFlight && started.Add(asyncFlight))
-            {
-                StartAsyncFlight(asyncFlight);
-            }
-        }
-    }
-
-    private void EnsureBulkReentrancy(IEnumerable<TKey> requested)
-    {
-        // Keep the short-circuiting loop: a capturing LINQ predicate adds an allocation to bulk admission.
-        // ReSharper disable once LoopCanBeConvertedToQuery
-        foreach (TKey key in requested)
-        {
-            if (LoadChainContext.Contains(this, key))
-            {
-                throw new LoadingCacheReentrancyException(
-                    "A bulk loading delegate attempted to await an equivalent key in its own logical load chain."
+                ApplyReadExpiryUpdate(
+                    read.Entry,
+                    read.Key,
+                    read.Value,
+                    read.VariableTimestamp,
+                    read.VariableRevision,
+                    read.VariableDuration
                 );
+                _policy.OnAccess(read.Entry);
+                if (!read.RefreshEligible)
+                    continue;
+                if (sync is not null)
+                    StartAutomaticRefresh(read.Entry, sync);
+                else if (asyncLoader is not null)
+                    StartAutomaticRefresh(read.Entry, asyncLoader);
             }
+        }
+        catch
+        {
+            StartPendingFlights(plan);
+            throw;
+        }
+        finally
+        {
+            plan.ReturnAccesses();
         }
     }
 
-    private static void AddExistingFlight(BulkPlan plan, TKey key, Flight flight)
+    private void StartPendingFlights(BulkPlan plan)
     {
-        plan.PendingFlights[key] = flight;
+        if (plan.Pending is not { } pending)
+            return;
+
+        // Help earlier owners before invoking a newly reserved loader. A
+        // start CAS already arbitrates all helpers for the same flight.
+        foreach (Flight? flight in pending)
+            if (
+                flight is not null
+                && !ReferenceEquals(flight, plan.Owner)
+                && Volatile.Read(ref flight.Started) == 0
+            )
+                Start(flight);
+        if (plan.Owner is not null)
+            Start(plan.Owner);
+
+        void Start(Flight flight)
+        {
+            if (flight is SyncFlight sync)
+                StartSyncFlight(sync);
+            else
+                StartAsyncFlight((AsyncFlight)flight);
+        }
+    }
+
+    private void EnsureBulkReentrancy(BulkKeyIndex<TKey> requested)
+    {
+        if (LoadChainContext.Overlaps(this, requested, LoadChainContext.Current))
+        {
+            throw new LoadingCacheReentrancyException(
+                "A bulk loading delegate attempted to await an equivalent key in its own logical load chain."
+            );
+        }
     }
 
     private void EnsureBulkCapacityLocked(int ownedKeyCount)
@@ -706,16 +626,16 @@ internal sealed partial class CacheEngine<TKey, TValue>
         }
     }
 
-    private TValue ExecuteSyncBulk(BulkSyncGroup group, TKey _)
+    private TValue InvokeSyncBulk(BulkSyncFlight flight)
     {
-        LoadChainContext.Node? parent = EnterBulkLoadChain(group.OwnedKeys);
+        BulkGroup group = flight.Group;
+        var parent = EnterBulkLoadChain(group);
         try
         {
             RecordCounter(CacheCounterKind.BulkLoads);
-            IReadOnlyDictionary<TKey, TValue> values = group.Loader(group.LoaderKeys)
+            var values = flight.Loader(group.LoaderKeys)
                 ?? throw new InvalidOperationException("The bulk loading delegate returned null.");
-            group.Prepared = PrepareBulkResult(group.OwnedKeys, values);
-            return group.Prepared.Values[group.OwnedKeys[0]];
+            return PrepareBulkResult(group, values, _bulkInputKeyLimit, _weigher, _expiry);
         }
         finally
         {
@@ -723,22 +643,22 @@ internal sealed partial class CacheEngine<TKey, TValue>
         }
     }
 
-    private async Task<TValue> ExecuteAsyncBulk(
-        BulkAsyncGroup group,
+    private Task<TValue> InvokeAsyncBulk(
+        BulkAsyncFlight flight,
         CancellationToken cancellationToken
     )
     {
-        LoadChainContext.Node? parent = EnterBulkLoadChain(group.OwnedKeys);
+        var parent = EnterBulkLoadChain(flight.Group);
         try
         {
             RecordCounter(CacheCounterKind.BulkLoads);
-            Task<IReadOnlyDictionary<TKey, TValue>> operation = group.Loader(
-                group.LoaderKeys,
+            return ExecuteAsyncBulk(
+                flight,
+                _bulkInputKeyLimit,
+                _weigher,
+                _expiry,
                 cancellationToken
-            ) ?? throw new InvalidOperationException("The bulk loading delegate returned null.");
-            IReadOnlyDictionary<TKey, TValue> values = await operation.ConfigureAwait(false);
-            group.Prepared = PrepareBulkResult(group.OwnedKeys, values);
-            return group.Prepared.Values[group.OwnedKeys[0]];
+            );
         }
         finally
         {
@@ -746,78 +666,119 @@ internal sealed partial class CacheEngine<TKey, TValue>
         }
     }
 
-    private LoadChainContext.Node? EnterBulkLoadChain(TKey[] keys)
+    // The backend may never finish. Carry only the validation inputs across
+    // the await. A live waiter can still receive its own key after collection.
+    private static async Task<TValue> ExecuteAsyncBulk(
+        BulkAsyncFlight flight,
+        int limit,
+        Func<TKey, TValue, long>? weigher,
+        IExpiry<TKey, TValue>? expiry,
+        CancellationToken cancellationToken
+    )
     {
-        // The owner key is already installed by InvokeSyncFactory/InvokeAsyncFactory.
-        // Owned keys are comparer-distinct, so only the saved parent can repeat.
-        // Build locally so failure leaves the caller's ambient chain intact.
-        LoadChainContext.Node? parent = LoadChainContext.Current;
-        LoadChainContext.Node? chain = parent;
-        for (int index = 1; index < keys.Length; index++)
-        {
-            if (LoadChainContext.Contains(this, keys[index], parent))
-            {
-                throw new LoadingCacheReentrancyException(
-                    "A loading delegate attempted to start an equivalent key in its own logical load chain."
-                );
-            }
-            chain = new LoadChainContext.Node(_loadChainOwner, keys[index], chain);
-        }
+        var operation = flight.Loader(flight.Group.LoaderKeys, cancellationToken)
+            ?? throw new InvalidOperationException("The bulk loading delegate returned null.");
+        var values = await operation.ConfigureAwait(false);
+        return PrepareBulkResult(flight.Group, values, limit, weigher, expiry);
+    }
 
-        LoadChainContext.Current = chain;
+    private LoadChainContext.Node? EnterBulkLoadChain(BulkGroup group)
+    {
+        var parent = LoadChainContext.Current;
+        // A helper can start this flight from a different logical parent.
+        // Validate every owned key before installing the new context.
+        if (parent is not null)
+            foreach (var key in group.OwnedKeys)
+                if (LoadChainContext.Contains(this, key, parent))
+                    throw new LoadingCacheReentrancyException(
+                        "A loading delegate attempted to start an equivalent key in its own logical load chain."
+                    );
+        LoadChainContext.Current = new LoadChainContext.BulkNode<TKey>(
+            LoadChainIdentity,
+            group.OwnedKeys,
+            group.Positions,
+            parent
+        );
         return parent;
     }
 
-    private BulkPrepared PrepareBulkResult(
-        TKey[] ownedKeys,
-        IReadOnlyDictionary<TKey, TValue> values
+    private static TValue PrepareBulkResult(
+        BulkGroup group,
+        IReadOnlyDictionary<TKey, TValue> values,
+        int limit,
+        Func<TKey, TValue, long>? weigher,
+        IExpiry<TKey, TValue>? expiry
     )
     {
-        // Only the already validated owned-key count is trusted for a capacity hint.
-        // The loader's result remains a single bounded enumeration, including extras.
-        var snapshot = new Dictionary<TKey, TValue>(ownedKeys.Length, Comparer);
-        int limit = BulkInputKeyLimit;
+        // The loader can enumerate once and in any order. Validate everything
+        // before running callbacks. Even a cancelled owner cannot expose this
+        // array until the group successfully signals completion.
         int count = 0;
-        foreach (KeyValuePair<TKey, TValue> pair in values)
+        int matched = 0;
+        bool[]? seen = null;
+        HashSet<TKey>? extras = null;
+        TValue[] output = group.Values;
+        List<BulkPublication>? publications =
+            weigher is not null || expiry is not null ? new(output.Length) : null;
+        foreach (var (key, value) in values)
         {
-            ArgumentNullException.ThrowIfNull(pair.Key);
-            ArgumentNullException.ThrowIfNull(pair.Value);
-            if (count++ == limit)
-            {
+            ArgumentNullException.ThrowIfNull(key);
+            ArgumentNullException.ThrowIfNull(value);
+            if (count == limit)
                 throw new InvalidOperationException(
                     $"A bulk loader returned more than {limit} distinct keys."
                 );
-            }
 
-            if (!snapshot.TryAdd(pair.Key, pair.Value))
+            if (group.Positions.TryGetValue(key, out int index))
             {
-                throw new InvalidOperationException(
-                    "A bulk loader returned duplicate comparer-equivalent keys."
-                );
+                // Until the first permutation, [0, matched) is exactly the
+                // set of owned keys seen so far, including across prefetches.
+                if (seen is null && index != matched)
+                {
+                    seen = new bool[output.Length];
+                    Array.Fill(seen, true, 0, matched);
+                }
+                if (seen is not null)
+                {
+                    if (seen[index])
+                        throw DuplicateBulkKey();
+                    seen[index] = true;
+                }
+                output[index] = value;
+                matched++;
             }
-        }
-
-        // Keep validation inline and allocation-free; a LINQ predicate adds a delegate to each bulk result.
-        // ReSharper disable once LoopCanBeConvertedToQuery
-        foreach (TKey key in ownedKeys)
-        {
-            if (!snapshot.ContainsKey(key))
+            else
             {
-                throw new InvalidOperationException(
-                    "A bulk loader did not return every requested cold key."
-                );
+                if (!(extras ??= new HashSet<TKey>(group.Positions.Comparer)).Add(key))
+                    throw DuplicateBulkKey();
+                index = -1;
             }
+
+            // The ordered prefix needs only the final value array. Record
+            // the suffix in loader order once it differs, or the entire
+            // sequence when a callback needs the loader's actual key.
+            if (publications is null && index == count)
+                group.OrderedPrefix++;
+            else
+                (publications ??= new(output.Length - count)).Add(new(key, value, index));
+            count++;
         }
 
-        var prepared = new Dictionary<TKey, BulkPublication>(snapshot.Count, Comparer);
-        foreach (KeyValuePair<TKey, TValue> pair in snapshot)
+        if (matched != output.Length)
+            throw new InvalidOperationException(
+                "A bulk loader did not return every requested cold key."
+            );
+
+        foreach (ref var item in CollectionsMarshal.AsSpan(publications))
         {
-            long weight = ComputeWeight(pair.Key, pair.Value);
-            TimeSpan duration = ComputeCreateDuration(pair.Key, pair.Value);
-            prepared.Add(pair.Key, new BulkPublication(pair.Key, pair.Value, weight, duration));
+            item.Weight = ComputeWeight(item.Key, item.Value, weigher);
+            item.Duration = ComputeCreateDuration(item.Key, item.Value, expiry);
         }
+        group.Publications = publications;
+        return output[0];
 
-        return new BulkPrepared(snapshot, prepared);
+        static InvalidOperationException DuplicateBulkKey() =>
+            new("A bulk loader returned duplicate comparer-equivalent keys.");
     }
 
     /// <summary>
@@ -826,22 +787,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
     /// so each bulk result invokes user callbacks once.
     /// </summary>
     private bool TryCompleteBulkSuccess(Flight flight, TValue leaderValue) =>
-        flight switch
-        {
-            AsyncFlight asyncFlight
-                when _bulkAsyncGroups.TryGetValue(asyncFlight, out BulkAsyncGroup? asyncGroup) =>
-                CompleteBulkSuccess(asyncGroup, leaderValue),
-            SyncFlight syncFlight
-                when _bulkSyncGroups.TryGetValue(syncFlight, out BulkSyncGroup? syncGroup) =>
-                CompleteBulkSuccess(syncGroup, leaderValue),
-            _ => false,
-        };
-
-    private bool CompleteBulkSuccess(BulkSyncGroup group, TValue leaderValue) =>
-        CompleteBulkSuccessCore(group, leaderValue);
-
-    private bool CompleteBulkSuccess(BulkAsyncGroup group, TValue leaderValue) =>
-        CompleteBulkSuccessCore(group, leaderValue);
+        GetBulkGroup(flight) is { } group && CompleteBulkSuccessCore(group, leaderValue);
 
     private bool CompleteBulkSuccessCore(BulkGroup group, TValue leaderValue)
     {
@@ -861,29 +807,45 @@ internal sealed partial class CacheEngine<TKey, TValue>
                     _disposed == 0
                     && group.Epoch == _epoch
                     && Volatile.Read(ref group.Owner.PublishRevoked) == 0;
-                if (canPublish && group.Prepared is not null)
+                if (canPublish)
                 {
-                    bool createSharedTask = group is BulkAsyncGroup;
-                    foreach (BulkPublication publication in group.Prepared.Publications.Values)
+                    // No other structural writer can consume this capacity
+                    // before the group releases the gate. A prefetch may
+                    // replace an absent key and therefore takes the normal path.
+                    WindowTinyLfuEnginePolicy? fill =
+                        group.OrderedPrefix + (group.Publications?.Count ?? 0)
+                            == group.Entries.Length
+                        && _deferWriteMaintenance
+                        && !_requiresReadTime
+                        && !_weakKeys
+                        && !_weakValues
+                        && _testHooks?.BeforeReadyPublish is null
+                        && _testHooks?.BeforeEntryPublicationCommit is null
+                        && _policy.TryBeginFillLocked(group.Entries.Length)
+                            ? _policy
+                            : null;
+                    for (int i = 0; i < group.OrderedPrefix; i++)
+                        PublishBulkEntryLocked(
+                            group,
+                            i,
+                            group.Values[i],
+                            1,
+                            TimeSpan.MaxValue,
+                            fill
+                        );
+                    foreach (ref var publication in CollectionsMarshal.AsSpan(group.Publications))
                     {
-                        if (
-                            group.IsOwnedKey(publication.Key)
-                            && _entries.TryGetValue(publication.Key, out Entry? ownedEntry)
-                            && !Volatile.Read(ref ownedEntry.IsReady)
-                            && ReferenceEquals(ownedEntry.Flight, group.Owner)
-                            && ownedEntry.Generation == group.Owner.Generation
-                        )
-                        {
-                            PublishBulkEntryLocked(ownedEntry, publication, createSharedTask);
-                        }
-                        else if (
-                            !group.IsOwnedKey(publication.Key)
-                            && !IsBulkPrefetchFencedLocked(group, publication.Key)
-                            && !_entries.TryGetValue(publication.Key, out _)
-                        )
-                        {
-                            PublishBulkPrefetchLocked(publication, createSharedTask);
-                        }
+                        if (publication.OwnedIndex >= 0)
+                            PublishBulkEntryLocked(
+                                group,
+                                publication.OwnedIndex,
+                                publication.Value,
+                                publication.Weight,
+                                publication.Duration,
+                                fill
+                            );
+                        else if (!IsBulkPrefetchFencedLocked(group, publication.Key))
+                            PublishBulkPrefetchLocked(ref publication);
                     }
                 }
 
@@ -893,11 +855,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
             RequestExpirationTimer();
             evictionScope.Dispatch();
             CompleteBulkResults(group, leaderValue);
-            CompletePromise(
-                group.Owner,
-                static (owner, value) => owner.Completion.TrySetResult(value),
-                leaderValue
-            );
+            CompletePromise(group.Owner, leaderValue);
             return true;
         }
         catch (Exception exception)
@@ -905,152 +863,86 @@ internal sealed partial class CacheEngine<TKey, TValue>
             evictionScope.Dispatch();
             RecordFlightResult(group.Owner, CacheCounterKind.LoadFailures);
             FailBulkGroup(group, exception);
-            CompletePromise(
-                group.Owner,
-                static (owner, error) => owner.TrySetException(error),
-                exception
-            );
+            CompletePromise(group.Owner, default!, exception);
             return true;
         }
     }
 
     private void PublishBulkEntryLocked(
-        Entry entry,
-        BulkPublication publication,
-        bool createSharedTask
+        BulkGroup group,
+        int index,
+        TValue value,
+        long weight,
+        TimeSpan duration,
+        WindowTinyLfuEnginePolicy? fill
     )
     {
-        long timestamp = _timeProvider.GetTimestamp();
+        Entry entry = group.Entries[index];
+        if (
+            entry.Retired
+            || !ReferenceEquals(entry.Flight, group.Owner)
+            || !_entries.IsCurrent(entry)
+        )
+            return;
+        long timestamp = GetPublicationTimestamp();
+        if (fill is not null)
+        {
+            // A placeholder has never been ready. The ready release publishes
+            // its first complete snapshot. Bulk-capable replacements take the
+            // engine gate, and this group has no mutable time metadata.
+            entry.SetPublication(value, false, 1, timestamp, duration);
+            _entries.PublishReady(entry);
+            fill.FillOneLocked(entry);
+            return;
+        }
         lock (entry.Sync)
         {
             entry.PublicationPending = true;
-            entry.SetValue(publication.Value, _weakValues);
-            entry.Weight = publication.Weight;
-            entry.WriteTimestamp = timestamp;
-            entry.AccessTimestamp = timestamp;
-            entry.VariableTimestamp = timestamp;
-            entry.VariableDuration = publication.Duration;
-            entry.VariableRevision++;
-            entry.PublicationRevision++;
-            // Capture ownership before clearing Flight or invoking any later
-            // publication step that can throw, including BeforeReadyPublish.
-            publication.PublishedEntry = entry;
-            publication.PublishedRevision = entry.PublicationRevision;
-            entry.Flight = null;
-            entry.SharedTask =
-                createSharedTask && !_weakValues ? Task.FromResult(publication.Value) : null;
-            entry.PolicyToken = new WindowTinyLfuEnginePolicy.EngineEntryToken(
-                entry,
-                GetPolicyHash(publication.Key)
-            );
-            InvokeHook(_testHooks?.BeforeReadyPublish);
-            if (_useFixedWriteSnapshots)
-            {
-                entry.PublishInitialWriteSnapshot(publication.Value, timestamp);
-            }
-            Volatile.Write(ref entry.IsReady, true);
-
-            _testHooks?.BeforeEntryPublicationCommit?.Invoke(entry.Sync);
-            PublishPolicyWriteLocked(entry.PolicyToken, entry.Weight);
-            if (_expirationWheel is not null)
-            {
-                ulong normalizedNow = GetExpirationNowLocked();
-                AdvanceExpirationLocked(normalizedNow);
-                ScheduleExpirationNodeLocked(entry, normalizedNow);
-            }
-            entry.PublicationPending = false;
+            entry.SetPublication(value, _weakValues, weight, timestamp, duration);
+            // Clear the owner's leader task before publication. The first
+            // resident task lookup creates a stable task for this key's value.
+            entry.SharedTask = null;
+            PublishReadyLocked(entry, value, timestamp);
         }
     }
 
-    private void PublishBulkPrefetchLocked(BulkPublication publication, bool createSharedTask)
+    private void PublishBulkPrefetchLocked(ref BulkPublication publication)
     {
-        Entry entry = Entry.Ready(
-            publication.Key,
-            _epoch,
-            ++_nextGeneration,
-            publication.Value,
-            _timeProvider.GetTimestamp(),
-            publication.Weight,
-            publication.Duration,
-            _weakKeys,
-            _weakValues,
-            createSharedTask: createSharedTask,
-            createWriteSnapshot: _useFixedWriteSnapshots
-        );
-        entry.PolicyToken = new WindowTinyLfuEnginePolicy.EngineEntryToken(
-            entry,
-            GetPolicyHash(publication.Key)
-        );
-        lock (entry.Sync)
-        {
-            entry.PublicationPending = true;
-            _entries[publication.Key] = entry;
-            _testHooks?.BeforeEntryPublicationCommit?.Invoke(entry.Sync);
-            PublishPolicyWriteLocked(entry.PolicyToken, entry.Weight);
-            if (_expirationWheel is not null)
-            {
-                ulong normalizedNow = GetExpirationNowLocked();
-                AdvanceExpirationLocked(normalizedNow);
-                ScheduleExpirationNodeLocked(entry, normalizedNow);
-            }
-            entry.PublicationPending = false;
-        }
+        uint hash = _entries.Hash(publication.Key);
+        if (!_entries.TryGetValue(publication.Key, hash, out _))
+            PublishNewEntryLocked(
+                publication.Key,
+                hash,
+                publication.Value,
+                publication.Weight,
+                publication.Duration,
+                null
+            );
     }
 
     private static void CompleteBulkResults(BulkGroup group, TValue leaderValue)
     {
-        // Resolve comparer-dependent lookups before taking the completion gate.
-        // The gate protects only bounded promise completion, never user callbacks,
-        // mapping cleanup, timer disposal, or reservation retirement.
-        KeyValuePair<TaskCompletionSource<TValue>, TValue>[] results = [];
-        if (group is BulkAsyncGroup asyncGroup)
-        {
-            BulkPrepared prepared = asyncGroup.Prepared
-                ?? throw new InvalidOperationException(
-                    "The bulk loading flight completed without a prepared result."
-                );
-            results = new KeyValuePair<TaskCompletionSource<TValue>, TValue>[
-                asyncGroup.Promises.Count
-            ];
-            int index = 0;
-            foreach (KeyValuePair<TKey, TaskCompletionSource<TValue>> pair in asyncGroup.Promises)
-            {
-                results[index++] = new KeyValuePair<TaskCompletionSource<TValue>, TValue>(
-                    pair.Value,
-                    prepared.Values[pair.Key]
-                );
-            }
-        }
-
-        lock (group.CompletionGate)
+        lock (group)
         {
             if (group.PromisesCompleted)
-            {
                 return;
-            }
 
-            foreach (KeyValuePair<TaskCompletionSource<TValue>, TValue> result in results)
+            // Positions refer to validated, engine-owned arrays. There is
+            // no user comparer, enumeration, or other external work here.
+            if (group.Waiters is { } waiters)
             {
-                result.Key.TrySetResult(result.Value);
+                foreach (var (position, promise) in waiters)
+                    promise.TrySetResult(group.Values[position]);
             }
 
-            switch (group.Owner)
-            {
-                case AsyncFlight owner:
-                    owner.Completion.TrySetResult(leaderValue);
-                    break;
-                case SyncFlight owner:
-                    owner.Set(leaderValue);
-                    break;
-            }
-
+            group.Owner.SetResult(leaderValue);
             group.PromisesCompleted = true;
         }
     }
 
     private void FailBulkGroup(BulkGroup group, Exception exception)
     {
-        lock (group.CompletionGate)
+        lock (group)
         {
             if (group.PromisesCompleted)
             {
@@ -1063,34 +955,19 @@ internal sealed partial class CacheEngine<TKey, TValue>
         // independently complete the group while this exact-owner cleanup runs.
         lock (_gate)
         {
-            foreach (TKey key in group.OwnedKeys)
+            for (int i = 0; i < group.Entries.Length; ++i)
             {
-                if (!_entries.TryGetValue(key, out Entry? entry))
-                {
+                Entry entry = group.Entries[i];
+                if (entry.Retired || !_entries.IsCurrent(entry))
                     continue;
-                }
 
                 lock (entry.Sync)
                 {
-                    if (
-                        entry.Epoch != group.Epoch
-                        || entry.Generation != group.Owner.Generation
-                        || (
-                            !ReferenceEquals(entry.Flight, group.Owner)
-                            && (
-                                group.Prepared is not { } prepared
-                                || !prepared.Publications.TryGetValue(
-                                    key,
-                                    out BulkPublication? publication
-                                )
-                                || !ReferenceEquals(publication.PublishedEntry, entry)
-                                || publication.PublishedRevision != entry.PublicationRevision
-                            )
-                        )
-                    )
-                    {
+                    // This group created each placeholder and can publish it
+                    // only once. Every replacement or refresh on the same
+                    // mapping has advanced past that initial value revision.
+                    if (!ReferenceEquals(entry.Flight, group.Owner) && !entry.HasInitialPublication)
                         continue;
-                    }
 
                     _testHooks?.BeforeEntryPublicationCommit?.Invoke(entry.Sync);
                     RemoveCurrentEntryLocked(entry);
@@ -1103,20 +980,22 @@ internal sealed partial class CacheEngine<TKey, TValue>
 
     private static void CompleteBulkFailure(BulkGroup group, Exception exception)
     {
-        lock (group.CompletionGate)
+        lock (group)
         {
             if (group.PromisesCompleted)
             {
                 return;
             }
 
-            if (group is BulkAsyncGroup asyncGroup)
+            if (group.Waiters is { } waiters)
             {
-                foreach (TaskCompletionSource<TValue> promise in asyncGroup.Promises.Values)
+                foreach (var promise in waiters.Values)
                 {
                     if (exception is OperationCanceledException canceled)
                     {
-                        promise.TrySetCanceled(GetCancellationToken(canceled));
+                        promise.TrySetCanceled(
+                            LoadCompletion<TValue>.CancellationTokenFor(canceled)
+                        );
                     }
                     else
                     {
@@ -1126,142 +1005,105 @@ internal sealed partial class CacheEngine<TKey, TValue>
                 }
             }
 
-            switch (group.Owner)
-            {
-                case AsyncFlight owner when exception is OperationCanceledException canceled:
-                    owner.Completion.TrySetCanceled(GetCancellationToken(canceled));
-                    break;
-                case AsyncFlight owner:
-                    owner.TrySetException(exception);
-                    break;
-                case SyncFlight owner:
-                    owner.Set(exception);
-                    break;
-            }
-
+            group.Owner.SetError(
+                exception,
+                exception is OperationCanceledException && group.Owner is AsyncFlight
+            );
             group.PromisesCompleted = true;
         }
     }
 
-    private Task<TValue> GetBulkTask(AsyncFlight flight, TKey key)
+    private static Task<TValue> GetBulkTask(AsyncFlight flight, TKey key)
     {
         if (
-            _bulkAsyncGroups.TryGetValue(flight, out BulkAsyncGroup? group)
-            && group.Promises.TryGetValue(key, out TaskCompletionSource<TValue>? promise)
+            flight is BulkAsyncFlight { Group: var group }
+            && group.Positions.TryGetValue(key, out int index)
         )
         {
-            return promise.Task;
+            // A complete batch caller needs only the owner. Create per-key
+            // tasks on demand for overlapping reads and mixed requests.
+            lock (group)
+            {
+                if (group.Waiters is { } waiters && waiters.TryGetValue(index, out var pending))
+                    return pending.Task;
+                if (group.PromisesCompleted && !flight.SharedTask.IsCompletedSuccessfully)
+                    return flight.SharedTask;
+
+                var source = new TaskCompletionSource<TValue>(
+                    TaskCreationOptions.RunContinuationsAsynchronously
+                );
+                (group.Waiters ??= []).Add(index, source);
+                if (group.PromisesCompleted)
+                    source.SetResult(group.Values[index]);
+                return source.Task;
+            }
         }
 
-        return flight.Completion.Task;
+        return flight.SharedTask;
     }
 
-    private ValueTask<TValue> WaitForFlight(
+    private static ValueTask<TValue> WaitForFlight(
         AsyncFlight flight,
         TKey key,
         CancellationToken cancellationToken
     )
     {
+        if (flight is not BulkAsyncFlight && flight.TryGetResult(out TValue? value))
+            return flight.ExistingTask is { } shared
+                ? new ValueTask<TValue>(shared)
+                : new ValueTask<TValue>(value);
         Task<TValue> task = GetBulkTask(flight, key);
         return cancellationToken.CanBeCanceled
             ? new ValueTask<TValue>(task.WaitAsync(cancellationToken))
             : new ValueTask<TValue>(task);
     }
 
-    private TValue WaitForBulkSync(SyncFlight flight, TKey key)
+    private static TValue WaitForBulkSync(SyncFlight flight, TKey key)
     {
         TValue leaderValue = flight.Wait();
         if (
-            _bulkSyncGroups.TryGetValue(flight, out BulkSyncGroup? group)
-            && group.Prepared is not null
-            && group.Prepared.Values.TryGetValue(key, out TValue? value)
+            flight is BulkSyncFlight { Group: var group }
+            && group.Positions.TryGetValue(key, out int index)
         )
         {
-            return value;
+            return group.Values[index];
         }
 
         return leaderValue;
     }
 
-    private void CompleteBulkTimeout(Flight flight, Exception exception)
-    {
-        switch (flight)
+    private static BulkGroup? GetBulkGroup(Flight flight) =>
+        flight switch
         {
-            case AsyncFlight asyncFlight
-                when _bulkAsyncGroups.TryGetValue(asyncFlight, out BulkAsyncGroup? asyncGroup):
-                FailBulkGroup(asyncGroup, exception);
-                break;
-            case SyncFlight syncFlight
-                when _bulkSyncGroups.TryGetValue(syncFlight, out BulkSyncGroup? syncGroup):
-                FailBulkGroup(syncGroup, exception);
-                break;
-        }
-    }
-
-    private void FailBulkFlight(Flight flight, Exception exception)
-    {
-        switch (flight)
-        {
-            case AsyncFlight asyncFlight
-                when _bulkAsyncGroups.TryGetValue(asyncFlight, out BulkAsyncGroup? asyncGroup):
-                FailBulkGroup(asyncGroup, exception);
-                break;
-            case SyncFlight syncFlight
-                when _bulkSyncGroups.TryGetValue(syncFlight, out BulkSyncGroup? syncGroup):
-                FailBulkGroup(syncGroup, exception);
-                break;
-        }
-    }
-
-    private void ReleaseBulkKeyReservation(BulkGroup group)
-    {
-        if (Interlocked.Exchange(ref group.KeyReservationReleased, 1) != 0)
-        {
-            return;
-        }
-
-        lock (_gate)
-        {
-            _bulkPendingKeyCount -= group.OwnedKeys.Length;
-            _bulkGroupCount--;
-            if (_bulkGroupCount != 0)
-            {
-                return;
-            }
-
-            _strongBulkMutationVersions?.Clear();
-            _weakBulkMutationVersions?.Clear();
-            _bulkMutationSequence = 0;
-            _bulkMutationLedgerToken = new object();
-        }
-    }
-
-    private void RetireBulkFlight(Flight flight)
-    {
-        switch (flight)
-        {
-            case AsyncFlight asyncFlight
-                when _bulkAsyncGroups.TryGetValue(asyncFlight, out BulkAsyncGroup? asyncGroup):
-                ReleaseBulkKeyReservation(asyncGroup);
-                break;
-            case SyncFlight syncFlight
-                when _bulkSyncGroups.TryGetValue(syncFlight, out BulkSyncGroup? syncGroup):
-                ReleaseBulkKeyReservation(syncGroup);
-                break;
-        }
-    }
-
-    private bool CompleteBulkDisposed(Flight flight)
-    {
-        BulkGroup? group = flight switch
-        {
-            AsyncFlight asyncFlight
-                when _bulkAsyncGroups.TryGetValue(asyncFlight, out BulkAsyncGroup? value) => value,
-            SyncFlight syncFlight
-                when _bulkSyncGroups.TryGetValue(syncFlight, out BulkSyncGroup? value) => value,
+            BulkAsyncFlight asyncOwner => asyncOwner.Group,
+            BulkSyncFlight syncOwner => syncOwner.Group,
             _ => null,
         };
 
+    private void FailBulkFlight(Flight flight, Exception exception)
+    {
+        if (GetBulkGroup(flight) is { } group)
+            FailBulkGroup(group, exception);
+    }
+
+    // Only TryRetireFlightLocked calls this. The registry slot is the once
+    // fence and the last active group releases all mutation history.
+    private void RetireBulkFlightLocked(Flight flight)
+    {
+        if (GetBulkGroup(flight) is not { } group)
+            return;
+
+        _bulkPendingKeyCount -= group.OwnedKeys.Length;
+        if (--_bulkGroupCount != 0)
+            return;
+        _strongBulkMutationVersions?.Clear();
+        _weakBulkMutationVersions?.Clear();
+        _bulkMutationSequence = 0;
+    }
+
+    private static bool CompleteBulkDisposed(Flight flight)
+    {
+        BulkGroup? group = GetBulkGroup(flight);
         if (group is null)
         {
             return false;
@@ -1276,128 +1118,199 @@ internal sealed partial class CacheEngine<TKey, TValue>
         return true;
     }
 
-    private sealed class BulkPlan
+    private sealed class BulkSyncFlight(
+        BulkGroup group,
+        Func<IReadOnlyCollection<TKey>, IReadOnlyDictionary<TKey, TValue>> loader
+    ) : SyncFlight(group.OwnedKeys[0], group.Epoch, null)
     {
-        internal BulkPlan(IEqualityComparer<TKey> comparer)
-        {
-            ReadyValues = new Dictionary<TKey, TValue>(comparer);
-            ReadyReads = new Dictionary<TKey, BulkReadyRead>(comparer);
-            PendingFlights = new Dictionary<TKey, Flight>(comparer);
-        }
-
-        internal Dictionary<TKey, TValue> ReadyValues { get; }
-        internal Dictionary<TKey, BulkReadyRead> ReadyReads { get; }
-        internal Dictionary<TKey, Flight> PendingFlights { get; }
-        internal readonly List<TKey> OwnedKeys = [];
-    }
-
-    private sealed class BulkReadyRead(
-        TKey key,
-        Entry entry,
-        TValue value,
-        long variableTimestamp,
-        long variableRevision,
-        TimeSpan variableDuration,
-        object? policyToken,
-        bool refreshEligible
-    )
-    {
-        internal TKey Key { get; } = key;
-        internal Entry Entry { get; } = entry;
-        internal TValue Value { get; } = value;
-        internal long VariableTimestamp { get; } = variableTimestamp;
-        internal long VariableRevision { get; } = variableRevision;
-        internal TimeSpan VariableDuration { get; } = variableDuration;
-        internal object? PolicyToken { get; } = policyToken;
-        internal bool RefreshEligible { get; } = refreshEligible;
-    }
-
-    private sealed class BulkPublication(TKey key, TValue value, long weight, TimeSpan duration)
-    {
-        internal TKey Key { get; } = key;
-        internal TValue Value { get; } = value;
-        internal long Weight { get; } = weight;
-        internal TimeSpan Duration { get; } = duration;
-
-        // Only the owning engine gate reads or writes publication ownership.
-        internal Entry? PublishedEntry;
-        internal long PublishedRevision;
-    }
-
-    private sealed class BulkPrepared(
-        Dictionary<TKey, TValue> values,
-        Dictionary<TKey, BulkPublication> publications
-    )
-    {
-        internal Dictionary<TKey, TValue> Values { get; } = values;
-        internal Dictionary<TKey, BulkPublication> Publications { get; } = publications;
-    }
-
-    private abstract class BulkGroup(
-        TKey[] ownedKeys,
-        long epoch,
-        long mutationSequence,
-        object mutationLedgerToken,
-        IEqualityComparer<TKey> comparer
-    )
-    {
-        internal TKey[] OwnedKeys { get; } = ownedKeys;
-        private HashSet<TKey> OwnedKeySet { get; } = new(ownedKeys, comparer);
-        internal IReadOnlyCollection<TKey> LoaderKeys { get; } =
-            new ReadOnlyCollection<TKey>(ownedKeys);
-        internal long Epoch { get; } = epoch;
-        internal long MutationSequence { get; } = mutationSequence;
-        internal object MutationLedgerToken { get; } = mutationLedgerToken;
-        internal BulkPrepared? Prepared;
-        internal readonly object CompletionGate = new();
-        internal bool PromisesCompleted;
-        internal int KeyReservationReleased;
-        internal Flight Owner { get; set; } = null!;
-
-        internal bool IsOwnedKey(TKey key) => OwnedKeySet.Contains(key);
-    }
-
-    private sealed class BulkSyncGroup(
-        TKey[] ownedKeys,
-        long epoch,
-        long mutationSequence,
-        object mutationLedgerToken,
-        Func<IReadOnlyCollection<TKey>, IReadOnlyDictionary<TKey, TValue>> loader,
-        IEqualityComparer<TKey> comparer
-    ) : BulkGroup(ownedKeys, epoch, mutationSequence, mutationLedgerToken, comparer)
-    {
+        internal BulkGroup Group { get; } = group;
         internal Func<
             IReadOnlyCollection<TKey>,
             IReadOnlyDictionary<TKey, TValue>
         > Loader { get; } = loader;
     }
 
-    private sealed class BulkAsyncGroup(
-        TKey[] ownedKeys,
-        long epoch,
-        long mutationSequence,
-        object mutationLedgerToken,
+    private sealed class BulkAsyncFlight(
+        BulkGroup group,
         Func<
             IReadOnlyCollection<TKey>,
             CancellationToken,
             Task<IReadOnlyDictionary<TKey, TValue>>
-        > loader,
-        IEqualityComparer<TKey> comparer
-    ) : BulkGroup(ownedKeys, epoch, mutationSequence, mutationLedgerToken, comparer)
+        > loader
+    ) : AsyncFlight(group.OwnedKeys[0], group.Epoch, null)
     {
+        internal BulkGroup Group { get; } = group;
         internal Func<
             IReadOnlyCollection<TKey>,
             CancellationToken,
             Task<IReadOnlyDictionary<TKey, TValue>>
         > Loader { get; } = loader;
+    }
 
-        internal Dictionary<TKey, TaskCompletionSource<TValue>> Promises { get; } =
-            ownedKeys.ToDictionary(
-                key => key,
-                _ => new TaskCompletionSource<TValue>(
-                    TaskCreationOptions.RunContinuationsAsynchronously
-                ),
-                comparer
-            );
+    // Return only immutable request data and the values in caller order.
+    // Do not expose the arrays, mutable index, flights or publication records.
+    private sealed class BulkSnapshot(TKey[] keys, BulkKeyIndex<TKey> positions)
+        : IReadOnlyDictionary<TKey, TValue>
+    {
+        internal readonly TKey[] OrderedKeys = keys;
+        internal readonly BulkKeyIndex<TKey> Positions = positions;
+        internal readonly TValue[] Items = new TValue[keys.Length];
+
+        public int Count => OrderedKeys.Length;
+        public TValue this[TKey key] => Items[Positions[key]];
+
+        public bool ContainsKey(TKey key) => Positions.ContainsKey(key);
+
+        public bool TryGetValue(TKey key, [MaybeNullWhen(false)] out TValue value)
+        {
+            if (Positions.TryGetValue(key, out int index))
+            {
+                value = Items[index];
+                return true;
+            }
+            value = default;
+            return false;
+        }
+
+        public IEnumerable<TKey> Keys
+        {
+            get
+            {
+                foreach (TKey key in OrderedKeys)
+                    yield return key;
+            }
+        }
+
+        public IEnumerable<TValue> Values
+        {
+            get
+            {
+                foreach (TValue value in Items)
+                    yield return value;
+            }
+        }
+
+        public IEnumerator<KeyValuePair<TKey, TValue>> GetEnumerator()
+        {
+            for (int i = 0; i < OrderedKeys.Length; ++i)
+                yield return new(OrderedKeys[i], Items[i]);
+        }
+
+        IEnumerator IEnumerable.GetEnumerator() => GetEnumerator();
+    }
+
+    private sealed class BulkPlan(BulkSnapshot request)
+    {
+        internal readonly BulkSnapshot Request = request;
+        internal Entry[]? AtomicAccesses;
+        internal int AccessCount;
+
+        internal void ReturnAccesses()
+        {
+            if (AtomicAccesses is not { } entries)
+                return;
+            AtomicAccesses = null;
+            ArrayPool<Entry>.Shared.Return(entries, clearArray: true);
+        }
+
+        internal List<ReadyRead>? ReadyReads;
+        internal Flight?[]? Pending;
+        internal int PendingCount;
+        internal int OwnedCount;
+        internal List<int>? OwnedTail;
+        internal BulkGroup? SingleGroup;
+        internal Flight? Owner;
+
+        internal void Join(int index, Flight flight)
+        {
+            (Pending ??= new Flight?[Request.Count])[index] = flight;
+            PendingCount++;
+        }
+
+        internal void AssignOwner(BulkGroup group)
+        {
+            if (OwnedCount == Request.Count)
+            {
+                group.Values = Request.Items;
+                SingleGroup = group;
+                return;
+            }
+            group.Values = new TValue[OwnedCount];
+            Owner = group.Owner;
+            int prefix = OwnedCount - (OwnedTail?.Count ?? 0);
+            for (int i = 0; i < prefix; ++i)
+                Join(i, group.Owner);
+            if (OwnedTail is not null)
+                foreach (int i in OwnedTail)
+                    Join(i, group.Owner);
+        }
+
+        internal (TKey[] Keys, BulkKeyIndex<TKey> Index) PrepareOwnedKeys()
+        {
+            if (OwnedCount == Request.Count)
+                return (Request.OrderedKeys, Request.Positions);
+
+            int prefix = OwnedCount - (OwnedTail?.Count ?? 0);
+            var owned = new TKey[OwnedCount];
+            Array.Copy(Request.OrderedKeys, owned, prefix);
+            if (OwnedTail is not null)
+                foreach (int position in OwnedTail)
+                    owned[prefix++] = Request.OrderedKeys[position];
+
+            var index = BulkKeyIndex<TKey>.FromDistinct(owned, Request.Positions.Comparer);
+            return (owned, index);
+        }
+    }
+
+    private struct BulkPublication(TKey key, TValue value, int ownedIndex)
+    {
+        internal int OwnedIndex { get; } = ownedIndex;
+        internal TKey Key { get; } = key;
+        internal TValue Value { get; } = value;
+        internal long Weight;
+        internal TimeSpan Duration;
+    }
+
+    // A loader may retain its input. Expose neither the backing array nor
+    // the dictionary with its comparer or a reference to the loading group.
+    private sealed class LoaderInput(TKey[] keys) : IReadOnlyCollection<TKey>, ICollection
+    {
+        // LINQ can pre-size a result dictionary from ICollection.Count.
+        // Never expose the input array through the collection's SyncRoot.
+        public int Count => keys.Length;
+        bool ICollection.IsSynchronized => false;
+        object ICollection.SyncRoot => this;
+
+        void ICollection.CopyTo(Array array, int index) => keys.CopyTo(array, index);
+
+        public IEnumerator<TKey> GetEnumerator() => ((IEnumerable<TKey>)keys).GetEnumerator();
+
+        IEnumerator IEnumerable.GetEnumerator() => GetEnumerator();
+    }
+
+    private sealed class BulkGroup(
+        TKey[] ownedKeys,
+        long epoch,
+        long mutationSequence,
+        object mutationLedgerToken,
+        BulkKeyIndex<TKey> index
+    )
+    {
+        internal TKey[] OwnedKeys { get; } = ownedKeys;
+        internal BulkKeyIndex<TKey> Positions { get; } = index;
+        internal IReadOnlyCollection<TKey> LoaderKeys { get; } = new LoaderInput(ownedKeys);
+        internal Entry[] Entries { get; } = new Entry[ownedKeys.Length];
+        internal long Epoch { get; } = epoch;
+        internal long MutationSequence { get; } = mutationSequence;
+        internal object MutationLedgerToken { get; } = mutationLedgerToken;
+
+        // Installed together with the owner before publication of the
+        // first placeholder. Only the backend writes until completion.
+        internal TValue[] Values = null!;
+        internal int OrderedPrefix;
+        internal List<BulkPublication>? Publications;
+        internal bool PromisesCompleted;
+        internal Flight Owner { get; set; } = null!;
+        internal Dictionary<int, TaskCompletionSource<TValue>>? Waiters;
     }
 }

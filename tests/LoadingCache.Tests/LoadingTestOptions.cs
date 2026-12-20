@@ -20,8 +20,7 @@ internal sealed class LoadingTestOptions
     {
         ArgumentNullException.ThrowIfNull(loader);
         var builder = CacheBuilder
-            .Create<TKey, TValue>()
-            .MaximumSize(MaximumSize)
+            .Create<TKey, TValue>(MaximumSize)
             .MaxConcurrentLoads(MaxConcurrentLoads)
             .TimeProvider(TimeProvider);
         if (ExpireAfterWrite is { } write)

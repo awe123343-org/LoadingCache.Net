@@ -8,11 +8,7 @@ public sealed class RuntimePolicyTests
     [Test]
     public async Task ConcurrentResizeWritesAndSnapshotsConverge()
     {
-        using var cache = CacheBuilder
-            .Create<int, int>()
-            .MaximumSize(32)
-            .MaxConcurrentLoads(4)
-            .Build();
+        using var cache = CacheBuilder.Create<int, int>(32).MaxConcurrentLoads(4).Build();
         var eviction = cache.Policy.Eviction!;
         var workers = new Task[4];
         for (int worker = 0; worker < workers.Length; worker++)
@@ -64,11 +60,7 @@ public sealed class RuntimePolicyTests
     [Test]
     public void SizeMaximumCanShrinkAndGrowWithoutKeepingTheOriginalCountCap()
     {
-        using var cache = CacheBuilder
-            .Create<int, int>()
-            .MaximumSize(4)
-            .MaxConcurrentLoads(4)
-            .Build();
+        using var cache = CacheBuilder.Create<int, int>(4).MaxConcurrentLoads(4).Build();
         for (int key = 0; key < 4; key++)
             cache.Put(key, key);
         var eviction = cache.Policy.Eviction!;
@@ -90,10 +82,7 @@ public sealed class RuntimePolicyTests
     public void WeightedMaximumPreservesTheIndependentZeroWeightCountBound()
     {
         using var cache = CacheBuilder
-            .Create<int, long>()
-            .MaximumWeight(20)
-            .MaximumResidentCount(3)
-            .Weigher((_, value) => value)
+            .CreateWeighted<int, long>(20, 3, (_, value) => value)
             .MaxConcurrentLoads(2)
             .Build();
         cache.Put(1, 10);
@@ -117,8 +106,7 @@ public sealed class RuntimePolicyTests
             TaskCreationOptions.RunContinuationsAsynchronously
         );
         await using var cache = CacheBuilder
-            .Create<int, int>()
-            .MaximumSize(4)
+            .Create<int, int>(4)
             .MaxConcurrentLoads(1)
             .BuildAsyncLoading((_, _) => completion.Task);
         Task<int> first = cache.GetAsync(1).AsTask();
@@ -135,8 +123,7 @@ public sealed class RuntimePolicyTests
     {
         var time = new FakeTimeProvider();
         using var cache = CacheBuilder
-            .Create<int, int>()
-            .MaximumSize(4)
+            .Create<int, int>(4)
             .MaxConcurrentLoads(1)
             .TimeProvider(time)
             .ExpireAfterAccess(TimeSpan.FromSeconds(10))
@@ -159,11 +146,7 @@ public sealed class RuntimePolicyTests
     [Test]
     public void OrderedSnapshotsAreBoundedAndDoNotExposeMutableCacheState()
     {
-        using var cache = CacheBuilder
-            .Create<int, int>()
-            .MaximumSize(8)
-            .MaxConcurrentLoads(1)
-            .Build();
+        using var cache = CacheBuilder.Create<int, int>(8).MaxConcurrentLoads(1).Build();
         for (int key = 0; key < 8; key++)
             cache.Put(key, key);
         var cold = cache.Policy.Eviction!.Coldest(8);
@@ -179,7 +162,7 @@ public sealed class RuntimePolicyTests
     [Test]
     public void InvalidLimitsAndSavedViewsAfterDisposalFail()
     {
-        var cache = CacheBuilder.Create<int, int>().MaximumSize(4).MaxConcurrentLoads(1).Build();
+        var cache = CacheBuilder.Create<int, int>(4).MaxConcurrentLoads(1).Build();
         var policy = cache.Policy;
         var eviction = policy.Eviction!;
         Action zero = () => eviction.SetMaximum(0);

@@ -42,7 +42,7 @@ public sealed class ReadRecordingStateTests
         policy
             .Snapshot(hottest: true, limit: 4)
             .Should()
-            .BeEquivalentTo([third.Entry, fourth.Entry]);
+            .BeEquivalentTo([third, fourth], options => options.ComparingByValue<PolicyEntry>());
     }
 
     [Test]
@@ -75,7 +75,10 @@ public sealed class ReadRecordingStateTests
         policy.GetReadBufferStatistics().Enqueued.Should().Be(2);
         policy.CleanUp();
         policy.GetReadBufferStatistics().Queued.Should().Be(0);
-        policy.Snapshot(hottest: true, limit: 4).Should().BeEquivalentTo([second.Entry]);
+        policy
+            .Snapshot(hottest: true, limit: 4)
+            .Should()
+            .BeEquivalentTo([second], options => options.ComparingByValue<PolicyEntry>());
     }
 
     private static void DrainWrites(WindowTinyLfuEnginePolicy policy, string drain)
@@ -109,6 +112,5 @@ public sealed class ReadRecordingStateTests
             enableColdStart: true
         );
 
-    private static WindowTinyLfuEnginePolicy.EngineEntryToken CreateToken(int value) =>
-        new(value, unchecked((uint)value * 0x9E3779B9u));
+    private static PolicyEntry CreateToken(int value) => new(unchecked((uint)value * 0x9E3779B9u));
 }

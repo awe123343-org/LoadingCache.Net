@@ -1,20 +1,20 @@
 # Public API and behaviour baseline
 
-The legacy static `LoadingCache.Create` entry point and `LoadingCacheOptions`
-were removed during the experimental API cleanup. Use
-`CacheBuilder.Create<TKey, TValue>().MaximumSize(...).BuildAsyncLoading(loader)`
-and its fluent configuration methods instead. This intentionally breaks source
-and binary compatibility with that legacy entry point; no compatibility shim is
-retained. The generic synchronous `LoadingCache<TKey, TValue>` remains supported.
+The 0.5 development line intentionally breaks source and binary compatibility.
+Start with the [migration guide](migration-0.5.md). Construct a bounded
+builder with `CacheBuilder.Create<TKey, TValue>(maximumSize)` or
+`CacheBuilder.CreateWeighted<TKey, TValue>(maximumWeight, maximumResidentCount, weigher)`.
+Use the four interfaces for cache references and `ICacheEntries<TKey, TValue>`
+for helpers that work with ready values. The implementation types are internal.
+The older non-generic factory and options from 0.1 remain removed.
 
-The release candidate's public surface is captured from the compiler-produced
-`net8.0` reference assemblies for both core and DI. The two reviewable files are
-`tools/LoadingCache.ApiBaseline/baselines/LoadingCache.api.txt` and
-`tools/LoadingCache.ApiBaseline/baselines/LoadingCache.Extensions.DependencyInjection.api.txt`.
-The initial snapshot and eleven negative controls passed on 2026-09-16; raw records
-are `artifacts/v1-acceptance-20260916/api-write-reviewed.json` and `api-self-test-reviewed.log`.
-A matching build and `check` are required after each API change; writing a snapshot
-is not itself approval of every API or completion of the release gate.
+For the 0.5 development line, both compiler-produced `net8.0` reference
+assemblies have a checked signature list in
+[`tools/LoadingCache.ApiBaseline/baselines`](../tools/LoadingCache.ApiBaseline/baselines/).
+The local Release build matched both files and passed the eleven mutation checks.
+See [validation](benchmarks/redesign-20261219/candidate/validation.md#packages-and-native-smoke) for the exact scope.
+A signature match checks that the implementation agrees with the proposed API.
+Release approval and behavioural qualification are separate decisions.
 
 ## Mechanical check
 
@@ -36,29 +36,21 @@ Internal/private implementation changes are outside the baseline. Any addition,
 removal or alteration fails exact comparison until reviewed; `write` is an
 explicit update command, never an automatic part of `check`.
 
-The tool reads already-built reference assemblies; first build the exact candidate
-and tool with the repository SDK. Pass the framework references used by that build
-and DI abstractions explicitly. The inspected core `obj/project.assets.json`
-resolves `Microsoft.NETCore.App.Ref/8.0.22`; the initial metadata import used that
-pack and DI abstractions 10.0.12's `net8.0` assembly. This is the compile-time
-reference surface, distinct from the separately tested runtime 8.0.31. Reading
-8.0.22 reference metadata does not execute or claim runtime testing on 8.0.22,
-nor justify silently changing a future build's resolved reference pack. On
-another machine or after a restore change, read that build's resolved assets
-and supply the corresponding paths; record their hashes with the check:
+Run `dotnet build LoadingCache.slnx -c Release` with the repository SDK.
+Use the “Verify public API baseline against resolved compile references”
+step in [CI](../.github/workflows/ci.yml) to run the mutation self-test and
+compare both reference assemblies. The step runs this query at the repository
+root to get the actual framework, DI, annotation and project references.
 
 ```sh
-dotnet build tools/LoadingCache.ApiBaseline/LoadingCache.ApiBaseline.csproj -c Release
-dotnet tools/LoadingCache.ApiBaseline/bin/Release/net10.0/LoadingCache.ApiBaseline.dll self-test \
-  --reference-directory "$HOME/.nuget/packages/microsoft.netcore.app.ref/8.0.22/ref/net8.0"
-dotnet tools/LoadingCache.ApiBaseline/bin/Release/net10.0/LoadingCache.ApiBaseline.dll check \
-  --reference-directory "$HOME/.nuget/packages/microsoft.netcore.app.ref/8.0.22/ref/net8.0" \
-  --reference "$HOME/.nuget/packages/microsoft.extensions.dependencyinjection.abstractions/10.0.12/lib/net8.0/Microsoft.Extensions.DependencyInjection.Abstractions.dll" \
-  --assembly src/LoadingCache/obj/Release/net8.0/ref/LoadingCache.dll \
-  --assembly src/LoadingCache.Extensions.DependencyInjection/obj/Release/net8.0/ref/LoadingCache.Extensions.DependencyInjection.dll \
-  --baseline-directory tools/LoadingCache.ApiBaseline/baselines \
-  --evidence artifacts/api-baseline/check.json
+dotnet msbuild src/LoadingCache.Extensions.DependencyInjection/LoadingCache.Extensions.DependencyInjection.csproj \
+  -t:ResolveReferences -p:Configuration=Release -getItem:ReferencePath
 ```
+
+The check uses the parent directories of those paths. The 0.5 run used
+`Microsoft.NETCore.App.Ref` 8.0.34, DI abstractions 10.0.16 and
+JetBrains.Annotations 2026.2.0. Use the references from the build under
+review. The reference pack alone says nothing about runtime coverage.
 
 For the initial reviewed snapshot, replace `check` with `write`, then run `check`.
 The self-test emits small real assemblies and confirms detection of nullable,

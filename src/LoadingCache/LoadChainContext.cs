@@ -10,44 +10,119 @@ internal static class LoadChainContext
         set => CurrentContext.Value = value;
     }
 
-    internal static bool Contains(object owner, object key) =>
-        Contains(owner, key, CurrentContext.Value);
+    internal static bool Contains<TKey, TValue>(CacheEngine<TKey, TValue> owner, TKey key)
+        where TKey : notnull
+        where TValue : notnull =>
+        CurrentContext.Value is { } parent && Contains(owner, key, parent);
 
-    internal static bool Contains(object owner, object key, Node? node)
+    internal static bool Contains<TKey, TValue>(
+        CacheEngine<TKey, TValue> owner,
+        TKey key,
+        Node? node
+    )
+        where TKey : notnull
+        where TValue : notnull
     {
         for (; node is not null; node = node.Parent)
         {
+            if (!ReferenceEquals(node.Owner, owner.LoadChainIdentity))
+                continue;
             if (
-                node.Owner.TryGetTarget(out object? candidate)
-                && ReferenceEquals(candidate, owner)
-                && ((ILoadingCacheKeyOwner)owner).KeysEqual(node.Key, key)
+                node is BulkNode<TKey> group
+                    ? group.Matches(owner.Comparer, key)
+                    : owner.Comparer.Equals(((SingleNode<TKey>)node).Key, key)
             )
-            {
                 return true;
-            }
         }
-
         return false;
     }
 
-    internal sealed class Node
+    // Both indexes use the owning cache's comparer. Check each ancestor once,
+    // without boxing every key or reacquiring its weak links per request key.
+    internal static bool Overlaps<TKey, TValue>(
+        CacheEngine<TKey, TValue> owner,
+        BulkKeyIndex<TKey> keys,
+        Node? node
+    )
+        where TKey : notnull
+        where TValue : notnull
     {
-        internal Node(WeakReference<object> owner, object key, Node? parent)
+        for (; node is not null; node = node.Parent)
         {
-            Owner = owner;
-            Key = key;
-            Parent = parent;
+            if (!ReferenceEquals(node.Owner, owner.LoadChainIdentity))
+                continue;
+
+            if (
+                node is BulkNode<TKey> group
+                    ? group.Overlaps(keys)
+                    : keys.ContainsKey(((SingleNode<TKey>)node).Key)
+            )
+                return true;
+        }
+        return false;
+    }
+
+    // Check the owner before casting a node. A parent may use another key type.
+    // A captured ExecutionContext retains the identity token and keys only.
+    internal abstract class Node(object owner, Node? parent)
+    {
+        internal object Owner { get; } = owner;
+        internal Node? Parent { get; } = parent;
+    }
+
+    internal sealed class SingleNode<TKey>(object owner, TKey key, Node? parent)
+        : Node(owner, parent)
+        where TKey : notnull
+    {
+        internal TKey Key { get; } = key;
+    }
+
+    // The active group owns the immutable index. ExecutionContext can outlive that
+    // group, so keep the keys but never root a user comparer (which can capture the
+    // cache), a loader, promises or prepared values through the index.
+    internal sealed class BulkNode<TKey>(
+        object owner,
+        TKey[] keys,
+        BulkKeyIndex<TKey> index,
+        Node? parent
+    ) : Node(owner, parent)
+        where TKey : notnull
+    {
+        private readonly WeakReference<BulkKeyIndex<TKey>> _index = new(index);
+
+        internal bool Overlaps(BulkKeyIndex<TKey> requested)
+        {
+            // The incoming request also owns an index. It can check the saved
+            // siblings even if a captured context outlived its group's index.
+            if (requested.Count < keys.Length && _index.TryGetTarget(out var active))
+            {
+                foreach (TKey key in requested.Keys)
+                    if (active.ContainsKey(key))
+                        return true;
+            }
+            else
+            {
+                foreach (var sibling in keys)
+                    if (requested.ContainsKey(sibling))
+                        return true;
+            }
+            return false;
         }
 
-        internal WeakReference<object> Owner { get; }
-
-        internal object Key { get; }
-
-        internal Node? Parent { get; }
+        internal bool Matches(IEqualityComparer<TKey> comparer, TKey key)
+        {
+            if (_index.TryGetTarget(out BulkKeyIndex<TKey>? active))
+            {
+                return active.ContainsKey(key);
+            }
+            foreach (TKey sibling in keys)
+            {
+                if (comparer.Equals(sibling, key))
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
     }
-}
-
-internal interface ILoadingCacheKeyOwner
-{
-    bool KeysEqual(object first, object second);
 }

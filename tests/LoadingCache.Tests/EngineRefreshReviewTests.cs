@@ -20,8 +20,7 @@ public sealed class EngineRefreshReviewTests
         );
         int calls = 0;
         await using IAsyncLoadingCache<int, int> cache = CacheBuilder
-            .Create<int, int>()
-            .MaximumSize(4)
+            .Create<int, int>(4)
             .MaxConcurrentLoads(1)
             .TimeProvider(clock)
             .ExpireAfter(new GatedReadExpiry(entered, resumeRead))
@@ -74,8 +73,7 @@ public sealed class EngineRefreshReviewTests
         );
         int calls = 0;
         await using IAsyncLoadingCache<int, int> cache = CacheBuilder
-            .Create<int, int>()
-            .MaximumSize(4)
+            .Create<int, int>(4)
             .MaxConcurrentLoads(2)
             .BuildAsyncLoading(
                 (_, _) => Interlocked.Increment(ref calls) == 1 ? Task.FromResult(1) : release.Task
@@ -95,7 +93,7 @@ public sealed class EngineRefreshReviewTests
                 cache.Invalidate(1).Should().BeTrue();
             }
 
-            cache.Set(1, 99);
+            cache.Put(1, 99);
             if (fail)
             {
                 release.TrySetException(new InvalidOperationException("retired refresh"));
@@ -141,8 +139,7 @@ public sealed class EngineRefreshReviewTests
         );
         int calls = 0;
         CacheBuilder<int, int> builder = CacheBuilder
-            .Create<int, int>()
-            .MaximumSize(4)
+            .Create<int, int>(4)
             .MaxConcurrentLoads(1)
             .TimeProvider(clock);
         if (variableExpiry)
@@ -164,14 +161,14 @@ public sealed class EngineRefreshReviewTests
             clock.Advance(TimeSpan.FromSeconds(2));
             if (variableExpiry)
             {
-                IVariableExpirationPolicy<int, int> policy = cache.Policy.VariableExpiration!;
+                IVariableExpirationPolicy<int> policy = cache.Policy.VariableExpiration!;
                 policy.AgeOf(1).Should().Be(TimeSpan.FromSeconds(2));
                 policy.GetExpiresAfter(1).Should().Be(TimeSpan.Zero);
                 policy.SetExpiresAfter(1, TimeSpan.FromDays(1)).Should().BeFalse();
             }
             else
             {
-                IFixedExpirationPolicy<int, int> policy = cache.Policy.ExpireAfterWrite!;
+                IFixedExpirationPolicy<int> policy = cache.Policy.ExpireAfterWrite!;
                 policy.AgeOf(1).Should().Be(TimeSpan.FromSeconds(2));
                 policy.GetExpiresAfter(1).Should().Be(TimeSpan.Zero);
             }
@@ -206,8 +203,7 @@ public sealed class EngineRefreshReviewTests
         );
         int calls = 0;
         CacheBuilder<int, int> builder = CacheBuilder
-            .Create<int, int>()
-            .MaximumSize(4)
+            .Create<int, int>(4)
             .MaxConcurrentLoads(1)
             .RefreshAfterWrite(TimeSpan.FromSeconds(1))
             .TimeProvider(clock);

@@ -263,7 +263,7 @@ public sealed class PublicationOwnershipTests
             await using var cache = new AsyncLoadingCache<int, string>(engine, static (_, _) =>
                 Task.FromResult("new")
             );
-            cache.Set(1, "old");
+            cache.Put(1, "old");
             cache.CleanUp();
             probe.Start();
             Task<string> refresh = cache.RefreshAsync(1).AsTask();
@@ -319,7 +319,7 @@ public sealed class PublicationOwnershipTests
             await using var cache = new AsyncLoadingCache<int, string>(engine, static (_, _) =>
                 Task.FromException<string>(new ControlledPublicationFailure())
             );
-            cache.Set(1, "old");
+            cache.Put(1, "old");
             cache.CleanUp();
             probe.Start();
             await ExpectFailure(cache.RefreshAsync(1).AsTask());

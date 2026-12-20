@@ -9,18 +9,15 @@ public sealed class LoadLimitOptionsTests
     [Test]
     public async Task AllBuilderPersonalitiesLoadWithoutAConcurrencyLimit()
     {
-        using ICache<int, int> manual = CacheBuilder.Create<int, int>().MaximumSize(1).Build();
+        using ICache<int, int> manual = CacheBuilder.Create<int, int>(1).Build();
         using ILoadingCache<int, int> loading = CacheBuilder
-            .Create<int, int>()
-            .MaximumSize(1)
+            .Create<int, int>(1)
             .BuildLoading(static key => key);
         await using IAsyncCache<int, int> asyncManual = CacheBuilder
-            .Create<int, int>()
-            .MaximumSize(1)
+            .Create<int, int>(1)
             .BuildAsync();
         await using IAsyncLoadingCache<int, int> asyncLoading = CacheBuilder
-            .Create<int, int>()
-            .MaximumSize(1)
+            .Create<int, int>(1)
             .BuildAsyncLoading(static (key, _) => Task.FromResult(key));
         manual.GetOrAdd(1, static key => key).Should().Be(1);
         loading.Get(2).Should().Be(2);
@@ -41,8 +38,8 @@ public sealed class LoadLimitOptionsTests
         var loader = new GatedLoader();
         await using IAsyncCache<int, int> cache = configuration switch
         {
-            0 => CacheBuilder.Create<int, int>().MaximumSize(1).BuildAsync(),
-            _ => CacheBuilder.Create<int, int>().MaximumSize(1).BuildAsyncLoading(loader.LoadAsync),
+            0 => CacheBuilder.Create<int, int>(1).BuildAsync(),
+            _ => CacheBuilder.Create<int, int>(1).BuildAsyncLoading(loader.LoadAsync),
         };
         using var cancellation = new CancellationTokenSource();
         var pending = new List<Task<int>>();
@@ -95,7 +92,7 @@ public sealed class LoadLimitOptionsTests
     public async Task ExplicitConcurrencyOrPendingLimitRejectsOnlyNewFlights(bool pendingOnly)
     {
         var loader = new GatedLoader();
-        CacheBuilder<int, int> builder = CacheBuilder.Create<int, int>().MaximumSize(4);
+        CacheBuilder<int, int> builder = CacheBuilder.Create<int, int>(4);
         if (pendingOnly)
         {
             builder.MaxPendingLoadKeys(1);
@@ -108,7 +105,7 @@ public sealed class LoadLimitOptionsTests
         await using IAsyncLoadingCache<int, int> cache = builder.BuildAsyncLoading(
             loader.LoadAsync
         );
-        cache.Set(99, 99);
+        cache.Put(99, 99);
         var pending = new List<Task<int>>();
         Task<int>? rejectedOperation = null;
         try
@@ -149,7 +146,7 @@ public sealed class LoadLimitOptionsTests
     [Arguments(-1)]
     public void ExplicitNonPositiveBuilderConcurrencyLimitRemainsInvalid(int maximum)
     {
-        Action configure = () => CacheBuilder.Create<int, int>().MaxConcurrentLoads(maximum);
+        Action configure = () => CacheBuilder.Create<int, int>(4).MaxConcurrentLoads(maximum);
         configure.Should().ThrowExactly<ArgumentOutOfRangeException>();
     }
 

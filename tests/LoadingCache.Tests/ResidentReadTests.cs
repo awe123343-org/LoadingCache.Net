@@ -19,6 +19,19 @@ public sealed class ResidentReadTests
     public Task ReferenceReadDoesNotWaitForResidentPublicationLock() =>
         VerifyReadDuringResidentPublication("first", "second");
 
+    [Test]
+    public async Task PrimitiveAndEnumReadsPreserveEachStorageWidthDuringReplacement()
+    {
+        await VerifyReadDuringResidentPublication(false, true);
+        await VerifyReadDuringResidentPublication('A', '\uffff');
+        await VerifyReadDuringResidentPublication(uint.MinValue, uint.MaxValue);
+        await VerifyReadDuringResidentPublication(ulong.MinValue, ulong.MaxValue);
+        await VerifyReadDuringResidentPublication(float.MinValue, float.MaxValue);
+        await VerifyReadDuringResidentPublication(double.MinValue, double.MaxValue);
+        await VerifyReadDuringResidentPublication(nint.MinValue, nint.MaxValue);
+        await VerifyReadDuringResidentPublication(DayOfWeek.Monday, DayOfWeek.Saturday);
+    }
+
     private static async Task VerifyReadDuringResidentPublication<TValue>(
         TValue first,
         TValue second
@@ -27,8 +40,7 @@ public sealed class ResidentReadTests
     {
         await using var publicationGate = new BlockingTestHook(Watchdog);
         CacheEngine<int, TValue> engine = CacheBuilder
-            .Create<int, TValue>()
-            .MaximumSize(8)
+            .Create<int, TValue>(8)
             .MaxConcurrentLoads(2)
             .RecordStatistics()
             .CreateEngine(
@@ -57,6 +69,12 @@ public sealed class ResidentReadTests
             await publicationGate.Entered.WaitAsync(Watchdog);
             reader = Task.Run(() =>
             {
+                cache.Policy.TryGetQuietly(1, out TValue? quiet).Should().BeTrue();
+                quiet.Should().Be(first);
+                var copy = new KeyValuePair<int, TValue>[1];
+                cache.AsDictionary().CopyTo(copy, 0);
+                copy[0].Key.Should().Be(1);
+                copy[0].Value.Should().Be(first);
                 cache.TryGet(1, out TValue? value).Should().BeTrue();
                 return value!;
             });
@@ -71,6 +89,8 @@ public sealed class ResidentReadTests
         publicationGate.TimedOut.Should().BeFalse();
         cache.TryGet(1, out TValue? current).Should().BeTrue();
         current.Should().Be(second);
+        cache.Policy.TryGetQuietly(1, out TValue? updated).Should().BeTrue();
+        updated.Should().Be(second);
         cache.Statistics.Hits.Should().Be(2);
         cache.Invalidate(1).Should().BeTrue();
         cache.TryGet(1, out _).Should().BeFalse();
@@ -87,14 +107,15 @@ public sealed class ResidentReadTests
     {
         var clock = new RejectReadTimeProvider();
         await using IAsyncLoadingCache<string, string> cache = CacheBuilder
-            .Create<string, string>()
-            .MaximumSize(8)
+            .Create<string, string>(8)
             .MaxConcurrentLoads(2)
             .Comparer(StringComparer.OrdinalIgnoreCase)
             .TimeProvider(clock)
             .BuildAsyncLoading((_, _) => Task.FromResult("unexpected load"));
-        cache.Set("Canonical", "resident");
+        cache.Put("Canonical", "resident");
         clock.RejectTimestamps = true;
+        cache.Policy.TryGetQuietly("canonical", out string? quiet).Should().BeTrue();
+        quiet.Should().Be("resident");
         cache.TryGet("canonical", out string? value).Should().BeTrue();
         value.Should().Be("resident");
         (await cache.GetAsync("CANONICAL")).Should().Be("resident");
@@ -109,8 +130,7 @@ public sealed class ResidentReadTests
     {
         var clock = new RejectReadTimeProvider();
         using ICache<int, LargeValue> cache = CacheBuilder
-            .Create<int, LargeValue>()
-            .MaximumSize(8)
+            .Create<int, LargeValue>(8)
             .MaxConcurrentLoads(2)
             .TimeProvider(clock)
             .Build();
@@ -149,8 +169,7 @@ public sealed class ResidentReadTests
         where TValue : notnull
     {
         using ICache<int, TValue> cache = CacheBuilder
-            .Create<int, TValue>()
-            .MaximumSize(8)
+            .Create<int, TValue>(8)
             .MaxConcurrentLoads(2)
             .Build();
         await VerifyConcurrentReplacement(cache, createValue, isConsistent);
@@ -190,6 +209,13 @@ public sealed class ResidentReadTests
                                     "A resident publication was torn or lost."
                                 );
                             }
+                            if ((iteration & 63) == 0)
+                            {
+                                var copy = new KeyValuePair<int, TValue>[1];
+                                cache.AsDictionary().CopyTo(copy, 0);
+                                copy[0].Key.Should().Be(1);
+                                isConsistent(copy[0].Value).Should().BeTrue();
+                            }
                         }
                     })
                 ),
@@ -205,8 +231,7 @@ public sealed class ResidentReadTests
     {
         var clock = new FakeTimeProvider();
         using ICache<int, int> cache = CacheBuilder
-            .Create<int, int>()
-            .MaximumSize(8)
+            .Create<int, int>(8)
             .MaxConcurrentLoads(2)
             .TimeProvider(clock)
             .ExpireAfterAccess(TimeSpan.FromSeconds(10))

@@ -19,36 +19,48 @@ internal enum PolicyQueue : byte
 /// An identity-bearing node owned by one policy instance.
 /// </summary>
 /// <typeparam name="T">The value type held by the node.</typeparam>
-internal sealed class PolicyNode<T>
+internal abstract class PolicyNode<T>
     where T : notnull
 {
-    internal PolicyNode(T value, long weight, uint hash)
+    // A resident entry is its first policy node. A new node is required if
+    // that entry is admitted again after a detach, since an in-flight victim
+    // batch can still hold the earlier node.
+    internal sealed class Standalone : PolicyNode<T>
     {
-        if (value is null)
+        internal Standalone(T value, long weight, uint hash)
+            : base(weight, hash)
         {
-            throw new ArgumentNullException(nameof(value));
+            ArgumentNullException.ThrowIfNull(value);
+            Value = value;
         }
 
-        if (weight < 0)
-        {
-            throw new ArgumentOutOfRangeException(
-                nameof(weight),
-                weight,
-                "A policy weight cannot be negative."
-            );
-        }
+        internal override T Value { get; }
+    }
 
-        Value = value;
-        Weight = weight;
+    private protected PolicyNode(long weight, uint hash)
+    {
+        SetWeight(weight);
         Hash = hash;
         IsAlive = true;
     }
 
-    internal T Value { get; }
+    internal abstract T Value { get; }
 
-    internal long Weight { get; private set; }
+    // Unit-weight nodes need no weight metadata. A weighted publication
+    // can be ahead of its replay, so those two weights are independent.
+    internal long Weight => _weights?.Applied ?? 1;
 
-    internal uint Hash { get; }
+    private protected long PublishedWeight
+    {
+        get => _weights?.Published ?? 1;
+        set
+        {
+            if (value != 1 || _weights is not null)
+                (_weights ??= new WeightState()).Published = value;
+        }
+    }
+
+    internal uint Hash { get; private protected set; }
 
     internal bool IsAlive { get; private set; }
 
@@ -58,29 +70,55 @@ internal sealed class PolicyNode<T>
 
     internal PolicyNode<T>? Next { get; set; }
 
-    internal PolicyNode<T>? PositivePrevious { get; set; }
+    // A candidate never belongs to the eligibility list. The single
+    // policy owner unlinks it from one list before joining the other.
+    internal PolicyNode<T>? SelectionPrevious { get; set; }
 
-    internal PolicyNode<T>? PositiveNext { get; set; }
-
-    internal PolicyNode<T>? EligiblePrevious { get; set; }
-
-    internal PolicyNode<T>? EligibleNext { get; set; }
-
-    internal PolicyNode<T>? EligiblePositivePrevious { get; set; }
-
-    internal PolicyNode<T>? EligiblePositiveNext { get; set; }
+    internal PolicyNode<T>? SelectionNext { get; set; }
 
     internal bool IsCandidate { get; set; }
 
-    internal PolicyNode<T>? CandidatePrevious { get; set; }
-
-    internal PolicyNode<T>? CandidateNext { get; set; }
-
     internal long OwnerId { get; private set; }
 
-    internal long AppliedPolicyWriteSequence { get; set; }
+    // Only weighted policies need independent orders that skip zero weights.
+    // Weight changes can cross zero repeatedly during one node's lifetime.
+    private sealed class WeightState
+    {
+        internal long Applied = 1;
+        internal long Published = 1;
+        internal PolicyNode<T>? Previous;
+        internal PolicyNode<T>? Next;
+        internal PolicyNode<T>? EligiblePrevious;
+        internal PolicyNode<T>? EligibleNext;
+    }
 
-    internal void Claim(long ownerId)
+    private WeightState? _weights;
+
+    internal PolicyNode<T>? PositivePrevious
+    {
+        get => _weights?.Previous;
+        set => _weights!.Previous = value;
+    }
+
+    internal PolicyNode<T>? PositiveNext
+    {
+        get => _weights?.Next;
+        set => _weights!.Next = value;
+    }
+
+    internal PolicyNode<T>? EligiblePositivePrevious
+    {
+        get => _weights?.EligiblePrevious;
+        set => _weights!.EligiblePrevious = value;
+    }
+
+    internal PolicyNode<T>? EligiblePositiveNext
+    {
+        get => _weights?.EligibleNext;
+        set => _weights!.EligibleNext = value;
+    }
+
+    internal void Claim(long ownerId, bool unitWeight)
     {
         if (ownerId == 0)
         {
@@ -92,6 +130,8 @@ internal sealed class PolicyNode<T>
             throw new InvalidOperationException("A policy node can only be added once.");
         }
 
+        if (!unitWeight)
+            _weights ??= new WeightState();
         OwnerId = ownerId;
     }
 
@@ -106,23 +146,27 @@ internal sealed class PolicyNode<T>
             );
         }
 
-        Weight = weight;
+        if (weight != 1 || _weights is not null)
+            (_weights ??= new WeightState()).Applied = weight;
     }
 
     internal void Retire()
     {
+        // Retired nodes can still participate in removal notifications or
+        // weight accounting. Release neighbours but retain the final weights.
+        if (_weights is { } weights)
+        {
+            weights.Previous = null;
+            weights.Next = null;
+            weights.EligiblePrevious = null;
+            weights.EligibleNext = null;
+        }
         IsAlive = false;
         IsCandidate = false;
         Queue = PolicyQueue.None;
         Previous = null;
         Next = null;
-        PositivePrevious = null;
-        PositiveNext = null;
-        EligiblePrevious = null;
-        EligibleNext = null;
-        EligiblePositivePrevious = null;
-        EligiblePositiveNext = null;
-        CandidatePrevious = null;
-        CandidateNext = null;
+        SelectionPrevious = null;
+        SelectionNext = null;
     }
 }

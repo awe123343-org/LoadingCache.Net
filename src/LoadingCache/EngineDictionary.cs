@@ -14,11 +14,15 @@ internal sealed partial class CacheEngine<TKey, TValue>
     internal KeyValuePair<TKey, TValue>[] DictionarySnapshot()
     {
         ThrowIfDisposed();
-        lock (_gate)
+        using (EnterExclusive())
         {
             ThrowIfDisposedLocked();
-            var snapshot = new List<KeyValuePair<TKey, TValue>>(_entries.Count);
-            foreach (Entry entry in _entries.Values)
+            if (_useAtomicResidentReads && ReferenceEquals(_timeProvider, TimeProvider.System))
+                return _entries.SnapshotAtomicResidents(_epoch);
+
+            var entries = _entries.Snapshot();
+            var snapshot = new List<KeyValuePair<TKey, TValue>>(entries.Length);
+            foreach (Entry entry in entries)
             {
                 lock (entry.Sync)
                 {
@@ -42,11 +46,31 @@ internal sealed partial class CacheEngine<TKey, TValue>
     internal int DictionaryCount()
     {
         ThrowIfDisposed();
-        lock (_gate)
+        using (EnterExclusive())
         {
             ThrowIfDisposedLocked();
+            if (!_weakKeys && !_weakValues)
+            {
+                if (_expirationWheel is null)
+                    return _entries.ResidentCount;
+
+                // A published refresh can still roll back its timestamps until
+                // the flight retires. Pending and detached mappings also need
+                // the exact per-entry checks below.
+                if (
+                    _expiry is null
+                    && (
+                        ReferenceEquals(_timeProvider, TimeProvider.System)
+                        || _testHooks?.MonotonicCountClock == true
+                    )
+                    && ReservationCountLocked == 0
+                    && _entries.Count == _entries.ResidentCount
+                )
+                    return CountFixedResidentsLocked();
+            }
+
             int count = 0;
-            foreach (Entry entry in _entries.Values)
+            foreach (Entry entry in _entries.Snapshot())
             {
                 lock (entry.Sync)
                 {
@@ -65,6 +89,41 @@ internal sealed partial class CacheEngine<TKey, TValue>
         }
     }
 
+    // Lower bounds under the engine gate. Later publications start no earlier
+    // than this scan. Removals and forward-only touches can only raise a minimum.
+    // Test the current durations every time, including after a policy change.
+    private long _oldestDictionaryWrite;
+    private long _oldestDictionaryAccess;
+
+    private int CountFixedResidentsLocked()
+    {
+        long now = _timeProvider.GetTimestamp();
+        if (!IsFixedExpired(_oldestDictionaryWrite, _oldestDictionaryAccess, now))
+            return _entries.ResidentCount;
+
+        int count = 0;
+        long oldestWrite = now;
+        long oldestAccess = now;
+        foreach (Entry entry in _entries.Entries)
+        {
+            var timed = (TimedEntry)entry;
+            long write = timed.WriteTimestamp;
+            long access = Volatile.Read(ref timed.AccessTimestamp);
+            if (!IsFixedExpired(write, access, now))
+                count++;
+
+            // Include physically retained expired entries. An extension of
+            // the duration can make them visible to the dictionary again.
+            if (unchecked(write - oldestWrite) < 0)
+                oldestWrite = write;
+            if (unchecked(access - oldestAccess) < 0)
+                oldestAccess = access;
+        }
+        _oldestDictionaryWrite = oldestWrite;
+        _oldestDictionaryAccess = oldestAccess;
+        return count;
+    }
+
     internal void DictionarySet(TKey key, TValue value)
     {
         Put(key, value);
@@ -75,217 +134,75 @@ internal sealed partial class CacheEngine<TKey, TValue>
         ValidateDictionaryArguments(key, value);
         ThrowIfDisposed();
         using SynchronousEvictionScope evictionScope = BeginSynchronousEvictionScope();
-
-        try
+        uint hash = _entries.Hash(key);
+        using (EnterKey(hash))
         {
-            lock (_gate)
-            {
-                ThrowIfDisposedLocked();
-                if (_entries.TryGetValue(key, out Entry? current))
-                {
-                    if (!Volatile.Read(ref current.IsReady))
-                    {
-                        return false;
-                    }
-
-                    bool collected;
-                    lock (current.Sync)
-                    {
-                        if (!Volatile.Read(ref current.IsReady))
-                        {
-                            return false;
-                        }
-
-                        collected =
-                            (_weakKeys && !current.TryGetKey(out _))
-                            || (_weakValues && !current.TryGetValue(out _));
-                        if (
-                            !collected
-                            && (
-                                (
-                                    current.RefreshFlight is not null
-                                    && IsCurrentRefreshFlightLocked(current, current.RefreshFlight)
-                                ) || !IsExpired(current, _timeProvider.GetTimestamp())
-                            )
-                        )
-                        {
-                            return false;
-                        }
-                    }
-
-                    RemoveCurrentEntryLocked(
-                        current,
-                        collected ? RemovalCause.Collected : RemovalCause.Expired
-                    );
-                }
-            }
-
-            long weight = ComputeWeight(key, value);
-            TimeSpan duration = ComputeCreateDuration(key, value);
-            lock (_gate)
-            {
-                ThrowIfDisposedLocked();
-                if (_entries.TryGetValue(key, out Entry? current))
-                {
-                    if (!Volatile.Read(ref current.IsReady))
-                    {
-                        return false;
-                    }
-
-                    bool collected;
-                    lock (current.Sync)
-                    {
-                        if (!Volatile.Read(ref current.IsReady))
-                        {
-                            return false;
-                        }
-
-                        collected =
-                            (_weakKeys && !current.TryGetKey(out _))
-                            || (_weakValues && !current.TryGetValue(out _));
-                        if (
-                            !collected
-                            && (
-                                (
-                                    current.RefreshFlight is not null
-                                    && IsCurrentRefreshFlightLocked(current, current.RefreshFlight)
-                                ) || !IsExpired(current, _timeProvider.GetTimestamp())
-                            )
-                        )
-                        {
-                            return false;
-                        }
-                    }
-
-                    RemoveCurrentEntryLocked(
-                        current,
-                        collected ? RemovalCause.Collected : RemovalCause.Expired
-                    );
-                }
-
-                PublishDictionaryEntryLocked(key, value, weight, duration);
-            }
-            RequestExpirationTimer();
-            return true;
+            ThrowIfDisposedLocked();
+            if (!IsVacantLocked(key, hash))
+                return false;
         }
-        finally
+
+        long weight = ComputeWeight(key, value);
+        TimeSpan duration = ComputeCreateDuration(key, value);
+        using (EnterKey(hash, 1))
         {
-            evictionScope.Dispatch();
+            ThrowIfDisposedLocked();
+            if (!IsVacantLocked(key, hash))
+                return false;
+            PublishDictionaryEntryLocked(key, hash, value, weight, duration, null);
+        }
+        evictionScope.Dispatch();
+        RequestExpirationTimer();
+        return true;
+    }
+
+    // A pending load and an active refresh both exclude TryAdd. The
+    // weigher and expiry callback run between two checks of this key.
+    private bool IsVacantLocked(TKey key, uint hash)
+    {
+        if (!_entries.TryGetValue(key, hash, out Entry? current))
+            return true;
+        lock (current.Sync)
+        {
+            if (!current.IsReady)
+                return false;
+            bool collected =
+                (_weakKeys && !current.TryGetKey(out _))
+                || (_weakValues && !current.TryGetValue(out _));
+            if (
+                !collected
+                && (
+                    (
+                        current.RefreshFlight is { } refresh
+                        && IsCurrentRefreshFlightLocked(current, refresh)
+                    ) || !IsExpired(current, _timeProvider.GetTimestamp())
+                )
+            )
+                return false;
+            RemoveCurrentEntryLocked(
+                current,
+                collected ? RemovalCause.Collected : RemovalCause.Expired
+            );
+            return true;
         }
     }
 
     internal bool DictionaryTryUpdate(TKey key, TValue value, TValue comparisonValue)
     {
         ValidateDictionaryArguments(key, value);
-        if (comparisonValue is null)
-        {
-            throw new ArgumentNullException(nameof(comparisonValue));
-        }
+        ArgumentNullException.ThrowIfNull(comparisonValue);
 
-        ThrowIfDisposed();
         using SynchronousEvictionScope evictionScope = BeginSynchronousEvictionScope();
+        MutationSnapshot snapshot = CaptureMutationSnapshot(key);
+        if (
+            snapshot.State != DictionaryTransformState.Present
+            || !DictionaryValuesEqual(snapshot.Value!, comparisonValue)
+        )
+            return false;
 
-        try
-        {
-            Entry? expectedEntry;
-            long expectedRevision;
-            long expectedVariableRevision;
-            TValue expectedValue;
-            TimeSpan currentDuration;
-            lock (_gate)
-            {
-                ThrowIfDisposedLocked();
-                if (
-                    !_entries.TryGetValue(key, out expectedEntry)
-                    || !Volatile.Read(ref expectedEntry.IsReady)
-                )
-                {
-                    return false;
-                }
-
-                lock (expectedEntry.Sync)
-                {
-                    if (!Volatile.Read(ref expectedEntry.IsReady))
-                    {
-                        return false;
-                    }
-
-                    if (IsExpired(expectedEntry, _timeProvider.GetTimestamp()))
-                    {
-                        if (
-                            expectedEntry.RefreshFlight is null
-                            || !IsCurrentRefreshFlightLocked(
-                                expectedEntry,
-                                expectedEntry.RefreshFlight
-                            )
-                        )
-                        {
-                            RemoveCurrentEntryLocked(expectedEntry, RemovalCause.Expired);
-                        }
-
-                        return false;
-                    }
-
-                    expectedRevision = expectedEntry.PublicationRevision;
-                    expectedVariableRevision = expectedEntry.VariableRevision;
-                    if (!expectedEntry.TryGetValue(out TValue? liveValue))
-                    {
-                        RemoveCurrentEntryLocked(expectedEntry, collected: true);
-                        return false;
-                    }
-                    expectedValue = liveValue!;
-                    currentDuration = _expiry is null
-                        ? TimeSpan.MaxValue
-                        : GetRemainingDuration(
-                            expectedEntry,
-                            _timeProvider.GetTimestamp(),
-                            ExpirationKind.Variable
-                        );
-                }
-            }
-
-            if (!DictionaryValuesEqual(expectedValue, comparisonValue))
-            {
-                return false;
-            }
-
-            long weight = ComputeWeight(key, value);
-            TimeSpan duration = ComputeUpdateDuration(key, value, currentDuration);
-            lock (_gate)
-            {
-                ThrowIfDisposedLocked();
-                if (
-                    !_entries.TryGetValue(key, out Entry? current)
-                    || !ReferenceEquals(current, expectedEntry)
-                )
-                {
-                    return false;
-                }
-
-                lock (current.Sync)
-                {
-                    if (
-                        current.Epoch != _epoch
-                        || current.PublicationRevision != expectedRevision
-                        || current.VariableRevision != expectedVariableRevision
-                        || !Volatile.Read(ref current.IsReady)
-                        || IsExpired(current, _timeProvider.GetTimestamp())
-                    )
-                    {
-                        return false;
-                    }
-                    _testHooks?.BeforeEntryMutationCommit?.Invoke(current.Sync);
-                    PublishDictionaryEntryLocked(key, value, weight, duration);
-                }
-            }
-
-            RequestExpirationTimer();
-            return true;
-        }
-        finally
-        {
-            evictionScope.Dispatch();
-        }
+        long weight = ComputeWeight(key, value);
+        TimeSpan duration = ComputeUpdateDuration(key, value, snapshot.Duration);
+        return TryApplyMutation(key, snapshot, CacheMutation.Set(value), weight, duration);
     }
 
     internal bool DictionaryTryRemove(TKey key, [MaybeNullWhen(false)] out TValue value)
@@ -294,15 +211,16 @@ internal sealed partial class CacheEngine<TKey, TValue>
         ThrowIfDisposed();
         using SynchronousEvictionScope evictionScope = BeginSynchronousEvictionScope();
 
+        uint hash = _entries.Hash(key);
         try
         {
-            lock (_gate)
+            using (EnterKey(hash, 1))
             {
                 ThrowIfDisposedLocked();
-                MarkDictionaryTransformMutation(key);
+                MarkDictionaryTransformMutation(key, hash);
                 RecordBulkMutationLocked(key);
                 if (
-                    !_entries.TryGetValue(key, out Entry? current)
+                    !_entries.TryGetValue(key, hash, out Entry? current)
                     || !Volatile.Read(ref current.IsReady)
                 )
                 {
@@ -352,18 +270,19 @@ internal sealed partial class CacheEngine<TKey, TValue>
         ThrowIfDisposed();
         using SynchronousEvictionScope evictionScope = BeginSynchronousEvictionScope();
 
+        uint hash = _entries.Hash(key);
         try
         {
             Entry? expectedEntry;
             long expectedRevision;
             TValue expectedValue;
-            lock (_gate)
+            using (EnterKey(hash, 1))
             {
                 ThrowIfDisposedLocked();
-                MarkDictionaryTransformMutation(key);
+                MarkDictionaryTransformMutation(key, hash);
                 RecordBulkMutationLocked(key);
                 if (
-                    !_entries.TryGetValue(key, out expectedEntry)
+                    !_entries.TryGetValue(key, hash, out expectedEntry)
                     || !Volatile.Read(ref expectedEntry.IsReady)
                 )
                 {
@@ -409,11 +328,11 @@ internal sealed partial class CacheEngine<TKey, TValue>
                 return false;
             }
 
-            lock (_gate)
+            using (EnterKey(hash, 1))
             {
                 ThrowIfDisposedLocked();
                 if (
-                    !_entries.TryGetValue(key, out Entry? current)
+                    !_entries.TryGetValue(key, hash, out Entry? current)
                     || !ReferenceEquals(current, expectedEntry)
                 )
                 {
@@ -462,43 +381,16 @@ internal sealed partial class CacheEngine<TKey, TValue>
 
     private void PublishDictionaryEntryLocked(
         TKey key,
+        uint hash,
         TValue value,
         long weight,
-        TimeSpan variableDuration
+        TimeSpan variableDuration,
+        Entry? existing
     )
     {
-        MarkDictionaryTransformMutation(key);
+        MarkDictionaryTransformMutation(key, hash);
         RecordBulkMutationLocked(key);
-        Entry entry = Entry.Ready(
-            key,
-            _epoch,
-            ++_nextGeneration,
-            value,
-            _timeProvider.GetTimestamp(),
-            weight,
-            variableDuration,
-            _weakKeys,
-            _weakValues,
-            createWriteSnapshot: _useFixedWriteSnapshots
-        );
-        entry.PolicyToken = new WindowTinyLfuEnginePolicy.EngineEntryToken(
-            entry,
-            GetPolicyHash(key)
-        );
-        lock (entry.Sync)
-        {
-            entry.PublicationPending = true;
-            ReplaceCurrentLocked(key, entry);
-            _testHooks?.BeforeEntryPublicationCommit?.Invoke(entry.Sync);
-            PublishPolicyWriteLocked(entry.PolicyToken, entry.Weight);
-            if (_expirationWheel is not null)
-            {
-                ulong normalizedNow = GetExpirationNowLocked();
-                AdvanceExpirationLocked(normalizedNow);
-                ScheduleExpirationNodeLocked(entry, normalizedNow);
-            }
-            entry.PublicationPending = false;
-        }
+        PublishNewEntryLocked(key, hash, value, weight, variableDuration, existing);
     }
 
     private static void ValidateDictionaryArguments(TKey key, TValue value)

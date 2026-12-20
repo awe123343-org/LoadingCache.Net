@@ -11,8 +11,7 @@ public sealed class StatisticsIntegrationTests
     {
         int calls = 0;
         using ILoadingCache<int, string> cache = CacheBuilder
-            .Create<int, string>()
-            .MaximumSize(4)
+            .Create<int, string>(4)
             .MaxConcurrentLoads(4)
             .RecordStatistics()
             .BuildLoading(key =>
@@ -36,8 +35,7 @@ public sealed class StatisticsIntegrationTests
     public void RemovalStatisticsIncludeCapacityAndClearCauses()
     {
         using ICache<int, string> cache = CacheBuilder
-            .Create<int, string>()
-            .MaximumSize(1)
+            .Create<int, string>(1)
             .MaxConcurrentLoads(4)
             .RecordStatistics()
             .Build();
@@ -58,8 +56,7 @@ public sealed class StatisticsIntegrationTests
         int calls = 0;
         var time = new FakeTimeProvider(DateTimeOffset.UnixEpoch);
         await using IAsyncLoadingCache<int, string> cache = CacheBuilder
-            .Create<int, string>()
-            .MaximumSize(4)
+            .Create<int, string>(4)
             .MaxConcurrentLoads(4)
             .RefreshAfterWrite(TimeSpan.FromSeconds(1))
             .TimeProvider(time)
@@ -85,8 +82,7 @@ public sealed class StatisticsIntegrationTests
     {
         int calls = 0;
         await using IAsyncLoadingCache<int, string> cache = CacheBuilder
-            .Create<int, string>()
-            .MaximumSize(4)
+            .Create<int, string>(4)
             .MaxConcurrentLoads(1)
             .LoadTimeout(TimeSpan.FromSeconds(1))
             .TimeProvider(new ImmediateTimeoutProvider())
@@ -120,8 +116,7 @@ public sealed class StatisticsIntegrationTests
             TaskCreationOptions.RunContinuationsAsynchronously
         );
         await using IAsyncLoadingCache<int, string> cache = CacheBuilder
-            .Create<int, string>()
-            .MaximumSize(4)
+            .Create<int, string>(4)
             .MaxConcurrentLoads(2)
             .RecordStatistics()
             .BuildAsyncLoading(

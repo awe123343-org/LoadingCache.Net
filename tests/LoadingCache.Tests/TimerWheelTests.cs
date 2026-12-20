@@ -426,6 +426,83 @@ public sealed class TimerWheelTests
     }
 
     [Test]
+    public void DelayMatchesAFullBucketScanAcrossEveryRotationAndRelink()
+    {
+        var random = new Random(0x51CA);
+        TimerWheel<int> wheel = new(63);
+        IdentityTimerNode<int>[] nodes =
+        [
+            .. Enumerable.Range(0, 100).Select(i => new IdentityTimerNode<int>(i)),
+        ];
+        ulong[] spans = [1, 64, 4_096, 131_072, 524_288];
+        int[] widths = [64, 64, 32, 4, 1];
+        for (int step = 0; step < 4096; step++)
+        {
+            IdentityTimerNode<int> selected = nodes[random.Next(nodes.Length)];
+            ulong span = spans[random.Next(spans.Length)];
+            ulong deadline = wheel.CurrentTime + (ulong)random.Next(65) * span;
+            if (!selected.IsScheduled)
+                wheel.Schedule(selected, deadline);
+            else if (step % 3 == 0)
+                wheel.Deschedule(selected).Should().BeTrue();
+            else
+                wheel.Reschedule(selected, deadline).Should().BeTrue();
+
+            if (step % 8 == 0)
+            {
+                Drain(wheel, wheel.CurrentTime + (ulong)random.Next(1, 16384), 3);
+                wheel.AssertInvariants();
+            }
+            ulong minimum = ulong.MaxValue;
+            foreach (IdentityTimerNode<int> node in nodes)
+            {
+                if (!node.IsScheduled)
+                    continue;
+                int index = node.BucketId;
+                int level = 0;
+                while (index >= widths[level])
+                    index -= widths[level++];
+                ulong tick = spans[level];
+                ulong width = (ulong)widths[level];
+                ulong current = wheel.CurrentTime / tick % width;
+                ulong distance = ((ulong)index + width - current) % width;
+                ulong delay =
+                    distance == 0 && level != 0
+                        ? tick - wheel.CurrentTime % tick
+                        : distance * tick - wheel.CurrentTime % tick;
+                minimum = Math.Min(minimum, delay);
+            }
+            wheel.GetNextDelay().Should().Be(minimum, "at mutation {0}", step);
+        }
+        wheel.RetireAll();
+        wheel.AssertInvariants();
+        wheel.GetNextDelay().Should().Be(ulong.MaxValue);
+    }
+
+    [Test]
+    public void EmptyPendingAndRetainedBatchesKeepIndependentMembership()
+    {
+        TimerWheel<int> wheel = new();
+        var first = new IdentityTimerNode<int>(1);
+        var second = new IdentityTimerNode<int>(2);
+        wheel.Schedule(first, 1);
+        wheel.Schedule(second, 1);
+        var deferred = wheel.Advance(1, 0);
+        deferred.HasPending.Should().BeTrue();
+        deferred.DueNodes.Should().BeEmpty();
+        wheel.GetNextDelay().Should().Be(0);
+        var earlier = wheel.Advance(1, 1);
+        earlier.HasPending.Should().BeTrue();
+        var later = wheel.Advance(1, 2);
+        later.HasPending.Should().BeFalse();
+        later.DueNodes.Should().ContainSingle().Which.Should().BeSameAs(second);
+        earlier.DueNodes.Should().ContainSingle().Which.Should().BeSameAs(first);
+        deferred.DueNodes.Should().BeEmpty();
+        wheel.GetNextDelay().Should().Be(ulong.MaxValue);
+        wheel.AssertInvariants();
+    }
+
+    [Test]
     public void FixedSeedOracleFindsEveryDueNodeAfterRepeatedAdvances()
     {
         Random random = new(0x5EED);

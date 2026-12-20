@@ -1,6 +1,7 @@
 using FluentAssertions;
 using FluentAssertions.Execution;
 using JetBrains.Annotations;
+using LoadingCache.Maintenance;
 using Microsoft.Extensions.Time.Testing;
 
 namespace LoadingCache.Tests;
@@ -11,8 +12,7 @@ public sealed class DictionaryViewTests
     public void ViewUsesCacheComparerAndSupportsMutableDictionaryOperations()
     {
         using ICache<string, string> cache = CacheBuilder
-            .Create<string, string>()
-            .MaximumSize(8)
+            .Create<string, string>(8)
             .MaxConcurrentLoads(8)
             .Comparer(StringComparer.OrdinalIgnoreCase)
             .Build();
@@ -52,8 +52,7 @@ public sealed class DictionaryViewTests
     {
         var clock = new FakeTimeProvider();
         using ICache<int, string> cache = CacheBuilder
-            .Create<int, string>()
-            .MaximumSize(8)
+            .Create<int, string>(8)
             .MaxConcurrentLoads(8)
             .ExpireAfterWrite(TimeSpan.FromSeconds(1))
             .TimeProvider(clock)
@@ -68,11 +67,159 @@ public sealed class DictionaryViewTests
     }
 
     [Test]
+    [Arguments(true, false)]
+    [Arguments(false, true)]
+    [Arguments(true, true)]
+    public void CountUsesOnePreciseTimeAndMatchesLiveEntriesAcrossDeadlineChanges(
+        bool write,
+        bool access
+    )
+    {
+        var clock = new CountClock();
+        using var engine = new CacheEngine<int, int>(
+            new CacheEngineOptions<int, int>
+            {
+                MaximumSize = 128,
+                TimeProvider = clock,
+                ExpireAfterWrite = write ? TimeSpan.FromTicks(50) : null,
+                ExpireAfterAccess = access ? TimeSpan.FromTicks(50) : null,
+                MaintenanceScheduler = new InlineScheduler(),
+                TestHooks = new LoadingCacheTestHooks { MonotonicCountClock = true },
+            }
+        );
+        var view = new SyncCacheDictionary<int, int>(engine);
+        for (int i = 0; i < 32; i++)
+            engine.Put(i, i);
+        int calls = clock.Reads;
+        int count = view.Count;
+        (clock.Reads - calls).Should().Be(1);
+        count.Should().Be(32);
+        clock.Advance(49);
+        engine.TryGet(1, out _).Should().BeTrue();
+        engine.Put(32, 32);
+        view.Count.Should().Be(33);
+        clock.Advance(1);
+        view.Count.Should().Be(write ? 1 : 2);
+        view.Count.Should().Be(engine.DictionarySnapshot().Length);
+
+        var random = new Random(17439);
+        for (int i = 0; i < 1500; i++)
+        {
+            int key = random.Next(64);
+            switch (random.Next(12))
+            {
+                case 0 when write:
+                    engine.Policy.ExpireAfterWrite!.SetDuration(
+                        TimeSpan.FromTicks(random.Next(1, 200))
+                    );
+                    break;
+                case 1 when access:
+                    engine.Policy.ExpireAfterAccess!.SetDuration(
+                        TimeSpan.FromTicks(random.Next(1, 200))
+                    );
+                    break;
+                case 2:
+                    engine.Invalidate(key);
+                    break;
+                case 3:
+                    engine.CleanUp();
+                    break;
+                case 4 or 5:
+                    engine.TryGet(key, out _);
+                    break;
+                default:
+                    engine.Put(key, i);
+                    break;
+            }
+            if (i % 251 == 250)
+                engine.Clear();
+            clock.Advance(random.Next(9));
+            int expected = engine.DictionarySnapshot().Length;
+            view.Count.Should().Be(expected, "step {0}", i);
+            view.Count.Should().Be(expected, "repeated count at step {0}", i);
+        }
+        engine.AssertInvariants();
+    }
+
+    [Test]
+    public async Task CountingATentativeRefreshDoesNotExtendTheRestoredDeadline()
+    {
+        var clock = new FakeTimeProvider(DateTimeOffset.UnixEpoch);
+        CacheEngine<int, int>? owner = null;
+        int duringPublication = -1;
+        await using var engine = new CacheEngine<int, int>(
+            new CacheEngineOptions<int, int>
+            {
+                MaximumSize = 4,
+                TimeProvider = clock,
+                ExpireAfterWrite = TimeSpan.FromSeconds(10),
+                SupportsRefresh = true,
+                TestHooks = new LoadingCacheTestHooks
+                {
+                    MonotonicCountClock = true,
+                    AfterRefreshPublished = () =>
+                    {
+                        duringPublication = owner!.DictionaryCount();
+                        throw new InvalidOperationException("Roll back after counting.");
+                    },
+                },
+            }
+        );
+        owner = engine;
+        clock.Advance(TimeSpan.FromSeconds(12));
+        engine.Put(1, 1);
+        clock.Advance(TimeSpan.FromSeconds(5));
+        Task<int> refresh = engine
+            .RefreshAsync(
+                1,
+                static (_, _) => Task.FromResult(2),
+                static (_, _, _) => Task.FromResult(2)
+            )
+            .AsTask();
+        await FluentActions
+            .Awaiting(() => refresh.WaitAsync(TimeSpan.FromSeconds(10)))
+            .Should()
+            .ThrowExactlyAsync<InvalidOperationException>()
+            .WithMessage("Roll back after counting.");
+        duringPublication.Should().Be(1);
+        clock.Advance(TimeSpan.FromSeconds(5));
+        engine.EstimatedCount.Should().Be(1);
+        engine.DictionaryCount().Should().Be(0);
+        engine.DictionarySnapshot().Should().BeEmpty();
+        engine.CleanUp();
+        engine.AssertInvariants();
+    }
+
+    private sealed class InlineScheduler : IMaintenanceScheduler
+    {
+        public bool TrySchedule(Action callback)
+        {
+            callback();
+            return true;
+        }
+    }
+
+    private sealed class CountClock : TimeProvider
+    {
+        private long _now = long.MaxValue - 64;
+
+        public override long TimestampFrequency => TimeSpan.TicksPerSecond;
+        internal int Reads { get; private set; }
+
+        public override long GetTimestamp()
+        {
+            Reads++;
+            return _now;
+        }
+
+        internal void Advance(long ticks) => _now = unchecked(_now + ticks);
+    }
+
+    [Test]
     public async Task AsyncViewDoesNotLoadOrBlockOnPendingFlight()
     {
         await using IAsyncCache<int, string> cache = CacheBuilder
-            .Create<int, string>()
-            .MaximumSize(8)
+            .Create<int, string>(8)
             .MaxConcurrentLoads(8)
             .BuildAsync();
         AsyncCacheDictionary<int, string> dictionary = cache.AsDictionary();
@@ -96,8 +243,7 @@ public sealed class DictionaryViewTests
         var clock = new FakeTimeProvider();
         int calls = 0;
         await using IAsyncLoadingCache<int, string> cache = CacheBuilder
-            .Create<int, string>()
-            .MaximumSize(8)
+            .Create<int, string>(8)
             .MaxConcurrentLoads(8)
             .RefreshAfterWrite(TimeSpan.FromSeconds(1))
             .TimeProvider(clock)
@@ -128,8 +274,7 @@ public sealed class DictionaryViewTests
         );
         int calls = 0;
         await using IAsyncLoadingCache<int, string> cache = CacheBuilder
-            .Create<int, string>()
-            .MaximumSize(8)
+            .Create<int, string>(8)
             .MaxConcurrentLoads(8)
             .ExpireAfterWrite(TimeSpan.FromSeconds(2))
             .RefreshAfterWrite(TimeSpan.FromSeconds(1))
@@ -163,8 +308,7 @@ public sealed class DictionaryViewTests
     public async Task AsyncViewExposesAsyncFactoryWithoutBlocking()
     {
         await using IAsyncCache<int, string> cache = CacheBuilder
-            .Create<int, string>()
-            .MaximumSize(8)
+            .Create<int, string>(8)
             .MaxConcurrentLoads(8)
             .BuildAsync();
         (await cache.AsDictionary().GetOrAddAsync(1, (_, _) => Task.FromResult("one")))
@@ -176,8 +320,7 @@ public sealed class DictionaryViewTests
     public async Task AsyncDictionaryFactoryJoinsExistingFlight()
     {
         await using IAsyncCache<int, string> cache = CacheBuilder
-            .Create<int, string>()
-            .MaximumSize(8)
+            .Create<int, string>(8)
             .MaxConcurrentLoads(8)
             .BuildAsync();
         AsyncCacheDictionary<int, string> dictionary = cache.AsDictionary();
@@ -210,23 +353,18 @@ public sealed class DictionaryViewTests
         var release = new ManualResetEventSlim(false);
         Action waitForRelease = release.Wait;
         using ICache<int, Box> cache = CacheBuilder
-            .Create<int, Box>()
-            .MaximumWeight(8)
-            .MaximumResidentCount(8)
-            .MaxConcurrentLoads(8)
-            .Weigher(
-                (_, value) =>
+            .CreateWeighted<int, Box>(8, 8, (_, value) =>
+            {
+                if (!ReferenceEquals(value, updateValue))
                 {
-                    if (!ReferenceEquals(value, updateValue))
-                    {
-                        return 1;
-                    }
-
-                    entered.TrySetResult(true);
-                    waitForRelease();
                     return 1;
                 }
-            )
+
+                entered.TrySetResult(true);
+                waitForRelease();
+                return 1;
+            })
+            .MaxConcurrentLoads(8)
             .Build();
         SyncCacheDictionary<int, Box> dictionary = cache.AsDictionary();
         dictionary[1] = original;
@@ -339,6 +477,59 @@ public sealed class DictionaryViewTests
     }
 
     [Test]
+    public async Task ClearAndReinsertOfTheSameValueInvalidatesTheCapturedTransform()
+    {
+        var watchdog = TimeSpan.FromSeconds(10);
+        var engine = new CacheEngine<int, int>(
+            new CacheEngineOptions<int, int>
+            {
+                MaximumSize = 8,
+                SupportsBulkLoading = false,
+                RecordStatistics = true,
+            }
+        );
+        using var cache = new Cache<int, int>(engine);
+        var dictionary = cache.AsDictionary();
+        dictionary[1] = 10;
+        dictionary[2] = 20;
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var release = new ManualResetEventSlim();
+        int calls = 0;
+        var update = Task.Run(() =>
+            dictionary.AddOrUpdate(
+                1,
+                static _ => throw new InvalidOperationException(),
+                (_, current) =>
+                {
+                    if (++calls == 1)
+                    {
+                        entered.SetResult();
+                        release.Wait(watchdog).Should().BeTrue();
+                    }
+                    return current + calls;
+                }
+            )
+        );
+        try
+        {
+            await entered.Task.WaitAsync(watchdog);
+            cache.Clear();
+            cache.Put(1, 10);
+        }
+        finally
+        {
+            release.Set();
+        }
+        (await update.WaitAsync(watchdog)).Should().Be(12);
+        calls.Should().Be(2);
+        dictionary[1].Should().Be(12);
+        dictionary.Count.Should().Be(1);
+        cache.Statistics.ClearedRemovals.Should().Be(2);
+        cache.CleanUp();
+        engine.AssertInvariants();
+    }
+
+    [Test]
     public async Task ComputeRetriesMissingSnapshotAfterSetAndInvalidateAba()
     {
         using ICache<int, int> cache = CreateCache<int, int>();
@@ -376,8 +567,7 @@ public sealed class DictionaryViewTests
     public void TryAddTreatsCollectedWeakValueAsAbsent()
     {
         using ICache<int, ReentrantValue> cache = CacheBuilder
-            .Create<int, ReentrantValue>()
-            .MaximumSize(8)
+            .Create<int, ReentrantValue>(8)
             .MaxConcurrentLoads(8)
             .WeakValues()
             .RecordStatistics()
@@ -470,8 +660,7 @@ public sealed class DictionaryViewTests
     public async Task TransformsReplacePendingAsyncFlightWithoutWaiting()
     {
         await using IAsyncCache<int, int> cache = CacheBuilder
-            .Create<int, int>()
-            .MaximumSize(8)
+            .Create<int, int>(8)
             .MaxConcurrentLoads(8)
             .BuildAsync();
         AsyncCacheDictionary<int, int> dictionary = cache.AsDictionary();
@@ -546,7 +735,7 @@ public sealed class DictionaryViewTests
     private static ICache<TKey, TValue> CreateCache<TKey, TValue>()
         where TKey : notnull
         where TValue : notnull =>
-        CacheBuilder.Create<TKey, TValue>().MaximumSize(8).MaxConcurrentLoads(8).Build();
+        CacheBuilder.Create<TKey, TValue>(8).MaxConcurrentLoads(8).Build();
 
     [System.Runtime.CompilerServices.MethodImpl(
         System.Runtime.CompilerServices.MethodImplOptions.NoInlining

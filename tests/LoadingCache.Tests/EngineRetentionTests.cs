@@ -1,4 +1,3 @@
-using System.Reflection;
 using System.Runtime.CompilerServices;
 using FluentAssertions;
 
@@ -35,6 +34,52 @@ public sealed class EngineRetentionTests
         GC.KeepAlive(loader.Context);
     }
 
+    [Test]
+    public async Task ADisposedDeadlineDoesNotLetAPendingBackendRetainTheEngine()
+    {
+        await using var cancellation = new BlockingTestHook(TimeSpan.FromSeconds(10));
+        var loader = new CapturedLoad { Cancellation = cancellation };
+        (WeakReference engine, Task<Payload> pending) = DisposeWithDeadline(loader);
+        try
+        {
+            await FluentActions
+                .Awaiting(() => pending)
+                .Should()
+                .ThrowExactlyAsync<ObjectDisposedException>();
+            // The loader and its cancellation callback are both outstanding.
+            // Shutdown must observe their completion without holding the cache.
+            await cancellation.Entered.WaitAsync(TimeSpan.FromSeconds(10));
+            CollectTargets([engine]);
+            engine.IsAlive.Should().BeFalse();
+            cancellation.Returned.IsCompleted.Should().BeFalse();
+        }
+        finally
+        {
+            cancellation.Release();
+            loader.Completion.TrySetResult(new Payload());
+        }
+        await cancellation.Returned.WaitAsync(TimeSpan.FromSeconds(10));
+        cancellation.TimedOut.Should().BeFalse();
+        GC.KeepAlive(loader.Context);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static (WeakReference Engine, Task<Payload> Pending) DisposeWithDeadline(
+        CapturedLoad loader
+    )
+    {
+        using var engine = new CacheEngine<int, Payload>(
+            new CacheEngineOptions<int, Payload>
+            {
+                MaximumSize = 4,
+                MaxConcurrentLoads = 1,
+                LoadTimeout = TimeSpan.FromHours(1),
+            }
+        );
+        Task<Payload> pending = engine.GetAsync(1, loader.Load).AsTask();
+        return (new WeakReference(engine), pending);
+    }
+
     /// <summary>A retired load must not keep unrelated values from its old epoch alive.</summary>
     [Test]
     public async Task RetiredLoadDoesNotRetainOtherValuesFromClearedEpoch()
@@ -43,8 +88,7 @@ public sealed class EngineRetentionTests
             TaskCreationOptions.RunContinuationsAsynchronously
         );
         await using IAsyncLoadingCache<int, Payload> cache = CacheBuilder
-            .Create<int, Payload>()
-            .MaximumSize(64)
+            .Create<int, Payload>(64)
             .MaxConcurrentLoads(1)
             .BuildAsyncLoading((_, _) => release.Task);
         Task<Payload> oldWaiter = cache.GetAsync(0).AsTask();
@@ -79,8 +123,7 @@ public sealed class EngineRetentionTests
         );
         int calls = 0;
         CacheBuilder<int, Payload> builder = CacheBuilder
-            .Create<int, Payload>()
-            .MaximumSize(64)
+            .Create<int, Payload>(64)
             .MaxConcurrentLoads(1);
         switch (expiration)
         {
@@ -124,8 +167,7 @@ public sealed class EngineRetentionTests
     public void RepeatedReplacementAndCleanupDoNotRetainHistoricalValues()
     {
         using ICache<int, Payload> cache = CacheBuilder
-            .Create<int, Payload>()
-            .MaximumSize(8)
+            .Create<int, Payload>(8)
             .MaxConcurrentLoads(1)
             .Build();
         WeakReference[] retiredValues = ReplaceAndInvalidate(cache);
@@ -145,7 +187,7 @@ public sealed class EngineRetentionTests
         {
             var value = new Payload();
             references[index] = new WeakReference(value);
-            cache.Set(index + 1, value);
+            cache.Put(index + 1, value);
         }
 
         cache.Clear();
@@ -190,15 +232,128 @@ public sealed class EngineRetentionTests
     ) StartDetachedLoad(CapturedLoad loader)
     {
         IAsyncLoadingCache<int, Payload> cache = CacheBuilder
-            .Create<int, Payload>()
-            .MaximumSize(4)
+            .Create<int, Payload>(4)
             .BuildAsyncLoading(loader.Load);
-        object engine = cache
-            .GetType()
-            .GetField("_engine", BindingFlags.Instance | BindingFlags.NonPublic)!
-            .GetValue(cache)!;
+        var engine = ((AsyncLoadingCache<int, Payload>)cache).Engine;
         Task<Payload> pending = cache.GetAsync(1).AsTask();
         return (new WeakReference(cache), new WeakReference(engine), pending);
+    }
+
+    [Test]
+    [Arguments(true, false, false)]
+    [Arguments(false, true, false)]
+    [Arguments(false, true, true)]
+    [Arguments(false, false, false)]
+    [Arguments(false, false, true)]
+    public async Task DetachedBulkBackendReleasesOwnerAndStillResolvesJoinedKeys(
+        bool dispose,
+        bool cancel,
+        bool fail
+    )
+    {
+        var loader = new CapturedBatch();
+        var (engine, aggregate, single) = StartDetachedBatch(loader, dispose, cancel);
+        try
+        {
+            if (dispose)
+                await FluentActions
+                    .Awaiting(() => aggregate)
+                    .Should()
+                    .ThrowExactlyAsync<ObjectDisposedException>();
+            else if (cancel)
+                await FluentActions
+                    .Awaiting(() => aggregate)
+                    .Should()
+                    .ThrowAsync<OperationCanceledException>();
+            else
+                aggregate.IsCompleted.Should().BeFalse();
+
+            CollectTargets([engine]);
+            engine.IsAlive.Should().BeFalse();
+            single.IsCompleted.Should().Be(dispose);
+        }
+        finally
+        {
+            if (fail)
+                loader.Completion.TrySetException(new InvalidOperationException("batch failed"));
+            else
+                loader.Completion.TrySetResult(new Dictionary<int, int> { [1] = 101, [2] = 202 });
+        }
+
+        if (dispose)
+            await FluentActions
+                .Awaiting(() => single)
+                .Should()
+                .ThrowExactlyAsync<ObjectDisposedException>();
+        else if (fail)
+            await FluentActions
+                .Awaiting(() => single.WaitAsync(TimeSpan.FromSeconds(10)))
+                .Should()
+                .ThrowExactlyAsync<InvalidOperationException>()
+                .WithMessage("batch failed");
+        else
+            (await single.WaitAsync(TimeSpan.FromSeconds(10))).Should().Be(202);
+        if (!cancel && !dispose)
+        {
+            if (fail)
+                await FluentActions
+                    .Awaiting(() => aggregate.WaitAsync(TimeSpan.FromSeconds(10)))
+                    .Should()
+                    .ThrowExactlyAsync<InvalidOperationException>()
+                    .WithMessage("batch failed");
+            else
+                (await aggregate.WaitAsync(TimeSpan.FromSeconds(10)))[1].Should().Be(101);
+        }
+        GC.KeepAlive(loader.Context);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static (
+        WeakReference Engine,
+        Task<IReadOnlyDictionary<int, int>> Aggregate,
+        Task<int> Single
+    ) StartDetachedBatch(CapturedBatch loader, bool dispose, bool cancel)
+    {
+        using var caller = new CancellationTokenSource();
+        var engine = CacheBuilder
+            .Create<int, int>(16)
+            .MaxPendingLoadKeys(8)
+            .MaximumBulkKeys(8)
+            .CreateEngine(hasFixedLoader: true, isAsync: true);
+        var aggregate = engine
+            .GetAllAsync(
+                static (_, _) => throw new InvalidOperationException(),
+                null,
+                loader.Load,
+                [1, 2],
+                caller.Token
+            )
+            .AsTask();
+        Task<int> single = engine
+            .GetAsync(2, static (_, _) => throw new InvalidOperationException())
+            .AsTask();
+        if (dispose)
+            engine.Dispose();
+        else if (cancel)
+            caller.Cancel();
+        return (new WeakReference(engine), aggregate, single);
+    }
+
+    private sealed class CapturedBatch
+    {
+        internal readonly TaskCompletionSource<IReadOnlyDictionary<int, int>> Completion = new(
+            TaskCreationOptions.RunContinuationsAsynchronously
+        );
+        internal ExecutionContext? Context;
+
+        internal Task<IReadOnlyDictionary<int, int>> Load(
+            IReadOnlyCollection<int> keys,
+            CancellationToken cancellationToken
+        )
+        {
+            Context = ExecutionContext.Capture();
+            return Completion.Task;
+        }
     }
 
     private sealed class CapturedLoad
@@ -207,10 +362,16 @@ public sealed class EngineRetentionTests
             TaskCreationOptions.RunContinuationsAsynchronously
         );
         internal ExecutionContext? Context;
+        internal BlockingTestHook? Cancellation { get; init; }
 
         internal Task<Payload> Load(int key, CancellationToken cancellationToken)
         {
             Context = ExecutionContext.Capture();
+            if (Cancellation is not null)
+                cancellationToken.UnsafeRegister(
+                    static callback => ((BlockingTestHook)callback!).Invoke(),
+                    Cancellation
+                );
             return Completion.Task;
         }
     }

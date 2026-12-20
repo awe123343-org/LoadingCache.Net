@@ -12,15 +12,19 @@ WebApplicationBuilder builder = WebApplication.CreateBuilder(
 );
 builder.WebHost.UseUrls("http://127.0.0.1:0");
 builder.Services.AddScoped<TenantConfigRepository>(_ => new TenantConfigRepository("config"));
-builder.Services.AddAsyncLoadingCache<TenantKey, TenantConfig>(
-    configure: static cache => cache.MaximumSize(128).MaxConcurrentLoads(8),
-    loader: static async (provider, key, cancellationToken) =>
-    {
-        await using AsyncServiceScope scope = provider.CreateAsyncScope();
-        TenantConfigRepository repository =
-            scope.ServiceProvider.GetRequiredService<TenantConfigRepository>();
-        return await repository.LoadAsync(key, cancellationToken).ConfigureAwait(false);
-    }
+builder.Services.AddAsyncLoadingCache<TenantKey, TenantConfig>(static provider =>
+    CacheBuilder
+        .Create<TenantKey, TenantConfig>(128)
+        .MaxConcurrentLoads(8)
+        .BuildAsyncLoading(
+            async (key, cancellationToken) =>
+            {
+                await using AsyncServiceScope scope = provider.CreateAsyncScope();
+                TenantConfigRepository repository =
+                    scope.ServiceProvider.GetRequiredService<TenantConfigRepository>();
+                return await repository.LoadAsync(key, cancellationToken).ConfigureAwait(false);
+            }
+        )
 );
 
 WebApplication app = builder.Build();

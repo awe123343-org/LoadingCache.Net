@@ -1,4 +1,5 @@
 import baseline.HitProbe
+import baseline.ScalingProbe
 
 fun main(args: Array<String>) {
     val forwarded = args.drop(1).toTypedArray()
@@ -7,6 +8,8 @@ fun main(args: Array<String>) {
 
         "guava-hit" -> HitProbe.run(HitProbe.Engine.GUAVA, forwarded)
 
+        "scaling" -> ScalingProbe.run(forwarded)
+
         "caffeine-scenarios" -> ScenarioProbe.main(forwarded)
 
         "caffeine-write" -> org.openjdk.jmh.Main.main(forwarded)
@@ -14,7 +17,7 @@ fun main(args: Array<String>) {
         null,
         "--help",
         "-h",
-        -> println("Usage: jvm-benchmarks <caffeine-hit|guava-hit|caffeine-scenarios|caffeine-write> [args]")
+        -> println("Usage: jvm-benchmarks <caffeine-hit|guava-hit|scaling|caffeine-scenarios|caffeine-write> [args]")
 
         else -> throw IllegalArgumentException("Unknown harness: $harness")
     }

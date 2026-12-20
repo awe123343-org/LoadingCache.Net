@@ -11,8 +11,7 @@ public sealed class MemoryPressureTests
     {
         var source = new TestMemoryPressureSource(1);
         using ICache<int, string> cache = CacheBuilder
-            .Create<int, string>()
-            .MaximumSize(8)
+            .Create<int, string>(8)
             .MaxConcurrentLoads(2)
             .MemoryPressureSource(source)
             .Build();
@@ -28,8 +27,7 @@ public sealed class MemoryPressureTests
         var clock = new FakeTimeProvider(DateTimeOffset.UnixEpoch);
         var source = new TestMemoryPressureSource(1);
         using ICache<int, string> cache = CacheBuilder
-            .Create<int, string>()
-            .MaximumSize(8)
+            .Create<int, string>(8)
             .MaxConcurrentLoads(2)
             .TimeProvider(clock)
             .MemoryPressureSource(source)
@@ -59,8 +57,7 @@ public sealed class MemoryPressureTests
         var clock = new FakeTimeProvider(DateTimeOffset.UnixEpoch);
         var source = new TestMemoryPressureSource(1);
         CacheEngine<int, string> engine = CacheBuilder
-            .Create<int, string>()
-            .MaximumSize(64)
+            .Create<int, string>(64)
             .MaxConcurrentLoads(1)
             .TimeProvider(clock)
             .MemoryPressureSource(source)
@@ -88,8 +85,7 @@ public sealed class MemoryPressureTests
         var clock = new FakeTimeProvider(DateTimeOffset.UnixEpoch);
         var source = new TestMemoryPressureSource(0.5);
         using ICache<int, string> cache = CacheBuilder
-            .Create<int, string>()
-            .MaximumSize(8)
+            .Create<int, string>(8)
             .MaxConcurrentLoads(2)
             .TimeProvider(clock)
             .MemoryPressureSource(source)
@@ -106,18 +102,18 @@ public sealed class MemoryPressureTests
     public void MemoryPressureOptionsValidateAtBuilderBoundary()
     {
         Action invalidInterval = () =>
-            CacheBuilder.Create<int, string>().MemoryPressureEviction(TimeSpan.Zero);
+            CacheBuilder.Create<int, string>(4).MemoryPressureEviction(TimeSpan.Zero);
         Action invalidThreshold = () =>
             CacheBuilder
-                .Create<int, string>()
+                .Create<int, string>(4)
                 .MemoryPressureEviction(TimeSpan.FromSeconds(1), pressureThreshold: double.NaN);
         Action invalidFraction = () =>
             CacheBuilder
-                .Create<int, string>()
+                .Create<int, string>(4)
                 .MemoryPressureEviction(TimeSpan.FromSeconds(1), trimFraction: 0);
         Action invalidCount = () =>
             CacheBuilder
-                .Create<int, string>()
+                .Create<int, string>(4)
                 .MemoryPressureEviction(TimeSpan.FromSeconds(1), maximumTrimCount: 0);
         invalidInterval.Should().ThrowExactly<ArgumentOutOfRangeException>();
         invalidThreshold.Should().ThrowExactly<ArgumentOutOfRangeException>();
@@ -132,8 +128,7 @@ public sealed class MemoryPressureTests
         Action build = timeProvider.Invoking(static current =>
         {
             CacheBuilder
-                .Create<int, string>()
-                .MaximumSize(8)
+                .Create<int, string>(8)
                 .MaxConcurrentLoads(1)
                 .TimeProvider(current)
                 .ExpireAfterWrite(TimeSpan.FromMinutes(1))
@@ -151,8 +146,7 @@ public sealed class MemoryPressureTests
         var clock = new FakeTimeProvider(DateTimeOffset.UnixEpoch);
         var source = new TestMemoryPressureSource(new InvalidOperationException("sample failed"));
         CacheEngine<int, string> engine = CacheBuilder
-            .Create<int, string>()
-            .MaximumSize(8)
+            .Create<int, string>(8)
             .MaxConcurrentLoads(2)
             .TimeProvider(clock)
             .MemoryPressureSource(source)
@@ -182,8 +176,7 @@ public sealed class MemoryPressureTests
             return new MemoryPressureSample(1);
         });
         CacheEngine<int, string> engine = CacheBuilder
-            .Create<int, string>()
-            .MaximumSize(8)
+            .Create<int, string>(8)
             .MaxConcurrentLoads(2)
             .TimeProvider(clock)
             .MemoryPressureSource(source)
@@ -215,8 +208,7 @@ public sealed class MemoryPressureTests
             return new MemoryPressureSample(1);
         });
         CacheEngine<int, string> engine = CacheBuilder
-            .Create<int, string>()
-            .MaximumSize(8)
+            .Create<int, string>(8)
             .MaxConcurrentLoads(2)
             .TimeProvider(clock)
             .MemoryPressureSource(source)
@@ -250,8 +242,7 @@ public sealed class MemoryPressureTests
             return new MemoryPressureSample(1);
         });
         CacheEngine<int, string> engine = CacheBuilder
-            .Create<int, string>()
-            .MaximumSize(8)
+            .Create<int, string>(8)
             .MaxConcurrentLoads(2)
             .TimeProvider(clock)
             .MemoryPressureSource(source)
@@ -288,8 +279,7 @@ public sealed class MemoryPressureTests
         var clock = new FakeTimeProvider(DateTimeOffset.UnixEpoch);
         var source = new ReentrantMemoryPressureSource();
         CacheEngine<int, string> engine = CacheBuilder
-            .Create<int, string>()
-            .MaximumSize(8)
+            .Create<int, string>(8)
             .MaxConcurrentLoads(2)
             .TimeProvider(clock)
             .MemoryPressureSource(source)
@@ -315,8 +305,7 @@ public sealed class MemoryPressureTests
             return new MemoryPressureSample(0);
         });
         CacheEngine<int, string> engine = CacheBuilder
-            .Create<int, string>()
-            .MaximumSize(8)
+            .Create<int, string>(8)
             .MaxConcurrentLoads(1)
             .TimeProvider(clock)
             .MemoryPressureSource(source)
@@ -349,8 +338,7 @@ public sealed class MemoryPressureTests
         using var timeProvider = new ContextCapturingTimeProvider();
         context.Value = "builder-context";
         using ICache<int, string> cache = CacheBuilder
-            .Create<int, string>()
-            .MaximumSize(8)
+            .Create<int, string>(8)
             .MaxConcurrentLoads(1)
             .TimeProvider(timeProvider)
             .MemoryPressureSource(source)
@@ -371,8 +359,7 @@ public sealed class MemoryPressureTests
         var release = NewSignal();
         var source = new TestMemoryPressureSource(1);
         CacheEngine<int, string> engine = CacheBuilder
-            .Create<int, string>()
-            .MaximumSize(8)
+            .Create<int, string>(8)
             .MaxConcurrentLoads(2)
             .TimeProvider(clock)
             .MemoryPressureSource(source)
@@ -398,12 +385,9 @@ public sealed class MemoryPressureTests
     {
         var clock = new FakeTimeProvider(DateTimeOffset.UnixEpoch);
         CacheEngine<int, string> engine = CacheBuilder
-            .Create<int, string>()
-            .MaximumWeight(8)
-            .MaximumResidentCount(8)
+            .CreateWeighted<int, string>(8, 8, (_, _) => 0)
             .MaxConcurrentLoads(1)
             .TimeProvider(clock)
-            .Weigher((_, _) => 0)
             .MemoryPressureSource(new TestMemoryPressureSource(1))
             .MemoryPressureEviction(TimeSpan.FromSeconds(1), trimFraction: 0.5)
             .CreateEngine();
@@ -421,8 +405,7 @@ public sealed class MemoryPressureTests
         var clock = new FakeTimeProvider(DateTimeOffset.UnixEpoch);
         var source = new TestMemoryPressureSource(1);
         ICache<int, string> cache = CacheBuilder
-            .Create<int, string>()
-            .MaximumSize(8)
+            .Create<int, string>(8)
             .MaxConcurrentLoads(2)
             .TimeProvider(clock)
             .MemoryPressureSource(source)

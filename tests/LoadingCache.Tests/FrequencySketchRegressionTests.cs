@@ -180,6 +180,36 @@ public sealed class FrequencySketchRegressionTests
         }
     }
 
+    [Test]
+    public void CombinedHitsMatchUnpackedLanesThroughSaturationAndResets()
+    {
+        FrequencySketch actual = new(43);
+        UnpackedSketch expected = new(43);
+        actual.IncrementMany(uint.MaxValue, 15);
+        actual.IsInitialized.Should().BeFalse();
+        actual.EnsureCapacity(8);
+        expected.EnsureCapacity(8);
+        const uint hot = 0x12345678;
+        uint collider = FindSingleLaneCollision(expected, hot, 2);
+        uint random = 13;
+        for (int step = 0; step < 512; step++)
+        {
+            random = unchecked(random * 1664525u + 1013904223u);
+            uint hash = (step & 3) switch
+            {
+                0 => collider,
+                1 => hot,
+                _ => random,
+            };
+            int count = step == 0 ? 15 : 1 + (int)(random >> 28);
+            actual.IncrementMany(hash, count);
+            for (int i = 0; i < count; i++)
+                expected.Increment(hash);
+            AssertEquivalent(actual, expected, hash, step);
+        }
+        expected.ResetCount.Should().BeGreaterThan(0);
+    }
+
     private static uint FindSingleLaneCollision(UnpackedSketch sketch, uint target, int lane)
     {
         for (uint candidate = 0; candidate < 4_096; candidate++)

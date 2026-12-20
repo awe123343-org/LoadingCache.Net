@@ -1,4 +1,3 @@
-using System.Collections.Concurrent;
 using System.Numerics;
 using FluentAssertions;
 using LoadingCache.Diagnostics;
@@ -7,6 +6,20 @@ namespace LoadingCache.Tests;
 
 public sealed class StripedCacheCountersTests
 {
+    [Test]
+    public void OverflowingUnitAddsExposeSaturationEvenWhileTheFirstWriterIsPaused()
+    {
+        long value = long.MaxValue;
+        // Stop the first increment just after its atomic add. Another producer
+        // and a snapshot can both reach this location before it restores MaxValue.
+        Interlocked.Increment(ref value).Should().Be(long.MinValue);
+        SaturatingCounter.Read(ref value).Should().Be(long.MaxValue);
+        SaturatingCounter.Increment(ref value);
+        value.Should().Be(long.MaxValue);
+        SaturatingCounter.Increment(ref value);
+        SaturatingCounter.Read(ref value).Should().Be(long.MaxValue);
+    }
+
     [Test]
     public void ParallelAddsAreExactAfterQuiescence()
     {
@@ -161,48 +174,65 @@ public sealed class StripedCacheCountersTests
     }
 
     [Test]
-    public async Task SnapshotValuesRemainNonNegativeDuringConcurrentUpdates()
+    public async Task SnapshotValuesRemainNonNegativeDuringConcurrentUpdates(
+        CancellationToken cancellationToken
+    )
     {
+        // An unbounded, inlined add loop can prevent GC suspension and
+        // block the very reader responsible for cancelling it. Use finite
+        // rounds so the reader observes progress even on a single core.
+        const int rounds = 100;
+        const int writes = 4096;
         StripedCacheCounters counters = new(8);
-        using CancellationTokenSource stop = new();
-        CancellationToken stopToken = stop.Token;
-        ConcurrentBag<Exception> failures = [];
-        Task writer = Task.Run(
+        using var start = new Barrier(2);
+        void Rendezvous()
+        {
+            if (!start.SignalAndWait(TimeSpan.FromSeconds(10), cancellationToken))
+                throw new TimeoutException("Snapshot reader and writer did not rendezvous.");
+        }
+
+        Task writer = Task.Factory.StartNew(
             () =>
             {
-                try
+                for (int round = 0; round < rounds; round++)
                 {
-                    while (!stopToken.IsCancellationRequested)
+                    Rendezvous();
+                    for (int i = 0; i < writes; i++)
                     {
                         counters.Add(CacheCounterKind.RefreshSuccesses);
                         counters.Add(CacheCounterKind.ListenerFailures);
                     }
                 }
-                catch (Exception exception)
-                {
-                    failures.Add(exception);
-                }
             },
-            CancellationToken.None
+            cancellationToken,
+            TaskCreationOptions.LongRunning,
+            TaskScheduler.Default
         );
+
         try
         {
-            for (int index = 0; index < 10_000; index++)
+            for (int round = 0; round < rounds; round++)
             {
-                CacheCounterSnapshot snapshot = counters.Snapshot();
-                for (int counter = 0; counter < (int)CacheCounterKind.Count; counter++)
+                Rendezvous();
+                for (int i = 0; i < 100; i++)
                 {
-                    snapshot[(CacheCounterKind)counter].Should().BeGreaterThanOrEqualTo(0);
+                    CacheCounterSnapshot snapshot = counters.Snapshot();
+                    snapshot[CacheCounterKind.RefreshSuccesses]
+                        .Should()
+                        .BeInRange(round * writes, (round + 1L) * writes);
+                    for (int counter = 0; counter < (int)CacheCounterKind.Count; counter++)
+                        snapshot[(CacheCounterKind)counter].Should().BeGreaterThanOrEqualTo(0);
                 }
             }
         }
         finally
         {
-            await stop.CancelAsync();
-            await writer.WaitAsync(TimeSpan.FromSeconds(10), CancellationToken.None);
+            await writer.WaitAsync(TimeSpan.FromSeconds(15), cancellationToken);
         }
 
-        failures.Should().BeEmpty();
+        var final = counters.Snapshot();
+        final[CacheCounterKind.RefreshSuccesses].Should().Be(rounds * writes);
+        final[CacheCounterKind.ListenerFailures].Should().Be(rounds * writes);
     }
 
     [Test]

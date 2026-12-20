@@ -1,5 +1,43 @@
 # Changelog
 
+## 0.5.0 — unreleased, experimental
+
+This version breaks source and binary compatibility. Recompile
+consumers and follow the [migration guide](docs/migration-0.5.md). Review
+task-valued and collection-valued calls even when the old code compiles.
+
+- Choose a size at `CacheBuilder.Create` or supply both bounds and a weigher
+  at `CreateWeighted`. Owned caches also require a live-value budget.
+- Use the four population interfaces and their common `ICacheEntries`
+  contract. Use `Put` for values, `PutTask` for pending work and
+  `InvalidateAll` for a sequence of keys. DI factories return a finished cache.
+- Read statistics as snapshots. `ReservedLoadCount` reports installed flights,
+  including those waiting for cleanup. `Statistics.InFlightLoads` counts
+  running work. Set variable-duration values directly on the cache.
+- Give entries ownership of directory and policy identity. Store time and
+  weight metadata only where needed. Resolve isolated unit admissions
+  after a bounded replay of earlier reads. Combine repeated hits on
+  recent entries and let their share of hits guide the window size.
+- Let independent keys mutate concurrently from the first request on
+  eligible size caches. Buffer policy changes only where contention arises.
+  Share one adaptive policy, load limits and clear boundary across all keys.
+- Delay allocating a shared completion until a second caller needs it
+  for eligible synchronous loads. Preserve one start and one reservation
+  across the handoff, including after clear. Schedule pending policy writes
+  before signalling successful completion to waiters.
+  Reuse ordered bulk input and result storage, while preserving callback
+  order, nested load checks, cancellation and stale-publication fencing.
+- Detach the whole directory on `Clear`, including for caches with expiry.
+  Readers can no longer observe a partially cleared set of old keys.
+- Protect collision-chain readers during replacement, validate concurrent
+  changes to variable deadlines, and release cache references held by
+  suspended backend observers. Preserve execution limits until user work ends.
+
+See [API decisions](docs/adr/0018-entry-ownership.md),
+[key ownership](docs/adr/0019-independent-key-writes.md),
+[measurements](docs/benchmarks/redesign-20261219/parallel.md) and
+[release readiness](docs/release-readiness.md).
+
 ## 0.2.0 — experimental
 
 This release remains experimental, without a support SLA; public APIs may still change.

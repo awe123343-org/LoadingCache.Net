@@ -14,7 +14,6 @@ internal sealed class FrequencySketch
     private const ulong ResetMask = 0x7777777777777777UL;
     private const ulong OneMask = 0x1111111111111111UL;
     private const int CounterMask = 0xF;
-    private const int MaximumCounter = 15;
     private const int MinimumTableLength = 8;
     private const int MaximumTableLength = 1 << 20;
 
@@ -75,20 +74,21 @@ internal sealed class FrequencySketch
         uint blockHash = Spread(hash ^ _seed);
         uint counterHash = Rehash(blockHash);
         int block = checked((int)(blockHash & (uint)_blockMask)) << 3;
-        int frequency = MaximumCounter;
-
-        for (int i = 0; i < 4; i++)
-        {
-            uint h = counterHash >> (i * 8);
-            int index = (int)((h >> 1) & 15);
-            int offset = (int)(h & 1);
-            int slot = block + offset + (i << 1);
-            int count = (int)((table[slot] >> (index << 2)) & CounterMask);
-            frequency = Math.Min(frequency, count);
-        }
-
-        return frequency;
+        // Each of four byte lanes picks one word from an adjacent
+        // pair and a four-bit counter within it, all in a single block.
+        int a = Math.Min(
+            ReadAt(table, block, counterHash),
+            ReadAt(table, block + 2, counterHash >> 8)
+        );
+        int b = Math.Min(
+            ReadAt(table, block + 4, counterHash >> 16),
+            ReadAt(table, block + 6, counterHash >> 24)
+        );
+        return Math.Min(a, b);
     }
+
+    private static int ReadAt(ulong[] table, int pair, uint lane) =>
+        (int)((table[pair + (int)(lane & 1)] >> (int)((lane << 1) & 60)) & CounterMask);
 
     internal void Increment(uint hash)
     {
@@ -102,20 +102,57 @@ internal sealed class FrequencySketch
         uint counterHash = Rehash(blockHash);
         int block = checked((int)(blockHash & (uint)_blockMask)) << 3;
 
-        bool incremented = false;
-        for (int i = 0; i < 4; i++)
-        {
-            uint h = counterHash >> (i * 8);
-            int index = (int)((h >> 1) & 15);
-            int offset = (int)(h & 1);
-            int slot = block + offset + (i << 1);
-            incremented |= IncrementAt(table, slot, index);
-        }
+        // Update every lane even when one of its neighbours is saturated.
+        bool incremented =
+            IncrementAt(table, block, counterHash)
+            | IncrementAt(table, block + 2, counterHash >> 8)
+            | IncrementAt(table, block + 4, counterHash >> 16)
+            | IncrementAt(table, block + 6, counterHash >> 24);
 
         if (incremented && ++SampleCount >= SampleSize)
         {
             Reset();
         }
+    }
+
+    // A replay performs one recency move but counts every hit. Each lane
+    // saturates independently, so the largest delta is exactly the number
+    // of increments that changed at least one counter.
+    internal void IncrementMany(uint hash, int hits)
+    {
+        ulong[]? table = _table;
+        if (table is null)
+            return;
+        if (SampleCount + hits >= SampleSize)
+        {
+            // A reset in the middle can reopen a saturated lane.
+            for (int i = 0; i < hits; ++i)
+                Increment(hash);
+            return;
+        }
+
+        uint blockHash = Spread(hash ^ _seed);
+        uint counterHash = Rehash(blockHash);
+        int block = checked((int)(blockHash & (uint)_blockMask)) << 3;
+        int a = Math.Max(
+            IncreaseAt(table, block, counterHash, hits),
+            IncreaseAt(table, block + 2, counterHash >> 8, hits)
+        );
+        int b = Math.Max(
+            IncreaseAt(table, block + 4, counterHash >> 16, hits),
+            IncreaseAt(table, block + 6, counterHash >> 24, hits)
+        );
+        SampleCount += Math.Max(a, b);
+    }
+
+    private static int IncreaseAt(ulong[] table, int pair, uint lane, int hits)
+    {
+        int slot = pair + (int)(lane & 1);
+        int offset = (int)((lane << 1) & 60);
+        int current = (int)((table[slot] >> offset) & CounterMask);
+        int delta = Math.Min(hits, CounterMask - current);
+        table[slot] += (ulong)delta << offset;
+        return delta;
     }
 
     private void Reset()
@@ -154,9 +191,10 @@ internal sealed class FrequencySketch
         return length;
     }
 
-    private static bool IncrementAt(ulong[] table, int slot, int index)
+    private static bool IncrementAt(ulong[] table, int pair, uint lane)
     {
-        int offset = index << 2;
+        int slot = pair + (int)(lane & 1);
+        int offset = (int)((lane << 1) & 60);
         ulong mask = (ulong)CounterMask << offset;
         if ((table[slot] & mask) == mask)
         {

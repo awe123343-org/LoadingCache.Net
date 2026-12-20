@@ -153,7 +153,7 @@ public sealed class ReadBufferDiagnosticsTests
         );
         try
         {
-            WindowTinyLfuEnginePolicy.EngineEntryToken token = new(new object(), 1);
+            PolicyEntry token = new(1);
             for (int batch = 1; batch <= 2; batch++)
             {
                 policy.OnAccess(token);
@@ -272,45 +272,39 @@ public sealed class ReadBufferDiagnosticsTests
     [Test]
     public void PublicDroppedReadEventsIncludesForcedReservationFailures()
     {
-        StripedReadBuffer<int> buffer = new(1, 2);
-        try
-        {
-            using Cache<int, int> cache = new(
-                new CacheEngine<int, int>(
-                    new CacheEngineOptions<int, int>
-                    {
-                        MaximumSize = 1,
-                        MaxConcurrentLoads = 1,
-                        RecordStatistics = true,
-                        Policy = new ReadStatisticsPolicy(buffer),
-                    }
-                )
-            );
-            buffer.TryOffer(1).Should().Be(ReadBufferOfferResult.Success);
-            buffer.SetForcedCasFailuresForTesting(3);
-            buffer.TryOffer(2).Should().Be(ReadBufferOfferResult.Failed);
-            ReadBufferStatistics transport = buffer.GetStatistics();
-            transport.Enqueued.Should().Be(1);
-            transport.DroppedFailed.Should().Be(1);
-            transport.DroppedFull.Should().Be(0);
-            transport.DroppedShutdown.Should().Be(0);
-            cache.Statistics.DroppedReadEvents.Should().Be(1);
-            cache.Statistics.MaintenanceBacklog.Should().Be(1);
-            buffer.SetForcedCasFailuresForTesting(0);
-            buffer.TryOffer(2).Should().Be(ReadBufferOfferResult.Success);
-            buffer.TryOffer(3).Should().Be(ReadBufferOfferResult.Full);
-            buffer.GetStatistics().DroppedFull.Should().Be(1);
-            cache.Statistics.DroppedReadEvents.Should().Be(2);
-            buffer.Dispose();
-            cache.Statistics.DroppedReadEvents.Should().Be(4);
-            cache.Statistics.MaintenanceBacklog.Should().Be(0);
-            buffer.AddStatisticsForTesting(0, droppedFull: long.MaxValue);
-            cache.Statistics.DroppedReadEvents.Should().Be(long.MaxValue);
-        }
-        finally
-        {
-            buffer.Dispose();
-        }
+        using var engine = new CacheEngine<int, int>(
+            new CacheEngineOptions<int, int>
+            {
+                MaximumSize = 1,
+                MaxConcurrentLoads = 1,
+                RecordStatistics = true,
+                MaintenanceReadStripeCount = 1,
+                MaintenanceReadStripeCapacity = 2,
+            }
+        );
+        using var cache = new Cache<int, int>(engine);
+        var buffer = engine.ReadBufferForTesting;
+        var entry = new PolicyEntry(1);
+        buffer.TryOffer(entry).Should().Be(ReadBufferOfferResult.Success);
+        buffer.SetForcedCasFailuresForTesting(3);
+        buffer.TryOffer(entry).Should().Be(ReadBufferOfferResult.Failed);
+        ReadBufferStatistics transport = buffer.GetStatistics();
+        transport.Enqueued.Should().Be(1);
+        transport.DroppedFailed.Should().Be(1);
+        transport.DroppedFull.Should().Be(0);
+        transport.DroppedShutdown.Should().Be(0);
+        cache.Statistics.DroppedReadEvents.Should().Be(1);
+        cache.Statistics.MaintenanceBacklog.Should().Be(1);
+        buffer.SetForcedCasFailuresForTesting(0);
+        buffer.TryOffer(entry).Should().Be(ReadBufferOfferResult.Success);
+        buffer.TryOffer(entry).Should().Be(ReadBufferOfferResult.Full);
+        buffer.GetStatistics().DroppedFull.Should().Be(1);
+        cache.Statistics.DroppedReadEvents.Should().Be(2);
+        buffer.Dispose();
+        cache.Statistics.DroppedReadEvents.Should().Be(4);
+        cache.Statistics.MaintenanceBacklog.Should().Be(0);
+        buffer.AddStatisticsForTesting(0, droppedFull: long.MaxValue);
+        cache.Statistics.DroppedReadEvents.Should().Be(long.MaxValue);
     }
 
     private static void AssertDisabledCounters(ReadBufferStatistics statistics)
@@ -341,30 +335,5 @@ public sealed class ReadBufferDiagnosticsTests
                 _callbacks.Dequeue()();
             }
         }
-    }
-
-    private sealed class ReadStatisticsPolicy(StripedReadBuffer<int> buffer) : ICacheEnginePolicy
-    {
-        public long Maximum => 1;
-        public long WeightedSize => 0;
-        public int ResidentCount => 0;
-
-        public void SetMaximum(long maximum, bool weighted) { }
-
-        public IReadOnlyList<object> Snapshot(bool hottest, int limit) => [];
-
-        public void OnAccess(object? entryToken) { }
-
-        public void OnPublish(object? entryToken, long weight) { }
-
-        public void OnRemove(object? entryToken) { }
-
-        public void Clear() { }
-
-        public bool CleanUp() => false;
-
-        public ReadBufferStatistics GetReadBufferStatistics() => buffer.GetStatistics();
-
-        public void Dispose() => buffer.Dispose();
     }
 }

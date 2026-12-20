@@ -310,7 +310,7 @@ public sealed class LongRunningStabilityTests
                 );
                 break;
             case < 750:
-                state.Cache.Set(
+                state.Cache.Put(
                     key,
                     new Payload(key, state.Instance, random.Next(17), random.Next())
                 );
@@ -386,7 +386,7 @@ public sealed class LongRunningStabilityTests
                         cache.Peak,
                         Residents = cache.Cache.EstimatedCount,
                         Weight = cache.Cache.Policy.Eviction!.WeightedSize,
-                        Statistics = cache.Cache.GetStatistics(),
+                        Statistics = cache.Cache.Statistics,
                         ClockTicks = cache.Clock.GetTimestamp(),
                     })
                     .ToArray(),
@@ -503,7 +503,7 @@ public sealed class LongRunningStabilityTests
                 if (!_engine.HasActiveFlights)
                 {
                     Cache.CleanUp();
-                    CacheStatistics statistics = Cache.GetStatistics();
+                    CacheStatistics statistics = Cache.Statistics;
                     if (
                         Volatile.Read(ref _active) == 0
                         && statistics
@@ -519,7 +519,7 @@ public sealed class LongRunningStabilityTests
                 {
                     throw new TimeoutException(
                         $"Mode {Mode} did not quiesce: activeFlights={_engine.HasActiveFlights}; "
-                            + JsonSerializer.Serialize(Cache.GetStatistics())
+                            + JsonSerializer.Serialize(Cache.Statistics)
                     );
                 }
 
@@ -544,8 +544,8 @@ public sealed class LongRunningStabilityTests
             Peak.Should().BeLessThanOrEqualTo(LoadLimit);
             if (!_statistics)
             {
-                Cache.GetStatistics().Hits.Should().Be(0);
-                Cache.GetStatistics().LoadsStarted.Should().Be(0);
+                Cache.Statistics.Hits.Should().Be(0);
+                Cache.Statistics.LoadsStarted.Should().Be(0);
             }
         }
     }

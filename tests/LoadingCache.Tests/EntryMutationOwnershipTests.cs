@@ -229,8 +229,7 @@ public sealed class EntryMutationOwnershipTests
 
     private static CacheEngine<int, string> CreateEngine(OwnershipProbe probe) =>
         CacheBuilder
-            .Create<int, string>()
-            .MaximumSize(8)
+            .Create<int, string>(8)
             .MaxConcurrentLoads(2)
             .RecordStatistics()
             .CreateEngine(new LoadingCacheTestHooks { BeforeEntryMutationCommit = probe.Observe });

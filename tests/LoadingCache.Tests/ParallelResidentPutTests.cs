@@ -17,8 +17,7 @@ public sealed class ParallelResidentPutTests
     {
         var probe = new CoordinationProbe();
         CacheBuilder<int, string> builder = CacheBuilder
-            .Create<int, string>()
-            .MaximumSize(8)
+            .Create<int, string>(8)
             .MaxConcurrentLoads(2);
         if (statistics)
             builder.RecordStatistics();
@@ -44,8 +43,7 @@ public sealed class ParallelResidentPutTests
     public async Task OptOutCannotInstallAnActualBulkLoader(bool asynchronous)
     {
         await using CacheEngine<int, string> engine = CacheBuilder
-            .Create<int, string>()
-            .MaximumSize(8)
+            .Create<int, string>(8)
             .MaxConcurrentLoads(2)
             .CreateEngine(supportsBulkLoading: false);
         if (asynchronous)

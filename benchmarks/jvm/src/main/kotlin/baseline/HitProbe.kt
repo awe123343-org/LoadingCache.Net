@@ -10,6 +10,7 @@ import java.net.URISyntaxException
 import java.nio.file.Path
 import java.security.MessageDigest
 import java.security.NoSuchAlgorithmException
+import java.time.Duration
 import java.util.concurrent.BrokenBarrierException
 import java.util.concurrent.CyclicBarrier
 import java.util.concurrent.TimeUnit
@@ -39,7 +40,6 @@ object HitProbe {
     private const val CHUNK_SIZE = 1_024
     private const val START_STRIDE = 17
     private const val WATCHDOG_SECONDS = 30L
-    private const val CAFFEINE_VERSION = "3.2.4"
 
     enum class Engine {
         CAFFEINE,
@@ -111,6 +111,8 @@ object HitProbe {
             if (options.engine == Engine.CAFFEINE) {
                 val builder = Caffeine.newBuilder().maximumSize(options.capacity.toLong())
                 if (options.statistics) builder.recordStats()
+                if (options.expireAfterWrite) builder.expireAfterWrite(Duration.ofHours(1))
+                if (options.expireAfterAccess) builder.expireAfterAccess(Duration.ofHours(1))
                 caffeine = builder.build()
                 guava = null
             } else {
@@ -119,6 +121,8 @@ object HitProbe {
                         .maximumSize(options.capacity.toLong())
                         .concurrencyLevel(options.concurrencyLevel)
                 if (options.statistics) builder.recordStats()
+                if (options.expireAfterWrite) builder.expireAfterWrite(Duration.ofHours(1))
+                if (options.expireAfterAccess) builder.expireAfterAccess(Duration.ofHours(1))
                 guava = builder.build()
                 caffeine = null
             }
@@ -476,6 +480,13 @@ object HitProbe {
         var pattern = "hot"
         var workers = DEFAULT_WORKERS
         var statistics = false
+        var expiration = "none"
+        val expireAfterWrite: Boolean
+            get() = expiration == "write" || expiration == "both"
+
+        val expireAfterAccess: Boolean
+            get() = expiration == "access" || expiration == "both"
+
         var warmups = DEFAULT_WARMUPS
         var runs = DEFAULT_RUNS
         var durationMillis = DEFAULT_DURATION_MILLIS
@@ -487,6 +498,9 @@ object HitProbe {
             require(isPowerOfTwo(residents)) { "--residents must be a positive power of two" }
             require(residents <= capacity) { "--residents must be <= --capacity" }
             require(pattern == "hot" || pattern == "cycle") { "--pattern must be hot or cycle" }
+            require(expiration in setOf("none", "write", "access", "both")) {
+                "--expiration must be none, write, access or both"
+            }
             require(workers > 0) { "--workers must be positive" }
             require(warmups >= 0 && runs > 0) { "--warmups must be >= 0 and --runs must be positive" }
             require(durationMillis > 0) { "--duration-ms must be positive" }
@@ -516,6 +530,8 @@ object HitProbe {
 
                         "--pattern" -> options.pattern = value
 
+                        "--expiration" -> options.expiration = value
+
                         "--workers" -> options.workers = parseInt(argument, value)
 
                         "--statistics" -> {
@@ -542,7 +558,7 @@ object HitProbe {
                 "usage: " +
                     (if (engine == Engine.GUAVA) "--concurrency-level N " else "") +
                     "--capacity N --residents N --pattern hot|cycle --workers N " +
-                    "--statistics on|off --warmups N --runs N --duration-ms N --output PATH"
+                    "--statistics on|off --expiration none|write|access|both --warmups N --runs N --duration-ms N --output PATH"
 
             private fun parseInt(flag: String, value: String): Int =
                 try {
@@ -570,6 +586,7 @@ object HitProbe {
             if (options.engine == Engine.GUAVA) field(json, "concurrencyLevel", options.concurrencyLevel)
             field(json, "residents", options.residents)
             field(json, "pattern", options.pattern)
+            field(json, "expiration", options.expiration)
             field(json, "workers", options.workers)
             field(json, "statistics", if (options.statistics) "on" else "off")
             field(json, "warmups", options.warmups)
@@ -581,8 +598,16 @@ object HitProbe {
             field(json, "processors", Runtime.getRuntime().availableProcessors())
             val caffeine = options.engine == Engine.CAFFEINE
             val prefix = if (caffeine) "caffeine" else "guava"
-            field(json, "${prefix}Version", if (caffeine) CAFFEINE_VERSION else "33.7.1-jre")
-            val artifact = cacheArtifact(if (caffeine) Caffeine::class.java else CacheBuilder::class.java)
+            val type = if (caffeine) Caffeine::class.java else CacheBuilder::class.java
+            val artifact = cacheArtifact(type)
+            // Guava has no Implementation-Version. Use the loaded distribution jar, never a stale pin.
+            val jar = artifact.path?.let { Path.of(it).fileName.toString() }
+            val version =
+                type.`package`.implementationVersion
+                    ?: jar?.takeIf { it.startsWith("$prefix-") && it.endsWith(".jar") }
+                        ?.removePrefix("$prefix-")
+                        ?.removeSuffix(".jar")
+            field(json, "${prefix}Version", version)
             field(json, "${prefix}JarPath", artifact.path)
             field(json, "${prefix}JarSha256", artifact.sha256)
             if (!caffeine) {

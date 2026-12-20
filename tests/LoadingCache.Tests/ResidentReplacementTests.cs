@@ -10,8 +10,7 @@ public sealed class ResidentReplacementTests
     {
         var clock = new CountingTimestampProvider();
         using ICache<int, string> cache = CacheBuilder
-            .Create<int, string>()
-            .MaximumSize(8)
+            .Create<int, string>(8)
             .MaxConcurrentLoads(2)
             .TimeProvider(clock)
             .Build();
@@ -32,8 +31,7 @@ public sealed class ResidentReplacementTests
             TaskCreationOptions.RunContinuationsAsynchronously
         );
         using ICache<int, string> cache = CacheBuilder
-            .Create<int, string>()
-            .MaximumSize(2)
+            .Create<int, string>(2)
             .MaxConcurrentLoads(4)
             .RemovalListener(notification =>
             {
@@ -67,8 +65,7 @@ public sealed class ResidentReplacementTests
     public void RepeatedSameWeightReplacementDoesNotCreatePolicyGhosts()
     {
         using ICache<int, int> cache = CacheBuilder
-            .Create<int, int>()
-            .MaximumSize(2)
+            .Create<int, int>(2)
             .MaxConcurrentLoads(4)
             .Build();
         for (int value = 0; value < 32; value++)
@@ -90,8 +87,7 @@ public sealed class ResidentReplacementTests
             TaskCreationOptions.RunContinuationsAsynchronously
         );
         using ICache<string, string> cache = CacheBuilder
-            .Create<string, string>()
-            .MaximumSize(2)
+            .Create<string, string>(2)
             .MaxConcurrentLoads(4)
             .Comparer(StringComparer.OrdinalIgnoreCase)
             .RemovalListener(current =>
@@ -119,8 +115,7 @@ public sealed class ResidentReplacementTests
     public async Task DictionaryComputeRetriesAfterResidentPutChangesRevision()
     {
         using ICache<int, int> cache = CacheBuilder
-            .Create<int, int>()
-            .MaximumSize(8)
+            .Create<int, int>(8)
             .MaxConcurrentLoads(2)
             .Build();
         SyncCacheDictionary<int, int> dictionary = cache.AsDictionary();
@@ -167,8 +162,7 @@ public sealed class ResidentReplacementTests
     public void MemoryPressureCandidateCannotRemoveAnInPlaceReplacement()
     {
         CacheEngine<int, string> engine = CacheBuilder
-            .Create<int, string>()
-            .MaximumSize(8)
+            .Create<int, string>(8)
             .MaxConcurrentLoads(2)
             .MemoryPressureEviction(TimeSpan.FromSeconds(1), trimFraction: 1, maximumTrimCount: 1)
             .CreateEngine(supportsBulkLoading: false);
@@ -187,15 +181,14 @@ public sealed class ResidentReplacementTests
     public async Task AsyncSetCreatesOneStableTaskPerResidentVersion()
     {
         await using IAsyncLoadingCache<int, string> cache = CacheBuilder
-            .Create<int, string>()
-            .MaximumSize(8)
+            .Create<int, string>(8)
             .MaxConcurrentLoads(2)
             .BuildAsyncLoading((_, _) => Task.FromResult("loader"));
-        cache.Set(1, "first");
+        cache.Put(1, "first");
         cache.TryGetTask(1, out Task<string>? first).Should().BeTrue();
         cache.TryGetTask(1, out Task<string>? sameVersion).Should().BeTrue();
         sameVersion.Should().BeSameAs(first);
-        cache.Set(1, "second");
+        cache.Put(1, "second");
         cache.TryGetTask(1, out Task<string>? second).Should().BeTrue();
         second.Should().NotBeSameAs(first);
         (await first!).Should().Be("first");
@@ -211,8 +204,7 @@ public sealed class ResidentReplacementTests
         );
         var notifications = new ConcurrentQueue<RemovalNotification<int, object>>();
         await using IAsyncLoadingCache<int, object> cache = CacheBuilder
-            .Create<int, object>()
-            .MaximumSize(8)
+            .Create<int, object>(8)
             .MaxConcurrentLoads(2)
             .RemovalListener(notification =>
             {
@@ -225,9 +217,9 @@ public sealed class ResidentReplacementTests
             .BuildAsyncLoading(
                 static (_, _) => throw new InvalidOperationException("No load should start.")
             );
-        cache.Set(1, value);
+        cache.Put(1, value);
         cache.TryGetTask(1, out Task<object>? first).Should().BeTrue();
-        cache.Set(1, value);
+        cache.Put(1, value);
         cache.TryGetTask(1, out Task<object>? second).Should().BeTrue();
         second.Should().NotBeSameAs(first);
         cache.TryGetTask(1, out Task<object>? sameVersion).Should().BeTrue();
@@ -279,7 +271,7 @@ public sealed class ResidentReplacementTests
         try
         {
             await completionEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
-            cache.Set(1, "set");
+            cache.Put(1, "set");
             cache.TryGetTask(1, out Task<string>? current).Should().BeTrue();
             (await current!).Should().Be("set");
             releaseCompletion.TrySetResult(null);
@@ -304,11 +296,10 @@ public sealed class ResidentReplacementTests
             TaskCreationOptions.RunContinuationsAsynchronously
         );
         await using var cache = OwnedCache.Create(
-            new OwnedCacheOptions<int, OwnedDisposableValue>
-            {
-                MaximumSize = 2,
-                MaximumActiveValues = 3,
-            },
+            new OwnedCacheOptions<int, OwnedDisposableValue>(
+                maximumSize: 2,
+                maximumActiveValues: 3
+            ),
             current =>
             {
                 current.Dispose();

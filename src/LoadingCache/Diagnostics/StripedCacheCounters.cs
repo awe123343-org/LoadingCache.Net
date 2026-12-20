@@ -42,7 +42,7 @@ internal enum CacheCounterKind : byte
 /// </summary>
 /// <remarks>
 /// The owner must not instantiate this type when statistics are disabled. Each
-/// increment updates one fixed stripe and uses a saturating CAS loop, so the
+/// increment updates one fixed stripe with saturating arithmetic, so the
 /// hot path has no global counter and no per-event allocation. Snapshot values
 /// are independent point-in-time reads and may be weakly consistent with one
 /// another.
@@ -103,7 +103,7 @@ internal sealed class StripedCacheCounters
             long total = 0;
             for (int index = StripePadding + counter; index < _values.Length; index += StripeStride)
             {
-                total = SaturatingAdd(total, Volatile.Read(ref _values[index]));
+                total = SaturatingAdd(total, SaturatingCounter.Read(ref _values[index]));
                 if (total == long.MaxValue)
                 {
                     break;
@@ -167,10 +167,15 @@ internal sealed class StripedCacheCounters
     private void AddToStripe(int stripe, CacheCounterKind counter, long delta)
     {
         ref long value = ref _values[stripe * StripeStride + StripePadding + (int)counter];
+        if (delta == 1)
+        {
+            SaturatingCounter.Increment(ref value);
+            return;
+        }
         while (true)
         {
             long current = Volatile.Read(ref value);
-            if (current == long.MaxValue)
+            if (current is < 0 or long.MaxValue)
             {
                 return;
             }

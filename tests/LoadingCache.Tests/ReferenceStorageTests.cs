@@ -34,7 +34,7 @@ public sealed class ReferenceStorageTests
         Key second = new(1);
         ReferenceKey<Key> firstHandle = ReferenceKey<Key>.CreateWeakForTesting(first, 123);
         ReferenceKey<Key> secondHandle = ReferenceKey<Key>.CreateWeakForTesting(second, 123);
-        IEqualityComparer<ReferenceKey<Key>> comparer = ReferenceKeyComparer<Key>.Instance;
+        IEqualityComparer<ReferenceKey<Key>> comparer = WeakKeyObjectComparer<Key>.Instance;
         comparer.GetHashCode(firstHandle).Should().Be(comparer.GetHashCode(secondHandle));
         comparer.Equals(firstHandle, secondHandle).Should().BeFalse();
         firstHandle.Matches(first).Should().BeTrue();
@@ -112,7 +112,7 @@ public sealed class ReferenceStorageTests
     {
         (ReferenceKey<Key> handle, WeakReference weakKey) = CreateWeakKey();
         ConcurrentDictionary<ReferenceKey<Key>, string> map = new(
-            ReferenceKeyComparer<Key>.Instance
+            WeakKeyObjectComparer<Key>.Instance
         )
         {
             [handle] = "old",
@@ -131,20 +131,21 @@ public sealed class ReferenceStorageTests
         Key liveKey = new(2);
         ReferenceKey<Key> liveHandle = ReferenceKey<Key>.CreateWeakForTesting(liveKey, 456);
         ConcurrentDictionary<ReferenceKey<Key>, string> map = new(
-            ReferenceKeyComparer<Key>.Instance
+            WeakKeyObjectComparer<Key>.Instance
         )
         {
             [deadHandle] = "dead",
             [liveHandle] = "live",
         };
         ForceCollection(deadKey);
-        ReferenceKey<Key> probe = ReferenceKey<Key>.CreateProbeForTesting(liveKey, 456);
+        ReferenceKey<Key> probe = ReferenceKey<Key>.CreateWeakForTesting(liveKey, 456);
         map.TryGetValue(probe, out string? value).Should().BeTrue();
         value.Should().Be("live");
         map.TryRemove(deadHandle, out string? removed).Should().BeTrue();
         removed.Should().Be("dead");
         map.TryGetValue(probe, out value).Should().BeTrue();
         value.Should().Be("live");
+        GC.KeepAlive(liveKey);
     }
 
     [Test]
@@ -153,7 +154,7 @@ public sealed class ReferenceStorageTests
         Key key = new(3);
         ReferenceKey<Key> handle = ReferenceKey<Key>.CreateWeak(key);
         ConcurrentDictionary<ReferenceKey<Key>, object> map = new(
-            ReferenceKeyComparer<Key>.Instance
+            WeakKeyObjectComparer<Key>.Instance
         );
         object oldGeneration = new();
         object newGeneration = new();

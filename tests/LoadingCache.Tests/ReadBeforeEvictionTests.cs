@@ -21,9 +21,9 @@ public sealed class ReadBeforeEvictionTests
             readStripeCapacity: 4,
             recordReadStatistics: recordStatistics
         );
-        WindowTinyLfuEnginePolicy.EngineEntryToken hot = new("hot", hash: 0);
-        WindowTinyLfuEnginePolicy.EngineEntryToken growing = new("growing", hash: 0);
-        WindowTinyLfuEnginePolicy.EngineEntryToken window = new("window", hash: 0);
+        PolicyEntry hot = new(0);
+        PolicyEntry growing = new(0);
+        PolicyEntry window = new(0);
         policy.OnPublish(hot, 1);
         policy.OnPublish(growing, 1);
         policy.OnPublish(window, 1);
@@ -36,8 +36,11 @@ public sealed class ReadBeforeEvictionTests
         policy.GetReadBufferStatistics().Queued.Should().Be(1);
         policy.OnPublish(growing, 2);
         policy.CleanUp();
-        evicted.Should().Equal(growing.Entry);
-        policy.Snapshot(hottest: true, limit: 3).Should().BeEquivalentTo([hot.Entry, window.Entry]);
+        evicted.Should().Equal(growing);
+        policy
+            .Snapshot(hottest: true, limit: 3)
+            .Should()
+            .BeEquivalentTo([hot, window], options => options.ComparingByValue<PolicyEntry>());
         policy.WeightedSize.Should().Be(2);
         policy.GetReadBufferStatistics().Dequeued.Should().Be(recordStatistics ? 1 : 0);
         policy.GetReadBufferStatistics().Queued.Should().Be(0);

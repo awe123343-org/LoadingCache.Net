@@ -148,8 +148,7 @@ internal static class Program
                 : 0;
         CallbackCounter callbacks = new();
         var builder = CacheBuilder
-            .Create<Key, Value>()
-            .MaximumSize(options.Capacity)
+            .Create<Key, Value>(options.Capacity)
             .MaxConcurrentLoads(32)
             .MaxPendingLoadKeys(64)
             .MaximumBulkKeys(32)
@@ -158,10 +157,11 @@ internal static class Program
             builder.RecordStatistics();
         if (name.StartsWith("weight", StringComparison.Ordinal))
             builder = CacheBuilder
-                .Create<Key, Value>()
-                .MaximumWeight(options.Capacity)
-                .MaximumResidentCount(options.Capacity * 4)
-                .Weigher(static (_, value) => value.Weight)
+                .CreateWeighted<Key, Value>(
+                    options.Capacity,
+                    options.Capacity * 4,
+                    static (_, value) => value.Weight
+                )
                 .MaxConcurrentLoads(32)
                 .TimeProvider(clock);
         if (options.Statistics && name.StartsWith("weight", StringComparison.Ordinal))
@@ -237,6 +237,8 @@ internal static class Program
                 misses = 0;
             int drains = 0;
             int weightChanges = 0;
+            using Process process = Process.GetCurrentProcess();
+            long cpuStarted = process.TotalProcessorTime.Ticks;
             var utcStarted = DateTimeOffset.UtcNow;
             long allocatedBefore = GC.GetTotalAllocatedBytes();
             long started = Stopwatch.GetTimestamp();
@@ -663,6 +665,8 @@ internal static class Program
             long ended = Stopwatch.GetTimestamp();
             long allocated = GC.GetTotalAllocatedBytes() - allocatedBefore;
             var utcEnded = DateTimeOffset.UtcNow;
+            process.Refresh();
+            long processCpuTicks = process.TotalProcessorTime.Ticks - cpuStarted;
             if (name == "weight-replace")
                 Check(
                     weightChanges == expectedWeightChanges,
@@ -740,7 +744,8 @@ internal static class Program
                 ended,
                 (double)(ended - started) / Stopwatch.Frequency,
                 allocated,
-                true
+                true,
+                ProcessCpuTicks: processCpuTicks
             );
         }
         finally
@@ -777,10 +782,7 @@ internal static class Program
 
     private static Sample ReferenceCleanup(string name, Options options, int index)
     {
-        var builder = CacheBuilder
-            .Create<Key, Value>()
-            .MaximumSize(options.Capacity)
-            .MaxConcurrentLoads(1);
+        var builder = CacheBuilder.Create<Key, Value>(options.Capacity).MaxConcurrentLoads(1);
         if (name == "weak-key-cleanup")
             builder.WeakKeys();
         else
@@ -873,8 +875,7 @@ internal static class Program
             try
             {
                 var builder = CacheBuilder
-                    .Create<Key, Value>()
-                    .MaximumSize(_options.Capacity)
+                    .Create<Key, Value>(_options.Capacity)
                     .MaxConcurrentLoads(32);
                 if (_options.Statistics)
                     builder.RecordStatistics();
@@ -1198,7 +1199,8 @@ internal static class Program
         [property: JsonInclude] long EndedTimestamp,
         double Seconds,
         [property: JsonInclude] long AllocatedBytes,
-        [property: JsonInclude] bool Validated
+        [property: JsonInclude] bool Validated,
+        [property: JsonInclude] long? ProcessCpuTicks = null
     );
 
     private sealed record Options(

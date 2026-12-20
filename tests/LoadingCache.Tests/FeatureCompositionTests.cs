@@ -11,8 +11,7 @@ public sealed class FeatureCompositionTests
     {
         var loader = new GatedBulkLoader();
         await using var cache = CacheBuilder
-            .Create<int, int>()
-            .MaximumSize(8)
+            .Create<int, int>(8)
             .MaxConcurrentLoads(1)
             .MaxPendingLoadKeys(2)
             .MaximumBulkKeys(2)
@@ -58,7 +57,7 @@ public sealed class FeatureCompositionTests
         try
         {
             await allJoined.Task.WaitAsync(TimeSpan.FromSeconds(10), CancellationToken.None);
-            CacheStatistics during = cache.GetStatistics();
+            CacheStatistics during = cache.Statistics;
             during.Misses.Should().Be(200);
             during.LoadsStarted.Should().Be(1);
             during.BulkLoads.Should().Be(1);
@@ -73,15 +72,14 @@ public sealed class FeatureCompositionTests
         }
 
         results.Should().OnlyContain(result => result[1] == 10 && result[2] == 20);
-        cache.GetStatistics().LoadSuccesses.Should().Be(1);
+        cache.Statistics.LoadSuccesses.Should().Be(1);
     }
 
     [Test]
     public void WeakDictionaryConditionalOperationsUseValueIdentity()
     {
         using var cache = CacheBuilder
-            .Create<int, EqualValue>()
-            .MaximumSize(8)
+            .Create<int, EqualValue>(8)
             .MaxConcurrentLoads(2)
             .WeakValues()
             .Build();
@@ -111,8 +109,7 @@ public sealed class FeatureCompositionTests
             TaskCreationOptions.RunContinuationsAsynchronously
         );
         using var cache = CacheBuilder
-            .Create<object, object>()
-            .MaximumSize(8)
+            .Create<object, object>(8)
             .MaxConcurrentLoads(2)
             .WeakKeys()
             .WeakValues()
@@ -147,8 +144,7 @@ public sealed class FeatureCompositionTests
             TaskCreationOptions.RunContinuationsAsynchronously
         );
         using var cache = CacheBuilder
-            .Create<int, object>()
-            .MaximumSize(8)
+            .Create<int, object>(8)
             .MaxConcurrentLoads(2)
             .WeakValues()
             .NotificationCapacity(4)

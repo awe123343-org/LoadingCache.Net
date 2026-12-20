@@ -1,59 +1,6 @@
-using System.Diagnostics.CodeAnalysis;
 using JetBrains.Annotations;
 
 namespace LoadingCache;
-
-/// <summary>
-/// An asynchronous, bounded cache whose values are populated by a fixed loader.
-/// </summary>
-/// <typeparam name="TKey">The key type.</typeparam>
-/// <typeparam name="TValue">The value type.</typeparam>
-[PublicAPI]
-public interface IAsyncLoadingCache<TKey, TValue> : IAsyncCache<TKey, TValue>
-    where TKey : notnull
-    where TValue : notnull
-{
-    /// <summary>
-    /// Gets a value, loading it when the current entry is absent or expired.
-    /// </summary>
-    /// <param name="key">The key to load.</param>
-    /// <param name="cancellationToken">The token for this caller's wait only.</param>
-    /// <returns>The cached or loaded value.</returns>
-    ValueTask<TValue> GetAsync(TKey key, CancellationToken cancellationToken = default);
-
-    /// <summary>Reloads or loads a key and observes the shared refresh result.</summary>
-    ValueTask<TValue> RefreshAsync(TKey key, CancellationToken cancellationToken = default);
-
-    /// <summary>Gets and loads a sequence of keys.</summary>
-    ValueTask<IReadOnlyDictionary<TKey, TValue>> GetAllAsync(
-        IEnumerable<TKey> keys,
-        CancellationToken cancellationToken = default
-    );
-
-    /// <summary>
-    /// Attempts to get a currently resident, non-expired value without loading.
-    /// </summary>
-    /// <param name="key">The key to look up.</param>
-    /// <param name="value">The value when the lookup succeeds.</param>
-    /// <returns><see langword="true"/> when a resident value was found.</returns>
-    bool TryGet(TKey key, [MaybeNullWhen(false)] out TValue value);
-
-    /// <summary>
-    /// Replaces the current value for a key.
-    /// </summary>
-    /// <param name="key">The key to update.</param>
-    /// <param name="value">The value to store.</param>
-    // Keep the published Set operation: renaming it breaks cache implementations and consumers.
-#pragma warning disable CA1716
-    void Set(TKey key, TValue value);
-#pragma warning restore CA1716
-
-    /// <summary>
-    /// Gets a point-in-time statistics snapshot.
-    /// </summary>
-    /// <returns>A statistics snapshot.</returns>
-    CacheStatistics GetStatistics();
-}
 
 /// <summary>
 /// A point-in-time cache statistics snapshot.

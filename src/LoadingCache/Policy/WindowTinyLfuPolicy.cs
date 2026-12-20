@@ -6,7 +6,7 @@ namespace LoadingCache.Policy;
 // https://github.com/ben-manes/caffeine/blob/836b65c0a83e5d1641ded9c6de578654bc04b2e9/caffeine/src/main/java/com/github/benmanes/caffeine/cache/BoundedLocalCache.java
 // Copyright 2026 Ben Manes. The adaptive hill-climber comparison references Caffeine's
 // WindowClimber at commit d885a95eee51fdfe13f450fd9cba80f58f7e0def. This implementation
-// retains the fixed stable formula and tiny-cache adjustments selected in ADR-0002.
+// uses the local recency guard and tiny-cache adjustments described in ADR-0002.
 // The node ownership, long-weight accounting, maintenance budget, and seeded jitter are
 // original .NET implementation work. This is an algorithm adaptation, not a source-compatible
 // port or a claim of upstream endorsement.
@@ -21,17 +21,20 @@ internal sealed class WindowTinyLfuPolicy<T>
     private const int QueueTransferThreshold = 1_000;
 
     private readonly long _ownerId = PolicyOwnerIds.Next();
-    private readonly PolicyDeque<T> _window = new(PolicyQueue.Window);
-    private readonly PolicyDeque<T> _probation = new(PolicyQueue.Probation);
-    private readonly PolicyDeque<T> _protected = new(PolicyQueue.Protected);
+    private readonly PolicyDeque<T> _window;
+    private readonly PolicyDeque<T> _probation;
+    private readonly PolicyDeque<T> _protected;
+    private readonly bool _unitWeight;
     private readonly FrequencySketch _sketch;
     private readonly bool _lazySketch;
     private readonly bool _adaptive;
-    private readonly Random _jitter;
+    private readonly int _jitterSeed;
+    private Random? _jitter;
     private PolicyNode<T>? _candidateHead;
     private PolicyNode<T>? _candidateTail;
     private int? _maximumCount;
     private long _hitsInSample;
+    private long _windowHits;
     private double _previousSampleHitRate;
     internal long Maximum { get; private set; }
     internal long WeightedSize { get; private set; }
@@ -46,7 +49,8 @@ internal sealed class WindowTinyLfuPolicy<T>
         uint seed = 0x9E3779B9u,
         bool adaptive = true,
         int? maximumCount = null,
-        bool lazySketch = false
+        bool lazySketch = false,
+        bool unitWeight = false
     )
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maximum);
@@ -59,13 +63,17 @@ internal sealed class WindowTinyLfuPolicy<T>
             );
         }
 
+        _unitWeight = unitWeight;
+        _window = new(PolicyQueue.Window, unitWeight);
+        _probation = new(PolicyQueue.Probation, unitWeight);
+        _protected = new(PolicyQueue.Protected, unitWeight);
         Maximum = maximum;
         WindowMaximum = InitialWindowMaximum(maximum);
         ProtectedMaximum = InitialProtectedMaximum(maximum - WindowMaximum);
         _adaptive = adaptive;
         _maximumCount = maximumCount;
         _lazySketch = lazySketch;
-        _jitter = new Random(unchecked((int)(seed == 0 ? 0xA341316Cu : seed)));
+        _jitterSeed = unchecked((int)(seed == 0 ? 0xA341316Cu : seed));
         StepSize = maximum <= 512 ? StepMagnitude(maximum) : -StepMagnitude(maximum);
         _sketch = new FrequencySketch(seed);
         if (!lazySketch)
@@ -153,7 +161,9 @@ internal sealed class WindowTinyLfuPolicy<T>
     private IReadOnlyList<PolicyNode<T>> AddCore(PolicyNode<T> node, bool deferEviction)
     {
         ArgumentNullException.ThrowIfNull(node);
-        node.Claim(_ownerId);
+        if (_unitWeight)
+            ArgumentOutOfRangeException.ThrowIfNotEqual(node.Weight, 1L);
+        node.Claim(_ownerId, _unitWeight);
 
         if (node.Weight > Maximum)
         {
@@ -187,7 +197,7 @@ internal sealed class WindowTinyLfuPolicy<T>
         return CombineEvictions(evicted, drained);
     }
 
-    internal bool RecordAccess(PolicyNode<T> node)
+    internal bool RecordAccess(PolicyNode<T> node, int hits = 1)
     {
         ArgumentNullException.ThrowIfNull(node);
         if (!IsOwnedLiveNode(node))
@@ -195,17 +205,22 @@ internal sealed class WindowTinyLfuPolicy<T>
             return false;
         }
 
-        _sketch.Increment(node.Hash);
-        _hitsInSample++;
+        if (hits == 1)
+            _sketch.Increment(node.Hash);
+        else
+            _sketch.IncrementMany(node.Hash, hits);
+        _hitsInSample += hits;
 
         switch (node.Queue)
         {
             case PolicyQueue.Window:
+                if (node.Weight != 0)
+                    _windowHits += hits;
                 _window.MoveLast(node);
                 break;
             case PolicyQueue.Probation:
-                ClearCandidate(node);
                 _probation.Remove(node);
+                ClearCandidate(node);
                 _protected.AddLast(node);
                 int budget = QueueTransferThreshold;
                 DemoteProtectedToMaximum(ref budget);
@@ -227,16 +242,31 @@ internal sealed class WindowTinyLfuPolicy<T>
         MissesInSample++;
     }
 
-    internal IReadOnlyList<PolicyNode<T>> Remove(PolicyNode<T> node)
+    internal IReadOnlyList<PolicyNode<T>> Remove(PolicyNode<T> node) =>
+        TryRemove(node) ? [node] : [];
+
+    internal bool TryRemove(PolicyNode<T> node)
     {
         ArgumentNullException.ThrowIfNull(node);
         if (!IsOwnedLiveNode(node))
         {
-            return [];
+            return false;
         }
 
         RetireNode(node);
-        return [node];
+        return true;
+    }
+
+    // Clear owns every queue. Retire in cold snapshot order without copying the
+    // queues or retaining a second array of references to the whole cache.
+    internal PolicyNode<T>? RetireFirst()
+    {
+        PolicyNode<T>? node = _probation.Head ?? _window.Head ?? _protected.Head;
+        if (node is not null)
+        {
+            RetireNode(node);
+        }
+        return node;
     }
 
     internal IReadOnlyList<PolicyNode<T>> UpdateWeight(PolicyNode<T> node, long weight)
@@ -262,6 +292,8 @@ internal sealed class WindowTinyLfuPolicy<T>
             return [];
         }
 
+        if (_unitWeight)
+            ArgumentOutOfRangeException.ThrowIfNotEqual(weight, 1L);
         long oldWeight = node.Weight;
         if (oldWeight == weight)
         {
@@ -269,8 +301,8 @@ internal sealed class WindowTinyLfuPolicy<T>
         }
 
         PolicyQueue queue = node.Queue;
-        ClearCandidate(node);
         RemoveFromQueue(node);
+        ClearCandidate(node);
         WeightedSize -= oldWeight;
         node.SetWeight(weight);
 
@@ -307,6 +339,105 @@ internal sealed class WindowTinyLfuPolicy<T>
         return DrainEvictions(budget);
     }
 
+    internal void EvictEntries(List<PolicyNode<T>> destination)
+    {
+        // A size-only batch arriving at a full main segment needs exactly
+        // one admission per excess window entry. Until selected, candidates
+        // are ineligible for eviction. With a probation victim available, we
+        // can compare in FIFO order before linking a winning candidate. The
+        // probation count stays constant on a win or a loss, so neither the
+        // protected nor the window fallback is used.
+        long excess = WeightedSize - Maximum;
+        if (
+            _unitWeight
+            && _maximumCount == Maximum
+            && excess is > 0 and <= int.MaxValue / 2
+            && _window.WeightedSize - WindowMaximum == excess
+            && _candidateHead is null
+            && _probation.Count != 0
+        )
+        {
+            int budget = int.MaxValue;
+            do
+            {
+                destination.Add(EvictWindowHead(ref budget));
+            } while (--excess != 0);
+            return;
+        }
+        DrainEvictions(int.MaxValue, destination);
+    }
+
+    // When a unit-weight batch fits, every window overflow becomes
+    // eligible probation in FIFO order. No candidate can lose admission.
+    internal bool CanFill(int count) =>
+        _unitWeight
+        && _maximumCount == Maximum
+        && count <= Maximum - WeightedSize
+        && _candidateHead is null
+        && _window.WeightedSize <= WindowMaximum;
+
+    internal void FillOne(PolicyNode<T> node)
+    {
+        ArgumentOutOfRangeException.ThrowIfNotEqual(node.Weight, 1L);
+        node.Claim(_ownerId, unitWeight: true);
+        _window.AddLast(node);
+        WeightedSize++;
+        EnsureSketchInitializedIfThresholdReached();
+        RecordMiss(node.Hash);
+        if (_window.WeightedSize > WindowMaximum)
+            _probation.AddLast(_window.RemoveFirst()!);
+    }
+
+    // At a full size limit the moving window has exactly one candidate.
+    internal PolicyNode<T>? WindowHead => _window.Head;
+
+    // Dedicated unit batches check the adaptive sample once per pass.
+    // The general FIFO must hand off to maintenance at the boundary.
+    internal bool CanAdmitOne =>
+        CanAdmitUnit
+        && (!_adaptive || (Adjustment == 0 && _hitsInSample + MissesInSample + 1 < SampleLimit()));
+
+    internal bool AdaptationDue =>
+        _adaptive
+        && _sketch.IsInitialized
+        && (Adjustment != 0 || _hitsInSample + MissesInSample >= SampleLimit());
+
+    internal bool CanAdmitUnit =>
+        _unitWeight
+        && _maximumCount == Maximum
+        && WeightedSize == Maximum
+        && _window.WeightedSize == WindowMaximum
+        && _candidateHead is null
+        && _probation.Count != 0
+        && _protected.WeightedSize <= ProtectedMaximum
+        && _sketch.IsInitialized;
+
+    internal PolicyNode<T> AdmitOne(PolicyNode<T> incoming)
+    {
+        ArgumentOutOfRangeException.ThrowIfNotEqual(incoming.Weight, 1L);
+        incoming.Claim(_ownerId, unitWeight: true);
+        _window.AddLast(incoming);
+        WeightedSize++;
+        RecordMiss(incoming.Hash);
+        int budget = int.MaxValue;
+        return EvictWindowHead(ref budget);
+    }
+
+    private PolicyNode<T> EvictWindowHead(ref int budget)
+    {
+        var candidate = _window.Head!;
+        var victim = _probation.FirstEligible(ref budget)!;
+        if (ShouldAdmit(candidate, victim))
+        {
+            _window.Remove(candidate);
+            _probation.AddLast(candidate);
+            RetireNode(victim);
+            return victim;
+        }
+        RetireNode(candidate);
+        return candidate;
+    }
+
     internal IReadOnlyList<PolicyNode<T>> SetMaximum(long maximum)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maximum);
@@ -331,8 +462,7 @@ internal sealed class WindowTinyLfuPolicy<T>
         ProtectedMaximum = Math.Min(targetProtected, targetMain);
         _sketch.EnsureCapacity(EstimatedEntryCount(maximum, _maximumCount));
         _sketch.ResetSampleCount();
-        _hitsInSample = 0;
-        MissesInSample = 0;
+        ResetSample();
         _previousSampleHitRate = 0;
         StepSize = maximum <= 512 ? StepMagnitude(maximum) : -StepMagnitude(maximum);
         Adjustment = 0;
@@ -383,7 +513,10 @@ internal sealed class WindowTinyLfuPolicy<T>
         return DrainEvictions(remainingBudget);
     }
 
-    private IReadOnlyList<PolicyNode<T>> DrainEvictions(int budget = int.MaxValue)
+    private IReadOnlyList<PolicyNode<T>> DrainEvictions(
+        int budget = int.MaxValue,
+        List<PolicyNode<T>>? evicted = null
+    )
     {
         ArgumentOutOfRangeException.ThrowIfNegative(budget);
         if (budget == 0)
@@ -391,7 +524,6 @@ internal sealed class WindowTinyLfuPolicy<T>
             return [];
         }
 
-        List<PolicyNode<T>>? evicted = null;
         int remainingBudget = budget;
 
         MoveWindowToMain(ref remainingBudget);
@@ -617,8 +749,7 @@ internal sealed class WindowTinyLfuPolicy<T>
             }
 
             _window.Remove(node);
-            _probation.AddLast(node);
-            MarkCandidate(node);
+            AddProbationCandidate(node);
             budget--;
         }
     }
@@ -726,28 +857,21 @@ internal sealed class WindowTinyLfuPolicy<T>
         return true;
     }
 
-    private void MarkCandidate(PolicyNode<T> node)
+    private void AddProbationCandidate(PolicyNode<T> node)
     {
-        if (node.IsCandidate)
-        {
-            return;
-        }
-
-        if (node.Queue == PolicyQueue.Probation)
-        {
-            _probation.MakeIneligible(node);
-        }
-
+        // A candidate joins probation ineligible. Link it into the eligible
+        // order only if it survives the admission comparison in this queue.
         node.IsCandidate = true;
-        node.CandidatePrevious = _candidateTail;
-        node.CandidateNext = null;
+        _probation.AddLast(node);
+        node.SelectionPrevious = _candidateTail;
+        node.SelectionNext = null;
         if (_candidateTail is null)
         {
             _candidateHead = node;
         }
         else
         {
-            _candidateTail.CandidateNext = node;
+            _candidateTail.SelectionNext = node;
         }
 
         _candidateTail = node;
@@ -760,15 +884,15 @@ internal sealed class WindowTinyLfuPolicy<T>
             return;
         }
 
-        PolicyNode<T>? previous = node.CandidatePrevious;
-        PolicyNode<T>? next = node.CandidateNext;
+        PolicyNode<T>? previous = node.SelectionPrevious;
+        PolicyNode<T>? next = node.SelectionNext;
         if (previous is null)
         {
             _candidateHead = next;
         }
         else
         {
-            previous.CandidateNext = next;
+            previous.SelectionNext = next;
         }
 
         if (next is null)
@@ -777,12 +901,12 @@ internal sealed class WindowTinyLfuPolicy<T>
         }
         else
         {
-            next.CandidatePrevious = previous;
+            next.SelectionPrevious = previous;
         }
 
         node.IsCandidate = false;
-        node.CandidatePrevious = null;
-        node.CandidateNext = null;
+        node.SelectionPrevious = null;
+        node.SelectionNext = null;
         if (node.Queue == PolicyQueue.Probation)
         {
             _probation.MakeEligible(node);
@@ -803,13 +927,15 @@ internal sealed class WindowTinyLfuPolicy<T>
             return false;
         }
 
-        return _jitter.Next(128) == 0;
+        // Preserve the seeded sequence. Only candidates at the threshold
+        // or above that failed the frequency comparison need a random draw.
+        return (_jitter ??= new Random(_jitterSeed)).Next(128) == 0;
     }
 
     private void RetireNode(PolicyNode<T> node)
     {
-        ClearCandidate(node);
         RemoveFromQueue(node);
+        ClearCandidate(node);
         WeightedSize -= node.Weight;
         node.Retire();
     }
@@ -854,13 +980,19 @@ internal sealed class WindowTinyLfuPolicy<T>
         }
     }
 
+    private void ResetSample()
+    {
+        _hitsInSample = 0;
+        _windowHits = 0;
+        MissesInSample = 0;
+    }
+
     private void DetermineAdjustment()
     {
         if (!_sketch.IsInitialized)
         {
             _previousSampleHitRate = 0;
-            _hitsInSample = 0;
-            MissesInSample = 0;
+            ResetSample();
             return;
         }
 
@@ -873,6 +1005,18 @@ internal sealed class WindowTinyLfuPolicy<T>
         double hitRate = (double)_hitsInSample / requestCount;
         double hitRateChange = hitRate - _previousSampleHitRate;
         double amount = hitRateChange >= 0 ? StepSize : -StepSize;
+        // A 1/16 step can erase the initial 1% window down to one unit.
+        // Before doing so, compare the window's share of hits with its
+        // share of capacity after the opposite probe. Expand only if the
+        // existing hits already justify that much space.
+        if (
+            Maximum > 512
+            && WindowMaximum > 1
+            && -amount >= WindowMaximum - 1
+            && _windowHits > _hitsInSample * ((WindowMaximum - amount) / Maximum)
+        )
+            amount = -amount;
+
         double nextMagnitude =
             Math.Abs(hitRateChange) >= HillClimberRestartThreshold
                 ? StepMagnitude(Maximum)
@@ -882,8 +1026,7 @@ internal sealed class WindowTinyLfuPolicy<T>
         _previousSampleHitRate = hitRate;
         Adjustment = TruncateTowardZero(amount);
         StepSize = amount < 0 ? -nextMagnitude : nextMagnitude;
-        _hitsInSample = 0;
-        MissesInSample = 0;
+        ResetSample();
     }
 
     private static long TruncateTowardZero(double value)
@@ -941,8 +1084,8 @@ internal sealed class WindowTinyLfuPolicy<T>
 
             if (fromProbation)
             {
-                ClearCandidate(node);
                 _probation.Remove(node);
+                ClearCandidate(node);
             }
             else
             {
@@ -989,8 +1132,7 @@ internal sealed class WindowTinyLfuPolicy<T>
             }
 
             _window.Remove(node);
-            _probation.AddLast(node);
-            MarkCandidate(node);
+            AddProbationCandidate(node);
             remaining -= node.Weight;
             budget--;
         }
@@ -1009,12 +1151,20 @@ internal sealed class WindowTinyLfuPolicy<T>
     {
         private readonly PolicyQueue _queue;
 
-        internal PolicyDeque(PolicyQueue queue)
+        // A size-bound cache has no zero-weight nodes. The primary order
+        // already indexes positive nodes. Only probation can hold candidates,
+        // so only its independent eligibility order needs separate links.
+        private readonly bool _unitWeight;
+        private readonly bool _needsEligibility;
+
+        internal PolicyDeque(PolicyQueue queue, bool unitWeight)
         {
             _queue = queue;
+            _unitWeight = unitWeight;
+            _needsEligibility = !unitWeight || queue == PolicyQueue.Probation;
         }
 
-        private PolicyNode<TValue>? Head { get; set; }
+        internal PolicyNode<TValue>? Head { get; private set; }
 
         private PolicyNode<TValue>? Tail { get; set; }
 
@@ -1096,6 +1246,12 @@ internal sealed class WindowTinyLfuPolicy<T>
             Tail = node;
             Count++;
             WeightedSize = checked(WeightedSize + node.Weight);
+            if (_unitWeight)
+            {
+                if (_needsEligibility && !node.IsCandidate)
+                    AddEligibleLast(node);
+                return;
+            }
             if (node.Weight > 0)
             {
                 AddPositiveLast(node);
@@ -1107,7 +1263,7 @@ internal sealed class WindowTinyLfuPolicy<T>
             }
 
             AddEligibleLast(node);
-            if (node.Weight > 0)
+            if (!_unitWeight && node.Weight > 0)
             {
                 AddEligiblePositiveLast(node);
             }
@@ -1140,16 +1296,16 @@ internal sealed class WindowTinyLfuPolicy<T>
                 next.Previous = previous;
             }
 
-            if (!node.IsCandidate)
+            if (_needsEligibility && !node.IsCandidate)
             {
                 RemoveEligible(node);
-                if (node.Weight > 0)
+                if (!_unitWeight && node.Weight > 0)
                 {
                     RemoveEligiblePositive(node);
                 }
             }
 
-            if (node.Weight > 0)
+            if (!_unitWeight && node.Weight > 0)
             {
                 RemovePositive(node);
             }
@@ -1189,7 +1345,9 @@ internal sealed class WindowTinyLfuPolicy<T>
             node.Next = null;
             Tail!.Next = node;
             Tail = node;
-            if (node.Weight > 0)
+            if (!_needsEligibility)
+                return;
+            if (!_unitWeight && node.Weight > 0)
             {
                 RemovePositive(node);
                 AddPositiveLast(node);
@@ -1202,7 +1360,7 @@ internal sealed class WindowTinyLfuPolicy<T>
 
             RemoveEligible(node);
             AddEligibleLast(node);
-            if (node.Weight == 0)
+            if (_unitWeight || node.Weight == 0)
             {
                 return;
             }
@@ -1227,6 +1385,10 @@ internal sealed class WindowTinyLfuPolicy<T>
             ISet<PolicyNode<TValue>>? excluded = null
         )
         {
+            // Exclusions are used only for Int64 overflow. A unit weight
+            // times any Int32 resident count cannot reach that path.
+            if (_unitWeight)
+                return budget > 0 ? Head : null;
             if (PositiveHead is null || budget <= 0)
             {
                 return null;
@@ -1263,6 +1425,8 @@ internal sealed class WindowTinyLfuPolicy<T>
             ISet<PolicyNode<TValue>>? excluded = null
         )
         {
+            if (_unitWeight)
+                return FirstEligible(ref budget);
             if (EligiblePositiveHead is null || budget <= 0)
             {
                 return null;
@@ -1296,21 +1460,9 @@ internal sealed class WindowTinyLfuPolicy<T>
 
         internal PolicyNode<TValue>? FirstEligible(ref int budget)
         {
-            return EligibleHead is null || budget <= 0 ? null : EligibleHead;
-        }
-
-        internal void MakeIneligible(PolicyNode<TValue> node)
-        {
-            if (node.IsCandidate)
-            {
-                return;
-            }
-
-            RemoveEligible(node);
-            if (node.Weight > 0)
-            {
-                RemoveEligiblePositive(node);
-            }
+            if (budget <= 0)
+                return null;
+            return _needsEligibility ? EligibleHead : Head;
         }
 
         internal void MakeEligible(PolicyNode<TValue> node)
@@ -1321,7 +1473,7 @@ internal sealed class WindowTinyLfuPolicy<T>
             }
 
             AddEligibleLast(node);
-            if (node.Weight > 0)
+            if (!_unitWeight && node.Weight > 0)
             {
                 AddEligiblePositiveLast(node);
             }
@@ -1371,15 +1523,15 @@ internal sealed class WindowTinyLfuPolicy<T>
 
         private void AddEligibleLast(PolicyNode<TValue> node)
         {
-            node.EligiblePrevious = EligibleTail;
-            node.EligibleNext = null;
+            node.SelectionPrevious = EligibleTail;
+            node.SelectionNext = null;
             if (EligibleTail is null)
             {
                 EligibleHead = node;
             }
             else
             {
-                EligibleTail.EligibleNext = node;
+                EligibleTail.SelectionNext = node;
             }
 
             EligibleTail = node;
@@ -1387,15 +1539,15 @@ internal sealed class WindowTinyLfuPolicy<T>
 
         private void RemoveEligible(PolicyNode<TValue> node)
         {
-            PolicyNode<TValue>? previous = node.EligiblePrevious;
-            PolicyNode<TValue>? next = node.EligibleNext;
+            PolicyNode<TValue>? previous = node.SelectionPrevious;
+            PolicyNode<TValue>? next = node.SelectionNext;
             if (previous is null)
             {
                 EligibleHead = next;
             }
             else
             {
-                previous.EligibleNext = next;
+                previous.SelectionNext = next;
             }
 
             if (next is null)
@@ -1404,11 +1556,11 @@ internal sealed class WindowTinyLfuPolicy<T>
             }
             else
             {
-                next.EligiblePrevious = previous;
+                next.SelectionPrevious = previous;
             }
 
-            node.EligiblePrevious = null;
-            node.EligibleNext = null;
+            node.SelectionPrevious = null;
+            node.SelectionNext = null;
         }
 
         private void AddEligiblePositiveLast(PolicyNode<TValue> node)

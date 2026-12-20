@@ -1,6 +1,31 @@
 # Release readiness
 
-**The proposed 0.2.0 release remains experimental: no support SLA, and public APIs may still change.** Feature implementation, source-specific verification and release approval are separate. The final merge/publish decision belongs to the owner.
+**0.5.0 is unreleased and experimental.** Public APIs may still change
+and there is no support SLA. Release approval belongs to the owner.
+
+## 0.5.0 qualification
+
+This working tree targets version `0.5.0` for both packages. The
+[breaking API](migration-0.5.md), [entry and flight model](adr/0018-entry-ownership.md)
+and [independent key mutations](adr/0019-independent-key-writes.md)
+are included in build P. See the [engineering handoff](benchmarks/redesign-20261219/README.md#handoff-for-050). Earlier approvals and hosted jobs apply only
+to their own revisions.
+
+| Check                 | Status for the 0.5.0 candidate                                                                                                                                                                                                                                                                                                            |
+| --------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Build and tests       | **Passed locally.** macOS and Linux arm64 Release builds each passed 3,399 tests across .NET 8.0.34, 10.0.16 and 11.0.1. No failures or skips. [Environment and checks](benchmarks/redesign-20261219/parallel/validation.md).                                                                                                             |
+| API and packages      | **Passed locally.** Both public signatures, eleven negative controls, two local validation packages with symbols, Core and DI package-only clients and six examples per runtime. Three sample hosts passed on each platform.                                                                                                              |
+| Ordering and policy   | **Passed tested cases.** Deterministic races include a stalled writer, full journals, permits, expiry and clear. Joint histories, resizing and [policy replay](benchmarks/redesign-20261219/parallel/decisions.md) cover .NET 8 and 10 or the specified probe runtime.                                                                    |
+| Performance           | All 48 [matched comparisons](benchmarks/redesign-20261219/parallel/paired.md) reduced elapsed and CPU cost versus the original checkout. Against the preceding candidate, mixed writes improved and single-writer insertion slowed down. [Comparisons and tradeoffs](benchmarks/redesign-20261219/parallel.md).                           |
+| Loading and admission | **Passed locally.** All 72,000 normal arrivals completed across 12 runs on .NET 8 and 10. Normal p99 ranged from 25.27 to 31.81 ms against a 250 ms limit. Both runtimes passed three fault controls each and rejected 23 mutated records each. [Results](benchmarks/redesign-20261219/parallel/services.md#loading-expiry-and-overload). |
+| Resident HTTP service | **Inconclusive on both runtimes.** All 3.6 million measured requests succeeded. Control p99 varied by up to 71.73% on .NET 8 and 50.16% on .NET 10. The [5% budget](v1-service-profile.md) remains open. [All arms and tail distributions](benchmarks/redesign-20261219/parallel/services.md).                                            |
+| Stability             | All 12 local 30-minute fixtures passed. Eight-hour endurance in progress. See [soak and endurance](benchmarks/redesign-20261219/stability.md).                                                                                                                                                                                            |
+| Native AOT            | Eight trim and native jobs passed on macOS arm64. Other platforms **Not run**. Cross-platform native qualification is separate from managed publication.                                                                                                                                                                                  |
+| Hosted release checks | **Not run for this working tree.** Windows, Linux and macOS managed CI, immutable package checks and remote Source Link retrieval remain outstanding.                                                                                                                                                                                     |
+
+**Publication requires owner approval.** No tag or publication was made.
+Pushing this version change to `main` triggers the [NuGet workflow](nuget-publishing.md).
+Review the gates before authorising that action.
 
 ## Earlier published artifacts
 
@@ -10,7 +35,7 @@ version **0.1.0-alpha.1.2** were published by [GitHub run 35413554855, attempt 2
 
 Verification, package consumers, immutable manifest checks, OIDC login and both package/symbol pushes succeeded. Downloaded public nupkg entry payloads matched CI artifacts byte-for-byte, excluding NuGet's added `.signature.p7s`; signature presence, not independent cryptographic trust, was checked. Original published revisions remain historical evidence, not aliases for subsequently amended documentation commits.
 
-The [publishing workflow](nuget-publishing.md) publishes official versions when `VERSION` changes on main, and alpha snapshots through manual dispatch. Both paths require the shared correctness and package-consumer gates. The proposed change is 0.1.0 → 0.2.0; a version number does not imply stable APIs or universal qualification.
+The [publishing workflow](nuget-publishing.md) publishes official versions when `VERSION` changes on main, and alpha snapshots through manual dispatch. Both paths require the shared correctness and package-consumer gates. The following 0.2.0 evidence applies only to that earlier source.
 
 ## 0.2.0 qualification
 
@@ -65,7 +90,7 @@ its test totals, long runs and service numbers are not current-source substitute
 
 Most large local test/qualification artifacts are intentionally not committed. Their recorded paths/hashes identify local evidence, not publicly downloadable raw data. Curated benchmark archives retain their own provenance and negative outcomes. A test count alone does not establish feature or platform completeness.
 
-## Remaining gates and limitations
+## Historical 0.2.0 gates and limitations
 
 - **Resident service precision:** the predeclared 5% CPU/p99 gate remains **Inconclusive**, now with the 0.2.0 evidence above. Earlier control-only diagnostics also reproduced A/A tail variation without a cache. This neither proves a cache regression nor waives the gate. [Historical diagnostic](v1-service-precision-diagnostic-20260918.md).
 - **Endurance scope:** the eight-hour run covers one macOS ARM64 .NET 10 machine; it is not Linux, x64 or high-core endurance evidence. Experimental availability is not universal platform, security or API stability sign-off.

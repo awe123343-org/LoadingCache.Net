@@ -31,10 +31,9 @@ from xml.sax.saxutils import escape as xml_escape
 
 ROOT = Path(__file__).resolve().parent.parent
 RID = "osx-arm64"
-TFM_RUNTIME_VERSIONS = {"net8.0": "8.0.31", "net10.0": "10.0.12"}
+TFM_RUNTIME_VERSIONS = {"net8.0": "8.0.34", "net10.0": "10.0.16"}
 TFM_RUNTIME_HOST_DIRECTORIES = {
-    "net8.0": Path("artifacts/runtime8"),
-    "net10.0": Path("artifacts/runtime10"),
+    tfm: Path("artifacts") / f"runtime-{version}" for tfm, version in TFM_RUNTIME_VERSIONS.items()
 }
 SAMPLES = {
     "core": {

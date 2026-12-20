@@ -19,8 +19,7 @@ public sealed class ListenerIntegrationTests
             TaskCreationOptions.RunContinuationsAsynchronously
         );
         using ICache<int, string> cache = CacheBuilder
-            .Create<int, string>()
-            .MaximumSize(4)
+            .Create<int, string>(4)
             .MaxConcurrentLoads(4)
             .RemovalListener(notification =>
             {
@@ -51,8 +50,7 @@ public sealed class ListenerIntegrationTests
             TaskCreationOptions.RunContinuationsAsynchronously
         );
         using ICache<int, string> cache = CacheBuilder
-            .Create<int, string>()
-            .MaximumSize(1)
+            .Create<int, string>(1)
             .MaxConcurrentLoads(4)
             .EvictionListener(notification => observed.TrySetResult(notification))
             .RecordStatistics()
@@ -85,7 +83,7 @@ public sealed class ListenerIntegrationTests
         observed.Should().NotBeNull();
         observed!.Value.Cause.Should().Be(RemovalCause.Size);
         observed.Value.Key.Should().Be(1);
-        await Eventually(() => cache.GetNotificationStatistics().DroppedSchedule >= 1);
+        await Eventually(() => cache.NotificationStatistics.DroppedSchedule >= 1);
         cache.TryGet(2, out string? current).Should().BeTrue();
         current.Should().Be("two");
     }
@@ -127,8 +125,7 @@ public sealed class ListenerIntegrationTests
     public async Task ListenerFailureIsObservedAndDoesNotCorruptTheCache()
     {
         using ICache<int, string> cache = CacheBuilder
-            .Create<int, string>()
-            .MaximumSize(4)
+            .Create<int, string>(4)
             .MaxConcurrentLoads(4)
             .RemovalListener(_ => throw new InvalidOperationException("listener failure"))
             .RecordStatistics()
@@ -148,16 +145,15 @@ public sealed class ListenerIntegrationTests
             TaskCreationOptions.RunContinuationsAsynchronously
         );
         using ICache<int, string> cache = CacheBuilder
-            .Create<int, string>()
-            .MaximumSize(2)
+            .Create<int, string>(2)
             .MaxConcurrentLoads(4)
             .RemovalListener(_ => observed.TrySetResult(null))
             .Build();
         cache.Put(1, "one");
         cache.Invalidate(1).Should().BeTrue();
         await observed.Task.WaitAsync(TestTimeout);
-        await Eventually(() => cache.GetNotificationStatistics().Delivered >= 1);
-        CacheNotificationStatistics statistics = cache.GetNotificationStatistics();
+        await Eventually(() => cache.NotificationStatistics.Delivered >= 1);
+        CacheNotificationStatistics statistics = cache.NotificationStatistics;
         statistics.IsDisposed.Should().BeFalse();
         statistics.Enqueued.Should().BeGreaterThanOrEqualTo(1);
         statistics.Delivered.Should().BeGreaterThanOrEqualTo(1);
@@ -214,8 +210,8 @@ public sealed class ListenerIntegrationTests
         );
         cache.Put(1, "one");
         cache.Invalidate(1).Should().BeTrue();
-        await Eventually(() => cache.GetNotificationStatistics().ScheduleRejections == 1);
-        CacheNotificationStatistics notificationStats = cache.GetNotificationStatistics();
+        await Eventually(() => cache.NotificationStatistics.ScheduleRejections == 1);
+        CacheNotificationStatistics notificationStats = cache.NotificationStatistics;
         notificationStats.DroppedSchedule.Should().Be(1);
         notificationStats.Dropped.Should().Be(1);
         callbacks.Should().Be(0);
@@ -239,12 +235,12 @@ public sealed class ListenerIntegrationTests
         await Eventually(() => scheduler.Pending == 1);
         cache.Put(2, "two");
         cache.Invalidate(2).Should().BeTrue();
-        await Eventually(() => cache.GetNotificationStatistics().DroppedFull == 1);
-        cache.GetNotificationStatistics().Dropped.Should().Be(1);
+        await Eventually(() => cache.NotificationStatistics.DroppedFull == 1);
+        cache.NotificationStatistics.Dropped.Should().Be(1);
         delivered.Task.IsCompleted.Should().BeFalse();
         scheduler.RunNext();
         await delivered.Task.WaitAsync(TestTimeout);
-        cache.GetNotificationStatistics().Delivered.Should().Be(1);
+        cache.NotificationStatistics.Delivered.Should().Be(1);
         cache.Statistics.ListenerDrops.Should().Be(1);
     }
 
@@ -276,7 +272,7 @@ public sealed class ListenerIntegrationTests
             await entered.Task.WaitAsync(TestTimeout);
             cache.Dispose();
             drain.IsCompleted.Should().BeFalse();
-            CacheNotificationStatistics afterDispose = cache.GetNotificationStatistics();
+            CacheNotificationStatistics afterDispose = cache.NotificationStatistics;
             afterDispose.IsDisposed.Should().BeTrue();
             afterDispose.DroppedShutdown.Should().Be(0);
             release.TrySetResult(null);
@@ -303,7 +299,7 @@ public sealed class ListenerIntegrationTests
             cache.Invalidate(1).Should().BeTrue();
             await Eventually(() => scheduler.Pending == 1);
             cache.Dispose();
-            CacheNotificationStatistics afterDispose = cache.GetNotificationStatistics();
+            CacheNotificationStatistics afterDispose = cache.NotificationStatistics;
             afterDispose.IsDisposed.Should().BeTrue();
             afterDispose.DroppedShutdown.Should().Be(1);
             afterDispose.Dropped.Should().Be(1);
@@ -326,8 +322,7 @@ public sealed class ListenerIntegrationTests
         );
         int calls = 0;
         using ILoadingCache<int, string> cache = CacheBuilder
-            .Create<int, string>()
-            .MaximumSize(4)
+            .Create<int, string>(4)
             .MaxConcurrentLoads(4)
             .ExpireAfterWrite(TimeSpan.FromSeconds(1))
             .TimeProvider(time)
@@ -360,8 +355,7 @@ public sealed class ListenerIntegrationTests
             TaskCreationOptions.RunContinuationsAsynchronously
         );
         using ICache<int, CollectedValue> cache = CacheBuilder
-            .Create<int, CollectedValue>()
-            .MaximumSize(4)
+            .Create<int, CollectedValue>(4)
             .MaxConcurrentLoads(4)
             .WeakValues()
             .EvictionListener(notification => eviction.TrySetResult(notification))
@@ -391,8 +385,7 @@ public sealed class ListenerIntegrationTests
         var notifications = new ConcurrentQueue<RemovalNotification<int, string>>();
         int calls = 0;
         await using IAsyncLoadingCache<int, string> cache = CacheBuilder
-            .Create<int, string>()
-            .MaximumSize(4)
+            .Create<int, string>(4)
             .MaxConcurrentLoads(4)
             .ExpireAfterWrite(TimeSpan.FromSeconds(10))
             .RefreshAfterWrite(TimeSpan.FromSeconds(1))

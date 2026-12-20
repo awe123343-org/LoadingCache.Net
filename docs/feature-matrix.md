@@ -1,15 +1,11 @@
 # Feature and combination matrix
 
-Implemented capabilities and release qualification are different. Version 0.2.0
-remains experimental, without an SLA; APIs may still change.
-[Release readiness](release-readiness.md) records source-specific evidence and open
-gates. Historical test totals are not additive coverage claims.
+Version 0.5.0 is experimental. The API can change and there
+is no SLA. [Release readiness](release-readiness.md) records evidence for
+each source revision and the remaining gates.
 
-The legacy non-generic `LoadingCache.Create` and `LoadingCacheOptions` are removed,
-an intentional source/binary break from published 0.1.0 and 0.1.0-alpha.1.2 packages. Use
-`CacheBuilder.Create<TKey, TValue>()` with explicit capacity; generic synchronous
-`LoadingCache<TKey, TValue>` remains supported. See the
-[migration example](semantics.md#migration-from-published-010-packages).
+The [migration guide](migration-0.5.md) covers the required capacity, cache
+interfaces, policy views, DI and owned-value limits. Recompile all consumers.
 
 | Capability                                   | Implementation and principal verification                                                                                                                                                                                                                                                                                                                              |
 | -------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -32,8 +28,8 @@ an intentional source/binary break from published 0.1.0 and 0.1.0-alpha.1.2 pack
 | Mutable dictionary                           | Cache-aware views with conditional update/remove and retryable transforms; no blocking pending-task reads. Dictionary/ABA/callback tests.                                                                                                                                                                                                                              |
 | Memory pressure                              | Opt-in latest-GC/source sampling, bounded version-fenced cold trimming. Fake-time/overlap/provider-error tests; no OOM guarantee.                                                                                                                                                                                                                                      |
 | Owned values                                 | Separate manual OwnedCache with identity aliases, caller leases and bounded disposal backlog. Ownership/rejection/retention tests; no raw-value auto-disposal.                                                                                                                                                                                                         |
-| Hosting                                      | Separate DI package, typed/keyed named singleton registration, options validation and ASP.NET Core/gRPC/Worker examples. DI/host/source consumers.                                                                                                                                                                                                                     |
-| Packaging                                    | One net8.0 asset usable on .NET 8/10, XML docs, API baseline, deterministic symbols and real package consumers. Remote Source Link bytes/checksums are verified for the 0.2.0 qualification source; publishing remains a separate release decision. [Evidence](release-readiness.md).                                                                                  |
+| Hosting                                      | Optional DI package with factories for typed and keyed singletons. The provider owns each finished cache. DI, ASP.NET Core, gRPC and Worker tests and examples.                                                                                                                                                                                                        |
+| Packaging                                    | One net8.0 asset usable on .NET 8/10/11, XML docs, API baseline, deterministic symbols and real package consumers. Remote Source Link bytes/checksums are verified for the 0.2.0 qualification source; publishing remains a separate release decision. [Evidence](release-readiness.md).                                                                               |
 | AOT/trim                                     | Analyzers and real core/DI smoke publish+run on qualified configurations; not inferred support for every RID.                                                                                                                                                                                                                                                          |
 | Simulator/benchmarks/stress                  | LRU/SLRU/fixed/adaptive/BitFaster traces, Caffeine/MemoryCache/Guava comparisons, actual latency harness, controlled races and endurance. Evidence is source/platform/workload-specific.                                                                                                                                                                               |
 | Provenance/security/release                  | Pinned source/test/licence map and notices; GitHub private vulnerability reporting enabled. Feature availability is not universal legal/security/platform qualification or an API stability promise.                                                                                                                                                                   |

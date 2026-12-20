@@ -6,33 +6,19 @@ internal sealed partial class CacheEngine<TKey, TValue>
     where TKey : notnull
     where TValue : notnull
 {
-    private bool PrepareFlightExecution(Flight flight)
+    private bool PrepareDeadline(Flight flight, ref CancellationToken token)
     {
-        if (_loadTimeoutTicks < 0)
-        {
-            flight.LoadCancellationToken = _shutdownCts.Token;
-            return true;
-        }
-
         try
         {
-            flight.TimeoutStartTimestamp = _timeProvider.GetTimestamp();
+            var deadline = new FlightTimeoutState(this, flight, _timeProvider.GetTimestamp());
+            flight.Deadline = deadline;
             if (flight is AsyncFlight)
             {
-                flight.WorkCancellation = CancellationTokenSource.CreateLinkedTokenSource(
-                    _shutdownCts.Token
-                );
-                // Capture the token while the CTS is owned by the flight.  A
-                // synchronously firing TimeProvider may timeout and dispose
-                // the CTS before StartAsyncFlight asks for the token.
-                flight.LoadCancellationToken = flight.WorkCancellation.Token;
+                deadline.WorkCancellation = CancellationTokenSource.CreateLinkedTokenSource(token);
+                // A provider can time out and dispose the CTS inside CreateTimer.
+                token = deadline.WorkCancellation.Token;
             }
-            else
-            {
-                flight.LoadCancellationToken = _shutdownCts.Token;
-            }
-
-            ArmFlightTimeout(flight);
+            ArmFlightTimeout(deadline);
             return true;
         }
         catch (Exception exception)
@@ -42,41 +28,25 @@ internal sealed partial class CacheEngine<TKey, TValue>
         }
     }
 
-    private void ArmFlightTimeout(Flight flight)
+    private void ArmFlightTimeout(FlightTimeoutState deadline)
     {
-        if (_loadTimeoutTicks < 0)
-        {
-            return;
-        }
-
+        Flight flight = deadline.Flight;
         TimeSpan due = ClampTimerDueTime(TimeSpan.FromTicks(_loadTimeoutTicks));
-        ITimer timer;
-        if (ExecutionContext.IsFlowSuppressed())
-        {
-            timer = _timeProvider.CreateTimer(
-                static state =>
-                    ((FlightTimeoutState)state!).Owner.OnFlightTimeout(
-                        ((FlightTimeoutState)state).Flight
-                    ),
-                new FlightTimeoutState(this, flight),
+        ITimer CreateTimer() =>
+            _timeProvider.CreateTimer(
+                static state => ((FlightTimeoutState)state!).Fire(),
+                deadline,
                 due,
                 Timeout.InfiniteTimeSpan
             );
-        }
+
+        ITimer timer;
+        if (ExecutionContext.IsFlowSuppressed())
+            timer = CreateTimer();
         else
         {
             using (ExecutionContext.SuppressFlow())
-            {
-                timer = _timeProvider.CreateTimer(
-                    static state =>
-                        ((FlightTimeoutState)state!).Owner.OnFlightTimeout(
-                            ((FlightTimeoutState)state).Flight
-                        ),
-                    new FlightTimeoutState(this, flight),
-                    due,
-                    Timeout.InfiniteTimeSpan
-                );
-            }
+                timer = CreateTimer();
         }
 
         bool dispose = false;
@@ -84,15 +54,16 @@ internal sealed partial class CacheEngine<TKey, TValue>
         {
             if (
                 _disposed != 0
-                || flight.Retired != 0
+                || flight.IsRetired
                 || Volatile.Read(ref flight.TerminalClaimed) != 0
             )
             {
+                deadline.DetachTimer();
                 dispose = true;
             }
             else
             {
-                flight.TimeoutTimer = timer;
+                deadline.Timer = timer;
             }
         }
 
@@ -102,11 +73,11 @@ internal sealed partial class CacheEngine<TKey, TValue>
         }
     }
 
-    private void OnFlightTimeout(Flight flight)
+    private void OnFlightTimeout(FlightTimeoutState deadline)
     {
+        Flight flight = deadline.Flight;
         ITimer? timer;
         CancellationTokenSource? cancellation;
-        bool timedOut;
         bool removeExpired = false;
         using SynchronousEvictionScope evictionScope = BeginSynchronousEvictionScope();
 
@@ -114,7 +85,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
         {
             if (
                 _disposed != 0
-                || flight.Retired != 0
+                || flight.IsRetired
                 || Volatile.Read(ref flight.TerminalClaimed) != 0
             )
             {
@@ -122,13 +93,13 @@ internal sealed partial class CacheEngine<TKey, TValue>
             }
 
             TimeSpan elapsed = _timeProvider.GetElapsedTime(
-                flight.TimeoutStartTimestamp,
+                deadline.StartTimestamp,
                 _timeProvider.GetTimestamp()
             );
             TimeSpan timeout = TimeSpan.FromTicks(_loadTimeoutTicks);
             if (elapsed < timeout)
             {
-                timer = flight.TimeoutTimer;
+                timer = deadline.Timer;
                 timer?.Change(ClampTimerDueTime(timeout - elapsed), Timeout.InfiniteTimeSpan);
 
                 return;
@@ -139,19 +110,18 @@ internal sealed partial class CacheEngine<TKey, TValue>
                 return;
             }
 
-            Entry? refreshEntry = flight.RefreshEntry;
+            Entry? refreshEntry = flight.Mapping;
             bool ownsRefresh =
                 flight.IsRefresh
                 && refreshEntry is not null
                 && IsCurrentRefreshFlightLocked(refreshEntry, flight);
 
             Volatile.Write(ref flight.PublishRevoked, 1);
-            timer = flight.TimeoutTimer;
-            flight.TimeoutTimer = null;
-            cancellation = flight.WorkCancellation;
-            flight.TimeoutCancellationStarted = 1;
-            flight.TimeoutFinalizationCompleted = 0;
-            Volatile.Write(ref flight.CancellationCleanupCompleted, cancellation is null ? 1 : 0);
+            timer = deadline.DetachTimer();
+            cancellation = deadline.WorkCancellation;
+            deadline.WorkCancellation = null;
+            deadline.CancellationPending = cancellation is not null;
+            deadline.NotificationPending = true;
 
             if (ownsRefresh)
             {
@@ -160,8 +130,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
                     if (ReferenceEquals(refreshEntry.RefreshFlight, flight))
                     {
                         refreshEntry.RefreshFlight = null;
-                        refreshEntry.RefreshFailureTimestamp = _timeProvider.GetTimestamp();
-                        refreshEntry.HasRefreshFailure = true;
+                        refreshEntry.RecordRefreshFailure(_timeProvider.GetTimestamp());
                         removeExpired = IsExpired(refreshEntry, _timeProvider.GetTimestamp());
                     }
                 }
@@ -188,8 +157,6 @@ internal sealed partial class CacheEngine<TKey, TValue>
             {
                 TryRecordFlightDuration(flight);
             }
-
-            timedOut = true;
         }
 
         evictionScope.Dispatch();
@@ -198,16 +165,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
 
         if (cancellation is not null)
         {
-            Task cancellationTask = CancelAndDisposeAsync(flight, cancellation);
-            lock (_gate)
-            {
-                flight.CancellationTask = cancellationTask;
-            }
-        }
-
-        if (!timedOut)
-        {
-            return;
+            deadline.CancellationTask = CancelAndDisposeAsync(deadline, cancellation);
         }
 
         try
@@ -218,7 +176,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
         {
             lock (_gate)
             {
-                flight.TimeoutFinalizationCompleted = 1;
+                deadline.NotificationPending = false;
             }
 
             RetireFlight(flight);
@@ -228,35 +186,22 @@ internal sealed partial class CacheEngine<TKey, TValue>
     private void CompleteTimeoutPromise(Flight flight)
     {
         var exception = new TimeoutException("The cache loading flight exceeded its deadline.");
-        CompleteBulkTimeout(flight, exception);
+        FailBulkFlight(flight, exception);
         try
         {
             InvokeHook(_testHooks?.BeforeCompletion);
-            switch (flight)
-            {
-                case AsyncFlight asyncFlight:
-                    asyncFlight.TrySetException(exception);
-                    break;
-                case SyncFlight syncFlight:
-                    syncFlight.Set(exception);
-                    break;
-            }
+            flight.SetError(exception);
         }
         catch (Exception hookException)
         {
-            switch (flight)
-            {
-                case AsyncFlight asyncFlight:
-                    asyncFlight.TrySetException(hookException);
-                    break;
-                case SyncFlight syncFlight:
-                    syncFlight.Set(hookException);
-                    break;
-            }
+            flight.SetError(hookException);
         }
     }
 
-    private async Task CancelAndDisposeAsync(Flight flight, CancellationTokenSource cancellation)
+    private async Task CancelAndDisposeAsync(
+        FlightTimeoutState deadline,
+        CancellationTokenSource cancellation
+    )
     {
         try
         {
@@ -272,13 +217,13 @@ internal sealed partial class CacheEngine<TKey, TValue>
             cancellation.Dispose();
             lock (_gate)
             {
-                flight.CancellationCleanupCompleted = 1;
+                deadline.CancellationPending = false;
             }
 
             // Cancellation cleanup is part of the flight's reservation
             // lifetime.  This call only finalizes the flight when the
             // underlying loader has also been observed to finish.
-            RetireFlight(flight);
+            RetireFlight(deadline.Flight);
         }
     }
 
@@ -297,16 +242,38 @@ internal sealed partial class CacheEngine<TKey, TValue>
         }
     }
 
-    private sealed class FlightTimeoutState
+    // The timer callback and the retirement owner share one state object.
+    // Only a flight with a configured timeout needs any of these fields.
+    private sealed class FlightTimeoutState(
+        CacheEngine<TKey, TValue> owner,
+        Flight flight,
+        long started
+    )
     {
-        internal FlightTimeoutState(CacheEngine<TKey, TValue> owner, Flight flight)
+        internal Flight Flight { get; } = flight;
+        internal long StartTimestamp { get; } = started;
+        internal ITimer? Timer;
+        internal CancellationTokenSource? WorkCancellation;
+        internal bool CancellationPending;
+        internal bool NotificationPending;
+        internal bool CleanupStarted;
+        internal bool CleanupCompleted;
+
+        // Root cache-owned cancellation until retirement, including asynchronous callbacks.
+        internal Task? CancellationTask;
+
+        // A live deadline must still signal a detached waiter. Once disarmed,
+        // an uncooperative backend must not retain the whole cache through it.
+        private CacheEngine<TKey, TValue>? _owner = owner;
+
+        internal void Fire() => Volatile.Read(ref _owner)?.OnFlightTimeout(this);
+
+        internal ITimer? DetachTimer()
         {
-            Owner = owner;
-            Flight = flight;
+            Volatile.Write(ref _owner, null);
+            ITimer? timer = Timer;
+            Timer = null;
+            return timer;
         }
-
-        internal CacheEngine<TKey, TValue> Owner { get; }
-
-        internal Flight Flight { get; }
     }
 }

@@ -52,8 +52,7 @@ public sealed class MetricsTests
         );
         listener.Start();
         await using IAsyncLoadingCache<int, string> cache = CacheBuilder
-            .Create<int, string>()
-            .MaximumSize(4)
+            .Create<int, string>(4)
             .MaxConcurrentLoads(4)
             .EnableMetrics(cacheName)
             .BuildAsyncLoading((key, _) => Task.FromResult($"value-{key}"));
@@ -112,8 +111,7 @@ public sealed class MetricsTests
         Action build = () =>
         {
             using ICache<int, string> cache = CacheBuilder
-                .Create<int, string>()
-                .MaximumSize(4)
+                .Create<int, string>(4)
                 .MaxConcurrentLoads(1)
                 .EnableMetrics($"construction-{Guid.NewGuid():N}")
                 .Build();
@@ -145,8 +143,7 @@ public sealed class MetricsTests
         Action build = () =>
         {
             using ICache<int, string> cache = CacheBuilder
-                .Create<int, string>()
-                .MaximumSize(4)
+                .Create<int, string>(4)
                 .MaxConcurrentLoads(1)
                 .EnableMetrics($"throwing-{Guid.NewGuid():N}")
                 .Build();
@@ -156,8 +153,7 @@ public sealed class MetricsTests
         Action secondBuild = () =>
         {
             using ICache<int, string> cache = CacheBuilder
-                .Create<int, string>()
-                .MaximumSize(4)
+                .Create<int, string>(4)
                 .MaxConcurrentLoads(1)
                 .EnableMetrics($"after-throw-{Guid.NewGuid():N}")
                 .Build();
@@ -186,8 +182,7 @@ public sealed class MetricsTests
     private static WeakReference CreateDisposedMetricsCache()
     {
         ICache<int, string> cache = CacheBuilder
-            .Create<int, string>()
-            .MaximumSize(4)
+            .Create<int, string>(4)
             .MaxConcurrentLoads(1)
             .EnableMetrics($"retention-{Guid.NewGuid():N}")
             .Build();

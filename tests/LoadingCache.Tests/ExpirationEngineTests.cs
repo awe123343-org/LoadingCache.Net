@@ -26,7 +26,7 @@ public sealed class ExpirationEngineTests
         readValue.Should().Be("1");
         expiry.ReadCalls.Should().Be(1);
         cache.Policy.VariableExpiration.GetExpiresAfter(1).Should().Be(TimeSpan.FromSeconds(30));
-        cache.Set(1, "updated");
+        cache.Put(1, "updated");
         expiry.UpdateCalls.Should().Be(1);
         cache.Policy.VariableExpiration.GetExpiresAfter(1).Should().Be(TimeSpan.FromSeconds(20));
     }
@@ -36,8 +36,7 @@ public sealed class ExpirationEngineTests
     {
         Action action = () =>
             CacheBuilder
-                .Create<int, string>()
-                .MaximumSize(4)
+                .Create<int, string>(4)
                 .MaxConcurrentLoads(2)
                 .ExpireAfterWrite(TimeSpan.FromSeconds(1))
                 .ExpireAfter(new TestExpiry())
@@ -216,8 +215,7 @@ public sealed class ExpirationEngineTests
         const int entryCount = 256;
         var clock = new FakeTimeProvider(DateTimeOffset.UnixEpoch);
         using ICache<int, string> cache = CacheBuilder
-            .Create<int, string>()
-            .MaximumSize(entryCount + 1)
+            .Create<int, string>(entryCount + 1)
             .MaxConcurrentLoads(4)
             .TimeProvider(clock)
             .ExpireAfterAccess(TimeSpan.FromSeconds(1))
@@ -251,8 +249,7 @@ public sealed class ExpirationEngineTests
     {
         var clock = new FakeTimeProvider(DateTimeOffset.UnixEpoch);
         using ICache<int, string> cache = CacheBuilder
-            .Create<int, string>()
-            .MaximumSize(4)
+            .Create<int, string>(4)
             .MaxConcurrentLoads(2)
             .TimeProvider(clock)
             .ExpireAfterWrite(TimeSpan.FromSeconds(10))
@@ -271,8 +268,7 @@ public sealed class ExpirationEngineTests
     {
         var clock = new FakeTimeProvider(DateTimeOffset.UnixEpoch);
         using ICache<int, string> cache = CacheBuilder
-            .Create<int, string>()
-            .MaximumSize(4)
+            .Create<int, string>(4)
             .MaxConcurrentLoads(2)
             .TimeProvider(clock)
             .ExpireAfterWrite(TimeSpan.FromSeconds(5))
@@ -319,7 +315,7 @@ public sealed class ExpirationEngineTests
         );
         using var cache = new Cache<int, string>(engine);
         cache.Put(1, "value");
-        IFixedExpirationPolicy<int, string> writeExpiry = cache.Policy.ExpireAfterWrite!;
+        IFixedExpirationPolicy<int> writeExpiry = cache.Policy.ExpireAfterWrite!;
         Task staleArm = Task.Run(cache.CleanUp);
         Task? shorterArm = null;
         try
@@ -353,8 +349,7 @@ public sealed class ExpirationEngineTests
     {
         var clock = new FakeTimeProvider(DateTimeOffset.UnixEpoch);
         await using IAsyncLoadingCache<int, string> cache = CacheBuilder
-            .Create<int, string>()
-            .MaximumSize(4)
+            .Create<int, string>(4)
             .MaxConcurrentLoads(2)
             .TimeProvider(clock)
             .ExpireAfter(new TestExpiry { CreateDuration = TimeSpan.FromSeconds(3) })
@@ -401,8 +396,7 @@ public sealed class ExpirationEngineTests
         TestExpiry expiry
     ) =>
         CacheBuilder
-            .Create<int, string>()
-            .MaximumSize(8)
+            .Create<int, string>(8)
             .MaxConcurrentLoads(4)
             .TimeProvider(clock)
             .ExpireAfter(expiry)

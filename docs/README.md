@@ -4,6 +4,11 @@ Start with the [project README](../README.md) for installation and an example. T
 
 ## Using the cache
 
+See the [0.5 migration guide](migration-0.5.md) for breaking changes and
+[ADR 0018](adr/0018-entry-ownership.md) for the API decisions.
+[ADR 0019](adr/0019-independent-key-writes.md) explains key ownership,
+policy maintenance and the remaining coordinated configurations.
+
 | Topic                                                | Guide                                                                                |
 | ---------------------------------------------------- | ------------------------------------------------------------------------------------ |
 | Features and legal combinations                      | [Feature matrix](feature-matrix.md), [Caffeine differences](caffeine-differences.md) |
@@ -15,6 +20,9 @@ Start with the [project README](../README.md) for installation and an example. T
 
 ## Results and qualification
 
+- [0.5 concurrent writes and qualification](benchmarks/redesign-20261219/parallel.md)
+- [Earlier performance and memory controls](benchmarks/redesign-20261219/final.md)
+- [Intermediate engine measurements](benchmarks/scaling-20261219/README.md)
 - [MemoryCache comparison](benchmarks/parallel-resident-put-20260916/README.md), [Caffeine matrix](benchmarks/latest-20260914/README.md), [Guava read comparison](benchmarks/guava-read-20260913/README.md)
 - [Benchmark methodology](benchmark-methodology.md), [simulator results](simulator-results.md), [benchmark tools](../benchmarks/LoadingCache.Benchmarks/README.md)
 - [V1 acceptance gates](v1-performance-gates.md), [endurance protocol](v1-endurance-profile.md), [stability results](v1-stability-results-20260918.md)

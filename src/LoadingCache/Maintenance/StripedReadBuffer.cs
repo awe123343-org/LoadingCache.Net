@@ -57,14 +57,13 @@ internal enum ReadBufferOfferResult : byte
 /// </remarks>
 internal sealed class StripedReadBuffer<TEvent> : IDisposable
 {
-    private static readonly RingBuffer<TEvent>?[] DisposedTable = [];
+    private static readonly RingBuffer?[] DisposedTable = [];
     private const int DroppedFullOffset = 15;
     private const int DroppedFailedOffset = 16;
 
-    // Two counters occupy the last two longs. A 17-long stride leaves at least 128 bytes
-    // between counters owned by adjacent shards, and between the first shard and the array
-    // length read by every drop, without assuming array-base alignment.
-    private const int DropCounterStride = 17;
+    // Place each pair at offsets 15 and 16 in a 256-byte shard. Keep both
+    // counters away from adjacent shards and the frequently read array length.
+    private const int DropCounterStride = 32;
 
     private readonly int _maximumStripes;
     private readonly int _stripeCapacity;
@@ -75,11 +74,23 @@ internal sealed class StripedReadBuffer<TEvent> : IDisposable
     private long[]? _testingDroppedFull;
     private long[]? _testingDroppedShutdown;
     private readonly object _consumerGate = new();
-    private RingBuffer<TEvent>?[]? _table;
-    private RingBuffer<TEvent>?[]? _retiredTable;
+    private RingBuffer?[]? _table;
+    private RingBuffer?[]? _retiredTable;
     private int _tableBusy;
     private int _nextReadStripe;
-    private int _disposed;
+
+    // Admission stamps cover a stable stripe selection and consumer head.
+    // Zero is ordinary admission. Positive stamps can wake a paused worker.
+    // Their complements cover an active batch. Only shutdown owns -1.
+    private const long Closed = -1;
+    private const long AllFull = long.MaxValue;
+
+    // The stamp costs a table claim. Amortize it over at least a
+    // quarter of a normal 64-slot stripe, never over an isolated offer.
+    private const int MinimumStampedBatch = 16;
+
+    private long _admission;
+    private bool IsDisposed => Volatile.Read(ref _admission) == Closed;
     private long _droppedShutdown;
     private Action? _beforeReserveForTesting;
     private Action? _beforePublishForTesting;
@@ -127,9 +138,167 @@ internal sealed class StripedReadBuffer<TEvent> : IDisposable
         return result == ReadBufferOfferResult.Success;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal ReadBufferOfferResult TryOffer(TEvent value)
     {
-        if (Volatile.Read(ref _disposed) != 0)
+        long pause = Volatile.Read(ref _admission);
+        if (pause == AllFull || (pause != 0 && pause == ReadBufferThreadProbe.FullPause))
+        {
+            if (_recordStatistics)
+            {
+                RecordDrop(_dropCounters!, DroppedFullOffset);
+            }
+            return ReadBufferOfferResult.Full;
+        }
+
+        return OfferToTable(value, pause);
+    }
+
+    internal int StripeCapacity => _stripeCapacity;
+
+    internal void RecordFullSuffix(int count)
+    {
+        if (count <= 0 || _dropCounters is not { } counters)
+            return;
+        int stripe = Environment.CurrentManagedThreadId & (counters.Length / DropCounterStride - 1);
+        SaturatingAdd(ref counters[stripe * DropCounterStride + DroppedFullOffset], count);
+    }
+
+    // The producer that requests maintenance or the worker that defers it
+    // can remember full stripes. Never wait for a drain or table expansion.
+    // Both invalidate the id before changing the head or the mask.
+    internal void TryRememberFull()
+    {
+        if (!Monitor.TryEnter(_consumerGate))
+            return;
+        try
+        {
+            if (Interlocked.CompareExchange(ref _tableBusy, 1, 0) != 0)
+                return;
+            try
+            {
+                var table = Volatile.Read(ref _table);
+                bool full = table is { Length: > 0 };
+                if (table is not null)
+                {
+                    foreach (var ring in table)
+                    {
+                        if (ring is null || !ring.IsFull)
+                        {
+                            full = false;
+                            break;
+                        }
+                    }
+                }
+                long id = full ? AllFull : ReadBufferThreadProbe.NextPause();
+                Interlocked.CompareExchange(ref _admission, id, 0);
+            }
+            finally
+            {
+                Volatile.Write(ref _tableBusy, 0);
+            }
+        }
+        finally
+        {
+            Monitor.Exit(_consumerGate);
+        }
+    }
+
+    // Only one producer can request an early drain for an outstanding
+    // consumer pause. This never reserves, drops or reopens a slot.
+    internal bool TryResumeConsumer()
+    {
+        long id = Volatile.Read(ref _admission);
+        return id > 0 && Interlocked.CompareExchange(ref _admission, 0, id) == id;
+    }
+
+    // A phase change can be much shorter than a scheduler wake-up. Move
+    // this producer to a different stripe so its next observations can be
+    // accepted immediately. Visit at most three alternatives and stay
+    // within the configured table bound.
+    internal void TryChangeStripe()
+    {
+        var table = Volatile.Read(ref _table);
+        if (table is not { Length: > 0 } || IsDisposed)
+            return;
+        int length = table.Length;
+        int home = unchecked((int)ReadBufferThreadProbe.Value) & (length - 1);
+        if (Volatile.Read(ref table[home]) is not { IsFull: true })
+            return;
+
+        for (int i = 1; i < Math.Min(length, 4); i++)
+        {
+            int other = (home + i) & (length - 1);
+            if (Volatile.Read(ref table[other]) is not { IsFull: true })
+            {
+                ReadBufferThreadProbe.Advance(i);
+                return;
+            }
+        }
+
+        if (
+            length >= Math.Min(_maximumStripes, 4)
+            || Interlocked.CompareExchange(ref _tableBusy, 1, 0) != 0
+        )
+            return;
+        try
+        {
+            if (IsDisposed || !ReferenceEquals(Volatile.Read(ref _table), table))
+                return;
+            if (ExpandTable(table))
+            {
+                // Preserve the old stripe bits, set the newly added bit.
+                if ((ReadBufferThreadProbe.Value & (uint)length) == 0)
+                    ReadBufferThreadProbe.Advance(length);
+            }
+        }
+        finally
+        {
+            Volatile.Write(ref _tableBusy, 0);
+        }
+    }
+
+    // Called only by the producer holding the table claim. Disposal can
+    // still detach the captured table, so publication is conditional.
+    private bool ExpandTable(RingBuffer?[] table)
+    {
+        var expanded = new RingBuffer?[table.Length << 1];
+        for (int i = 0; i < table.Length; i++)
+            expanded[i] = Volatile.Read(ref table[i]);
+        EndPause();
+        return ReferenceEquals(Interlocked.CompareExchange(ref _table, expanded, table), table);
+    }
+
+    // While a single consumer replays the current stripe the producer-visible
+    // head is unchanged. A producer can reuse a proved full stripe up to the
+    // release. Table expansion takes the same claim and clears the stamp
+    // before changing the mask. A losing claim simply skips this shortcut.
+    private void RememberDuringDrain()
+    {
+        if (Interlocked.CompareExchange(ref _tableBusy, 1, 0) != 0)
+            return;
+        try
+        {
+            long id = ReadBufferThreadProbe.NextPause();
+            if (id > 0)
+                Interlocked.CompareExchange(ref _admission, ~id, 0);
+        }
+        finally
+        {
+            Volatile.Write(ref _tableBusy, 0);
+        }
+    }
+
+    private void EndPause()
+    {
+        long id = Volatile.Read(ref _admission);
+        if (id != 0 && id != Closed)
+            Interlocked.CompareExchange(ref _admission, 0, id);
+    }
+
+    private ReadBufferOfferResult OfferToTable(TEvent value, long pause)
+    {
+        if (pause == Closed)
         {
             if (_recordStatistics)
             {
@@ -138,21 +307,23 @@ internal sealed class StripedReadBuffer<TEvent> : IDisposable
             return ReadBufferOfferResult.Shutdown;
         }
 
-        ulong mixed = ReadBufferThreadProbe.Value;
-        int hash = unchecked((int)mixed);
-        int increment = unchecked((int)(mixed >> 32)) | 1;
-        RingBuffer<TEvent>?[]? table = Volatile.Read(ref _table);
+        RingBuffer?[]? table = Volatile.Read(ref _table);
         bool wasUncontended = true;
 
         if (table is not null && table.Length != 0)
         {
             int mask = table.Length - 1;
-            RingBuffer<TEvent>? ring = Volatile.Read(ref table[hash & mask]);
+            int stripe = mask == 0 ? 0 : unchecked((int)ReadBufferThreadProbe.Value) & mask;
+            RingBuffer? ring = Volatile.Read(ref table[stripe]);
             if (ring is not null)
             {
                 ReadBufferOfferResult result = ring.Offer(value);
                 if (result != ReadBufferOfferResult.Failed)
                 {
+                    // A successful retry can land on another stripe. Only a direct
+                    // full result proves this producer's primary stripe is full.
+                    if (pause != 0 && result == ReadBufferOfferResult.Full)
+                        ReadBufferThreadProbe.FullPause = pause;
                     return result;
                 }
 
@@ -160,7 +331,14 @@ internal sealed class StripedReadBuffer<TEvent> : IDisposable
             }
         }
 
-        ReadBufferOfferResult retry = ExpandOrRetry(value, hash, increment, wasUncontended);
+        ulong mixed = ReadBufferThreadProbe.Value;
+        int increment = unchecked((int)(mixed >> 32)) | 1;
+        ReadBufferOfferResult retry = ExpandOrRetry(
+            value,
+            unchecked((int)mixed),
+            increment,
+            wasUncontended
+        );
         if (_recordStatistics && retry == ReadBufferOfferResult.Failed)
         {
             RecordDrop(_dropCounters!, DroppedFailedOffset);
@@ -194,7 +372,7 @@ internal sealed class StripedReadBuffer<TEvent> : IDisposable
         Volatile.Write(ref _beforeReserveForTesting, beforeReserve);
         Volatile.Write(ref _beforePublishForTesting, beforePublish);
 
-        RingBuffer<TEvent>?[]? table = Volatile.Read(ref _table);
+        RingBuffer?[]? table = Volatile.Read(ref _table);
         if (table is null)
         {
             return;
@@ -202,19 +380,20 @@ internal sealed class StripedReadBuffer<TEvent> : IDisposable
 
         for (int index = 0; index < table.Length; index++)
         {
-            RingBuffer<TEvent>? ring = Volatile.Read(ref table[index]);
+            RingBuffer? ring = Volatile.Read(ref table[index]);
             ring?.SetHooks(beforeReserve, beforePublish);
         }
     }
 
     internal void SetCounterForTesting(long counter)
     {
-        RingBuffer<TEvent>?[]? table = Volatile.Read(ref _table);
+        RingBuffer?[]? table = Volatile.Read(ref _table);
         if (table is null || table.Length == 0 || Volatile.Read(ref table[0]) is null)
         {
             throw new InvalidOperationException("The read buffer has not been initialized.");
         }
 
+        EndPause();
         Volatile.Read(ref table[0])!.SetCounterForTesting(counter);
         if (_dropCounters is null)
         {
@@ -232,7 +411,7 @@ internal sealed class StripedReadBuffer<TEvent> : IDisposable
     internal void SetForcedCasFailuresForTesting(int failures)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(failures);
-        RingBuffer<TEvent>?[]? table = Volatile.Read(ref _table);
+        RingBuffer?[]? table = Volatile.Read(ref _table);
         if (table is null)
         {
             return;
@@ -246,7 +425,7 @@ internal sealed class StripedReadBuffer<TEvent> : IDisposable
 
     internal void SetShutdownHookForTesting(Action<Action>? afterSnapshot)
     {
-        RingBuffer<TEvent>?[]? table = Volatile.Read(ref _table);
+        RingBuffer?[]? table = Volatile.Read(ref _table);
         if (table is null || table.Length == 0)
         {
             table = Volatile.Read(ref _retiredTable);
@@ -256,7 +435,7 @@ internal sealed class StripedReadBuffer<TEvent> : IDisposable
             return;
         }
 
-        foreach (RingBuffer<TEvent>? ring in table)
+        foreach (RingBuffer? ring in table)
         {
             ring?.SetShutdownHook(afterSnapshot);
         }
@@ -274,13 +453,14 @@ internal sealed class StripedReadBuffer<TEvent> : IDisposable
     {
         lock (_consumerGate)
         {
-            if (Volatile.Read(ref _disposed) != 0)
+            EndPause();
+            if (IsDisposed)
             {
                 value = default!;
                 return false;
             }
 
-            RingBuffer<TEvent>?[]? table = Volatile.Read(ref _table);
+            RingBuffer?[]? table = Volatile.Read(ref _table);
             if (table is null || table.Length == 0)
             {
                 value = default!;
@@ -292,7 +472,7 @@ internal sealed class StripedReadBuffer<TEvent> : IDisposable
             for (int offset = 0; offset < table.Length; offset++)
             {
                 int stripeIndex = (start + offset) & mask;
-                RingBuffer<TEvent>? ring = Volatile.Read(ref table[stripeIndex]);
+                RingBuffer? ring = Volatile.Read(ref table[stripeIndex]);
                 if (ring is null || !ring.TryRead(out value))
                 {
                     continue;
@@ -322,12 +502,13 @@ internal sealed class StripedReadBuffer<TEvent> : IDisposable
 
         lock (_consumerGate)
         {
-            if (Volatile.Read(ref _disposed) != 0)
+            EndPause();
+            if (IsDisposed)
             {
                 return 0;
             }
 
-            RingBuffer<TEvent>?[]? table = Volatile.Read(ref _table);
+            RingBuffer?[]? table = Volatile.Read(ref _table);
             if (table is null || table.Length == 0)
             {
                 return 0;
@@ -339,14 +520,14 @@ internal sealed class StripedReadBuffer<TEvent> : IDisposable
             for (int offset = 0; offset < table.Length && drained < budget; offset++)
             {
                 int stripeIndex = (start + offset) & mask;
-                RingBuffer<TEvent>? ring = Volatile.Read(ref table[stripeIndex]);
+                RingBuffer? ring = Volatile.Read(ref table[stripeIndex]);
                 if (ring is null)
                 {
                     continue;
                 }
 
                 int remaining = budget - drained;
-                drained += ring.DrainTo(consumer, remaining);
+                drained += ring.DrainTo(consumer, remaining, this);
                 _nextReadStripe = (stripeIndex + 1) & mask;
             }
 
@@ -364,12 +545,12 @@ internal sealed class StripedReadBuffer<TEvent> : IDisposable
     {
         get
         {
-            if (Volatile.Read(ref _disposed) != 0)
+            if (IsDisposed)
             {
                 return false;
             }
 
-            RingBuffer<TEvent>?[]? table = Volatile.Read(ref _table);
+            RingBuffer?[]? table = Volatile.Read(ref _table);
             if (table is null)
             {
                 return false;
@@ -377,7 +558,7 @@ internal sealed class StripedReadBuffer<TEvent> : IDisposable
 
             for (int index = 0; index < table.Length; index++)
             {
-                RingBuffer<TEvent>? ring = Volatile.Read(ref table[index]);
+                RingBuffer? ring = Volatile.Read(ref table[index]);
                 if (ring is not null && ring.HasPublished)
                 {
                     return true;
@@ -393,12 +574,12 @@ internal sealed class StripedReadBuffer<TEvent> : IDisposable
     {
         get
         {
-            if (Volatile.Read(ref _disposed) != 0)
+            if (IsDisposed)
             {
                 return false;
             }
 
-            RingBuffer<TEvent>?[]? table = Volatile.Read(ref _table);
+            RingBuffer?[]? table = Volatile.Read(ref _table);
             if (table is null)
             {
                 return false;
@@ -406,7 +587,7 @@ internal sealed class StripedReadBuffer<TEvent> : IDisposable
 
             for (int index = 0; index < table.Length; index++)
             {
-                RingBuffer<TEvent>? ring = Volatile.Read(ref table[index]);
+                RingBuffer? ring = Volatile.Read(ref table[index]);
                 if (ring is not null && ring.HasBacklog)
                 {
                     return true;
@@ -419,7 +600,7 @@ internal sealed class StripedReadBuffer<TEvent> : IDisposable
 
     internal ReadBufferStatistics GetStatistics(Action? afterTableCaptureForTesting = null)
     {
-        bool isDisposed = Volatile.Read(ref _disposed) != 0;
+        bool isDisposed = IsDisposed;
         long queued = 0;
         long enqueued = 0;
         long dequeued = 0;
@@ -432,16 +613,16 @@ internal sealed class StripedReadBuffer<TEvent> : IDisposable
             {
                 droppedFull = SaturatingAdd(
                     droppedFull,
-                    Volatile.Read(ref _dropCounters[start + DroppedFullOffset])
+                    SaturatingCounter.Read(ref _dropCounters[start + DroppedFullOffset])
                 );
                 droppedFailed = SaturatingAdd(
                     droppedFailed,
-                    Volatile.Read(ref _dropCounters[start + DroppedFailedOffset])
+                    SaturatingCounter.Read(ref _dropCounters[start + DroppedFailedOffset])
                 );
             }
         }
 
-        RingBuffer<TEvent>?[]? table = Volatile.Read(ref _table);
+        RingBuffer?[]? table = Volatile.Read(ref _table);
         afterTableCaptureForTesting?.Invoke();
         if (table is null || table.Length == 0)
         {
@@ -531,12 +712,12 @@ internal sealed class StripedReadBuffer<TEvent> : IDisposable
     /// </remarks>
     public void Dispose()
     {
-        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+        if (Interlocked.Exchange(ref _admission, Closed) == Closed)
         {
             return;
         }
 
-        RingBuffer<TEvent>?[]? table = Interlocked.Exchange(ref _table, DisposedTable);
+        RingBuffer?[]? table = Interlocked.Exchange(ref _table, DisposedTable);
         if (table is null || table.Length == 0)
         {
             return;
@@ -546,7 +727,7 @@ internal sealed class StripedReadBuffer<TEvent> : IDisposable
         {
             for (int index = 0; index < table.Length; index++)
             {
-                RingBuffer<TEvent>? ring = Volatile.Read(ref table[index]);
+                RingBuffer? ring = Volatile.Read(ref table[index]);
                 ring?.Dispose();
             }
 
@@ -564,7 +745,7 @@ internal sealed class StripedReadBuffer<TEvent> : IDisposable
         bool collide = false;
         for (int attempt = 0; attempt < 3; attempt++)
         {
-            if (Volatile.Read(ref _disposed) != 0)
+            if (IsDisposed)
             {
                 if (_recordStatistics)
                 {
@@ -573,12 +754,12 @@ internal sealed class StripedReadBuffer<TEvent> : IDisposable
                 return ReadBufferOfferResult.Shutdown;
             }
 
-            RingBuffer<TEvent>?[]? table = Volatile.Read(ref _table);
+            RingBuffer?[]? table = Volatile.Read(ref _table);
             if (table is not null && table.Length != 0)
             {
                 int length = table.Length;
                 int index = hash & (length - 1);
-                RingBuffer<TEvent>? ring = Volatile.Read(ref table[index]);
+                RingBuffer? ring = Volatile.Read(ref table[index]);
                 if (ring is null)
                 {
                     if (
@@ -589,12 +770,12 @@ internal sealed class StripedReadBuffer<TEvent> : IDisposable
                         try
                         {
                             if (
-                                Volatile.Read(ref _disposed) == 0
+                                !IsDisposed
                                 && ReferenceEquals(Volatile.Read(ref _table), table)
                                 && Volatile.Read(ref table[index]) is null
                             )
                             {
-                                RingBuffer<TEvent> created = new(
+                                RingBuffer created = new(
                                     _stripeCapacity,
                                     value,
                                     _recordStatistics,
@@ -606,7 +787,7 @@ internal sealed class StripedReadBuffer<TEvent> : IDisposable
                                 // detached this table and already inspected its previously empty
                                 // slot; a release-only store could otherwise escape both checks.
                                 Interlocked.Exchange(ref table[index], created);
-                                if (Volatile.Read(ref _disposed) == 0)
+                                if (!IsDisposed)
                                 {
                                     return ReadBufferOfferResult.Success;
                                 }
@@ -653,24 +834,9 @@ internal sealed class StripedReadBuffer<TEvent> : IDisposable
                     {
                         try
                         {
-                            if (
-                                Volatile.Read(ref _disposed) == 0
-                                && ReferenceEquals(Volatile.Read(ref _table), table)
-                            )
+                            if (!IsDisposed && ReferenceEquals(Volatile.Read(ref _table), table))
                             {
-                                RingBuffer<TEvent>?[] expanded = new RingBuffer<TEvent>?[
-                                    length << 1
-                                ];
-                                for (int copyIndex = 0; copyIndex < length; copyIndex++)
-                                {
-                                    expanded[copyIndex] = Volatile.Read(ref table[copyIndex]);
-                                }
-                                if (
-                                    ReferenceEquals(
-                                        Interlocked.CompareExchange(ref _table, expanded, table),
-                                        table
-                                    )
-                                )
+                                if (ExpandTable(table))
                                 {
                                     collide = false;
                                     hash += increment;
@@ -701,9 +867,9 @@ internal sealed class StripedReadBuffer<TEvent> : IDisposable
 
             try
             {
-                if (Volatile.Read(ref _disposed) == 0 && Volatile.Read(ref _table) is null)
+                if (!IsDisposed && Volatile.Read(ref _table) is null)
                 {
-                    RingBuffer<TEvent> initializedRing = new(
+                    RingBuffer initializedRing = new(
                         _stripeCapacity,
                         value,
                         _recordStatistics,
@@ -711,7 +877,7 @@ internal sealed class StripedReadBuffer<TEvent> : IDisposable
                         Volatile.Read(ref _beforeReserveForTesting),
                         Volatile.Read(ref _beforePublishForTesting)
                     );
-                    RingBuffer<TEvent>?[] initialized = [initializedRing];
+                    RingBuffer?[] initialized = [initializedRing];
                     if (
                         ReferenceEquals(
                             Interlocked.CompareExchange(ref _table, initialized, null),
@@ -719,7 +885,7 @@ internal sealed class StripedReadBuffer<TEvent> : IDisposable
                         )
                     )
                     {
-                        if (Volatile.Read(ref _disposed) == 0)
+                        if (!IsDisposed)
                         {
                             return ReadBufferOfferResult.Success;
                         }
@@ -737,7 +903,7 @@ internal sealed class StripedReadBuffer<TEvent> : IDisposable
             }
         }
 
-        if (Volatile.Read(ref _disposed) == 0)
+        if (!IsDisposed)
         {
             return ReadBufferOfferResult.Failed;
         }
@@ -749,7 +915,7 @@ internal sealed class StripedReadBuffer<TEvent> : IDisposable
         return ReadBufferOfferResult.Shutdown;
     }
 
-    private void DisposeCreatedRing(RingBuffer<TEvent> ring)
+    private void DisposeCreatedRing(RingBuffer ring)
     {
         // A just-published ring may already be in the consumer's captured table. Its creator
         // must use the same shutdown gate before clearing slots, even after the table detaches.
@@ -760,7 +926,7 @@ internal sealed class StripedReadBuffer<TEvent> : IDisposable
     }
 
     private static void AddRingStatistics(
-        RingBuffer<TEvent>?[] table,
+        RingBuffer?[] table,
         ref long queued,
         ref long enqueued,
         ref long dequeued,
@@ -769,7 +935,7 @@ internal sealed class StripedReadBuffer<TEvent> : IDisposable
     {
         for (int index = 0; index < table.Length; index++)
         {
-            RingBuffer<TEvent>? ring = Volatile.Read(ref table[index]);
+            RingBuffer? ring = Volatile.Read(ref table[index]);
             if (ring is null)
             {
                 continue;
@@ -808,7 +974,7 @@ internal sealed class StripedReadBuffer<TEvent> : IDisposable
     {
         int mask = counters.Length / DropCounterStride - 1;
         int stripe = Environment.CurrentManagedThreadId & mask;
-        SaturatingIncrement(ref counters[stripe * DropCounterStride + offset]);
+        SaturatingCounter.Increment(ref counters[stripe * DropCounterStride + offset]);
     }
 
     private static void SaturatingAdd(ref long location, long delta)
@@ -821,7 +987,7 @@ internal sealed class StripedReadBuffer<TEvent> : IDisposable
         while (true)
         {
             long current = Volatile.Read(ref location);
-            if (current == long.MaxValue)
+            if (current is < 0 or long.MaxValue)
             {
                 return;
             }
@@ -837,7 +1003,7 @@ internal sealed class StripedReadBuffer<TEvent> : IDisposable
     private static long SaturatingAdd(long left, long right) =>
         right >= long.MaxValue - left ? long.MaxValue : left + right;
 
-    private sealed class RingBuffer<T>
+    private sealed class RingBuffer
     {
         private Slot[]? _slots;
         private readonly int _capacity;
@@ -859,7 +1025,7 @@ internal sealed class StripedReadBuffer<TEvent> : IDisposable
 
         internal RingBuffer(
             int capacity,
-            T value,
+            TEvent value,
             bool recordStatistics,
             long[]? dropCounters,
             Action? beforeReserveForTesting = null,
@@ -892,7 +1058,7 @@ internal sealed class StripedReadBuffer<TEvent> : IDisposable
         internal void SetCounterForTesting(long counter)
         {
             Slot[]? slots = Volatile.Read(ref _slots);
-            ObjectDisposedException.ThrowIf(slots is null, nameof(StripedReadBuffer<T>));
+            ObjectDisposedException.ThrowIf(slots is null, nameof(StripedReadBuffer<TEvent>));
 
             for (int index = 0; index < slots.Length; index++)
             {
@@ -950,6 +1116,10 @@ internal sealed class StripedReadBuffer<TEvent> : IDisposable
         }
 
         // Reservations count towards pressure, but an unpublished head cannot make progress.
+        internal bool IsFull =>
+            unchecked((ulong)(Volatile.Read(ref _writeCounter) - Volatile.Read(ref _readCounter)))
+            >= (ulong)_capacity;
+
         internal bool HasBacklog =>
             HasPublished
             && unchecked(
@@ -957,7 +1127,7 @@ internal sealed class StripedReadBuffer<TEvent> : IDisposable
             ) >= (ulong)Math.Max(1, _capacity >> 2);
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        internal ReadBufferOfferResult Offer(T value)
+        internal ReadBufferOfferResult Offer(TEvent value)
         {
             if (Volatile.Read(ref _disposed) != 0)
             {
@@ -983,7 +1153,7 @@ internal sealed class StripedReadBuffer<TEvent> : IDisposable
         }
 
         [MethodImpl(MethodImplOptions.NoInlining)]
-        private ReadBufferOfferResult OfferAvailable(T value, long tail)
+        private ReadBufferOfferResult OfferAvailable(TEvent value, long tail)
         {
             Slot[]? slots = Volatile.Read(ref _slots);
             if (slots is null)
@@ -1057,7 +1227,7 @@ internal sealed class StripedReadBuffer<TEvent> : IDisposable
             return ReadBufferOfferResult.Shutdown;
         }
 
-        internal bool TryRead(out T value)
+        internal bool TryRead(out TEvent value)
         {
             long head = Volatile.Read(ref _readCounter);
             long tail = Volatile.Read(ref _writeCounter);
@@ -1092,7 +1262,7 @@ internal sealed class StripedReadBuffer<TEvent> : IDisposable
             return true;
         }
 
-        internal int DrainTo(Action<T> consumer, int budget)
+        internal int DrainTo(Action<TEvent> consumer, int budget, StripedReadBuffer<TEvent> parent)
         {
             Slot[]? slots = Volatile.Read(ref _slots);
             if (slots is null)
@@ -1102,6 +1272,13 @@ internal sealed class StripedReadBuffer<TEvent> : IDisposable
 
             long head = Volatile.Read(ref _readCounter);
             long tail = Volatile.Read(ref _writeCounter);
+            if (head == tail)
+                return 0;
+            if (
+                budget >= MinimumStampedBatch
+                && unchecked((ulong)(tail - head)) >= MinimumStampedBatch
+            )
+                parent.RememberDuringDrain();
             int drained = 0;
             try
             {
@@ -1113,7 +1290,7 @@ internal sealed class StripedReadBuffer<TEvent> : IDisposable
                         break;
                     }
 
-                    T value = slot.Value;
+                    TEvent value = slot.Value;
                     slot.Value = default!;
                     Volatile.Write(ref slot.Sequence, unchecked(head + _capacity));
                     head = unchecked(head + 1);
@@ -1123,6 +1300,9 @@ internal sealed class StripedReadBuffer<TEvent> : IDisposable
             }
             finally
             {
+                // Invalidate a producer's full observation before opening
+                // capacity, including a failed callback's consumed prefix.
+                parent.EndPause();
                 // The single consumer releases capacity once per bounded batch, including the
                 // consumed prefix when a callback throws. Producers never wait for this update.
                 Volatile.Write(ref _readCounter, head);
@@ -1298,20 +1478,52 @@ internal sealed class StripedReadBuffer<TEvent> : IDisposable
                 Sequence = sequence;
             }
 
-            internal T Value = default!;
+            internal TEvent Value = default!;
             internal long Sequence;
         }
     }
 }
 
-/// <summary>Shares only a scalar probe across buffers; thread state never roots a cache.</summary>
+/// <summary>Thread state holds only scalars and never roots a cache or payload.</summary>
 internal static class ReadBufferThreadProbe
 {
+    private static long _nextPause;
+
+    [ThreadStatic]
+    internal static long FullPause;
+
+    [ThreadStatic]
+    private static uint _sample;
+
+    // Rotate the positions sampled in a repeating access sequence.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static bool SampleFull() => unchecked(_sample += 0x9E3779B9u) < (1u << 27);
+
+    // Zero means no shortcut. Never reuse a published id, even on counter exhaustion.
+    internal static long NextPause()
+    {
+        // Unrelated buffers can pause concurrently. Give every successful
+        // table claim its own id, even when another owner claims one too.
+        // Stop at the reserved AllFull value. Also reject in-flight claims
+        // which crossed into the negative range at that boundary.
+        if (Volatile.Read(ref _nextPause) is < 0 or >= long.MaxValue - 1)
+            return 0;
+        long next = Interlocked.Increment(ref _nextPause);
+        return next is > 0 and < long.MaxValue ? next : 0;
+    }
+
     [ThreadStatic]
     private static ulong _value;
 
+    internal static void Advance(int steps)
+    {
+        FullPause = 0;
+        _value = unchecked(Value + (uint)steps);
+    }
+
     internal static ulong ExchangeForTesting(ulong value)
     {
+        FullPause = 0;
         ulong previous = _value;
         _value = value;
         return previous;

@@ -4,23 +4,24 @@ The four cache personalities share one engine and policy implementation. This do
 
 ## Migration from published 0.1.0 packages
 
-The legacy non-generic static `LoadingCache.Create` factory and `LoadingCacheOptions`
-have been removed. This intentionally breaks source and binary compatibility with
-published 0.1.0 and 0.1.0-alpha.1.2 packages. Rebuild consumers using the typed builder and an explicit
-positive size or weight/resident bound; generic synchronous
-`LoadingCache<TKey, TValue>` remains supported.
+The old non-generic factory and options are gone. For 0.5 use a typed
+capacity factory, resolve the resulting cache through its interface and
+rebuild consumers. The [migration guide](migration-0.5.md) also covers
+the changes since 0.2, including task publication and batch invalidation.
 
 ```csharp
-using var cache = CacheBuilder.Create<string, string>()
-    .MaximumSize(1_000)
+await using var cache = CacheBuilder.Create<string, string>(1_000)
     .BuildAsyncLoading(static (key, _) => Task.FromResult(key));
 ```
 
-Version 0.2.0 remains experimental, without an SLA, and APIs may still change.
-
 ## Inputs and failures
 
-Keys and values are `notnull`; null keys, explicit values, loaders, options and time providers are rejected at runtime. Capacity must be explicitly positive. `MaximumSize` and `MaximumWeight` are mutually exclusive; weighted caches also require a weigher and `MaximumResidentCount`. `MaxConcurrentLoads` is optional: omitted/null means no configured limit, while zero or negative values are invalid. Fixed durations are disabled by null and otherwise must be positive, including `TimeSpan.MaxValue`; negative infinity sentinels are not accepted. Variable expiry has different duration rules below.
+Keys and values are `notnull`. The cache rejects null keys, explicit values,
+loaders, options and time providers at runtime. `Create` takes a positive
+size. `CreateWeighted` takes a positive weight limit, positive resident
+count limit and a weigher. Omit `MaxConcurrentLoads` for no configured
+limit. Explicit limits and fixed durations must be positive. Fixed policies
+accept `TimeSpan.MaxValue`. See below for variable expiration.
 
 Options are validated and copied at construction. The comparer is fixed and must be thread-safe, stable, fast, pure and non-reentrant. Key equality and hash codes must not change while cached.
 
@@ -36,10 +37,12 @@ A synchronous loader exception, null task, null result, fault or loader cancella
 | `GetAsync` hit   | Return a fresh value in a single-use `ValueTask`, recording access. The read boundary follows the publication protocol in [concurrency](concurrency.md). Later invalidation cannot retract a returned reference. |
 | `GetAsync` miss  | Install or join the current generation's shared flight. Installation/join and result publication are separate events.                                                                                            |
 | `TryGet`         | Return only a completed, hard-fresh value; record access on a hit. Do not start/join a load, wait or trigger refresh.                                                                                            |
-| `TryGetTask`     | Return an existing task, including a pending shared flight, without starting work. Ready results count as hits; pending/absent results count as misses. A pending result does not create another waiter or load. |
-| `Put` / `Set`    | Commit a new value version and applicable timestamps. Older work cannot overwrite or remove it. Normal admission/eviction still applies.                                                                         |
+| `TryGetTask`     | Observe or materialize a shared task without starting work. Ready results count as hits. Pending and absent results count as misses. This operation consumes no execution permit.                                |
+| `Put`            | Commit a new value version and applicable timestamps. Older work cannot overwrite or remove it. Normal admission/eviction still applies.                                                                         |
+| `PutTask`        | Install a new pending publication. Its success, failure or cancellation affects only that identity.                                                                                                              |
+| `InvalidateAll`  | Snapshot the keys and invalidate each distinct key once. Return the number actually removed.                                                                                                                     |
 | `Invalidate`     | Remove the current slot, including a placeholder, under exact identity coordination. Return whether a slot was removed. Do not wait for or cancel its old loader.                                                |
-| `Clear`          | Under the engine gate, clear the authoritative map, advance the epoch and reset policy/wheel state. Old work/events cannot affect the new epoch; execution reservations are not reset.                           |
+| `Clear`          | An empty directory replaces all bindings together. Reset policy and timer state. Outstanding execution reservations survive. Old work cannot publish into the new epoch.                                         |
 | `CleanUp`        | Process currently executable maintenance with bounded progress. Do not wait for arbitrary loaders or callbacks. With no publishers, repeated bounded maintenance reaches the documented quiescent invariants.    |
 | `EstimatedCount` | Approximate physically resident ready mappings, excluding pending loads. Physically retained expired values may still count.                                                                                     |
 | Statistics       | Weakly consistent aggregate counters and ownership gauges, not a transaction snapshot.                                                                                                                           |
@@ -49,7 +52,11 @@ Operations that overlap invalidation may return an already acquired old value or
 
 Stable resident replacement may reuse an entry/node only with the built-in policy, strong references, no expiry or automatic refresh, no flight and unchanged weight. Every replacement still advances publication/variable revisions and creates a new task view on demand, even for the same object reference. The original resident key remains the representative for comparer-equal keys. Without bulk capability, listeners or owned values, a revalidated entry-only commit is permitted; other combinations use engine coordination. This does not weaken conditional mutation, notification or capacity semantics.
 
-Synchronous `Put` does not eagerly allocate a completed task. `TryGetTask` creates and reuses a task for that exact value version under the same freshness/entry lock. A later replacement does not change previously returned tasks. No-time-policy replacement does not read a clock or update unused timestamps.
+Synchronous `Put` defers task creation. A `TryGetTask` reader can reuse a completed task for the current publication directly on the strong atomic path. A reader that needs to create the task first validates the version under entry ownership. A later replacement preserves previously returned tasks. Untimed resident replacement leaves unused timestamps alone.
+
+During cold publication, `TryGetTask` can observe the pending flight until the ready value is published. In a bulk flight each joining key receives the task for its own value. The group leader's task cannot stand in for a sibling's result.
+
+Strong `EstimatedCount` reads a fixed number of ready counters. Individual observations can overlap concurrent admissions and removals. A refresh whose previous value was detached after hard expiry no longer counts as resident. The strong dictionary view can use that count when there is no hard expiry. With fixed TTL or TTI it can also use the resident count when [timestamp bounds](concurrency.md#authority-and-states) prove every mapping fresh. Otherwise it checks individual entries. Weak views still check liveness. A count taken concurrently with changes remains an estimate.
 
 Expired/collected read cleanup must revalidate entry identity, observed publication revision and current freshness/collection. A same-entry refresh or a duration extension can invalidate the original cleanup decision; the overlapping read may still report its original miss.
 
@@ -59,11 +66,27 @@ Single-flight means one current flight per cache instance, comparer-equal key an
 
 Caller tokens cancel only that caller's wait, using a detached waiting scope such as `Task.WaitAsync`. They are not forwarded as the shared loader token. Even if every waiter cancels, shared work may finish and populate the cache. Wait registrations are released when waiting ends. The loader token belongs to cache lifetime and optional load timeout.
 
-Success publication and failure removal check disposed state, epoch, exact entry and flight ownership in the same critical section. Internal identity is reference identity, not value equality. `Set`, `Invalidate` or `Clear` may occur between publication and promise completion.
+Success publication and failure removal check disposed state, epoch, exact entry and flight ownership in the same critical section. Internal identity is reference identity, not value equality. `Put`, `Invalidate` or `Clear` may occur between publication and promise completion.
 
 A logical loader chain detects `K → K` and `K → J → K` using the cache comparer and fails before self-waiting. `K → J` is legal; scope is restored in `finally`. A ready hit need not wait and is not rejected merely for sharing an ambient key. `AsyncLocal` is not a general cross-task cycle detector. Background scheduling avoids retaining request `ExecutionContext`; `ConfigureAwait(false)` alone does not suppress it.
 
-Manual synchronous factories and synchronous loading use genuine synchronous work/signalling, never an async loader wrapped with `.Result`. Different keys can execute concurrently. Manual async factories execute only for the winning flight. `Put(Task<TValue>)` installs a new generation; fault/cancellation/null completion cannot remove a newer generation. The caller's original task remains valid after invalidation. Cache personalities share implementation, not blocking views of each other.
+A true bulk loader has all its owned keys in the logical chain. Nested loads may request unrelated keys, including keys that were already resident or owned by another flight in the outer request. A captured context continues to recognise equivalent sibling keys if the original group’s index has been collected.
+
+Synchronous factories use synchronous signalling. Different keys can
+execute concurrently. Only the winning async flight invokes its factory.
+`PutTask` installs a new generation. A fault, cancellation or null result
+cannot remove a newer generation. Invalidation leaves the original task
+valid. Sync and async callers share terminal state through the same
+protocol. A call returning `ValueTask` may be awaited only once.
+
+`ReservedLoadCount` includes installed, running and finalising work. A bulk
+group counts once. A synchronous installer reserves capacity even when
+no other caller needs a shared completion. Joining that load does not
+charge a second permit. `Statistics.InFlightLoads` counts executions
+from the start claim until the engine records completion. A publication
+or policy write handoff can still be in progress after a delegate returns.
+The reservation can outlive a timeout or removal. Stop producers before using
+a zero reservation count to detect quiescence.
 
 ## Expiration and refresh
 
@@ -72,8 +95,7 @@ By default, freshness uses precise monotonic `TimeProvider` timestamps/elapsed t
 `.EnableCoarseExpirationChecks()` opts eligible lock-free fixed expire-after-write (TTL) value hits into a shared cached timestamp:
 
 ```csharp
-using var cache = CacheBuilder.Create<string, string>()
-    .MaximumSize(1_000)
+using var cache = CacheBuilder.Create<string, string>(1_000)
     .ExpireAfterWrite(TimeSpan.FromMinutes(10))
     .EnableCoarseExpirationChecks()
     .Build();
@@ -107,7 +129,7 @@ Backend terminal ownership is separate from promise completion. A bulk group's b
 
 Finalisation retains the active registry through timer/CTS cleanup attempts and promise notification. A timeout with no running backend may still need that registry so disposal can find its pending promise. Ordinary completion coordinates terminal signalling with reservation removal, so the next immediate distinct load is not rejected by an already completed ordinary reservation. Timer-disposal exceptions are secondary infrastructure failures: counted in `MaintenanceFaults` when enabled, without replacing the loader outcome or rolling back a valid/newer publication. They do not prove a custom provider released its resources.
 
-Bulk failure removes only its pending owners or exact entry/revision publications. Publication ownership is recorded before clearing the flight or performing fallible initialisation, allowing partial initialisation to be cleaned up and retried without deleting newer refresh/set values. Refresh rollback restores the old data/deadline using a _new_ revision and snapshot identity, preventing ABA.
+Bulk failure removes only its pending owners or exact entry/revision publications. Publication ownership is recorded before clearing the flight or performing fallible initialisation, allowing partial initialisation to be cleaned up and retried without deleting newer refreshes or explicit values. Refresh rollback restores the old data/deadline using a _new_ revision and snapshot identity, preventing ABA.
 
 ## Bulk and callback commits
 
@@ -115,13 +137,37 @@ Input enumeration is snapshotted, bounded and comparer-deduplicated before new f
 
 Loading bulk reads join existing flights and reserve only missing keys. Explicit bulk capability uses one `LoadAll`; absence of that capability uses single-key fallback. Do not infer capability by catching `NotSupportedException` from user code. Bulk caller cancellation affects only its aggregate wait, including newly owned bulk and existing shared single-key flights.
 
+A request that owns every missing key and has no hits or joins may wait once on its group owner. Per-key async promises still complete for independent joiners. The aggregate dictionary contains the first requested representative for each distinct input key and excludes extra prefetched keys.
+
 Copy and validate the entire loader result before publication. Missing required keys, nulls or comparer-duplicate results fail the newly owned group; existing flights are unaffected and later requests may retry. The loader must permit safe enumeration while its result is copied. Subsequent map mutation cannot alter the snapshot. Validated results publish independently with per-key fencing; loss of publication rights does not prevent original waiters receiving the computed result.
 
 Extra prefetched keys are admitted only while the original epoch is valid, the key is absent and no newer explicit mutation of that key conflicts. Unrelated mutations do not block prefetch. A bounded 1,024-key mutation journal exists only while bulk groups are active; overflow/sequence exhaustion rotates its token, suppressing old groups' extras while allowing new groups to proceed. Requested keys still use exact ownership. Weak-key journals do not strongly retain targets. Extras are not caller requests/hits/misses and never overwrite existing mappings.
 
 `PutAll` and multi-key invalidation validate input first, then commit each key independently; concurrent operations may interleave. `GetAll` does not imply bulk refresh: eligible keys refresh separately.
 
-Weighers run outside locks before explicit mutation commits. A `Set` overlapping `Clear` may legitimately commit into the new epoch after clear: it is an ongoing explicit mutation, not a resurrected loader. Clear does not rerun the weigher. Invalid/throwing weights leave current mappings intact. Variable-expiry callbacks depend on old data/duration, so their results require snapshot/revision validation before commit; conflicts cannot write stale deadlines, and retries are bounded.
+Weighers run outside locks before explicit mutations commit. A `Put`
+overlapping `Clear` can commit into the new epoch. A clear does not rerun
+the weigher. A throwing or invalid weigher leaves the mapping intact.
+Variable expiry depends on the observed value and deadline. A conflicting
+put or refresh runs the callback again against the current snapshot.
+After 32 conflicts it fails with `InvalidOperationException`. A refresh
+failure preserves the old deadline. Conditional mutations can instead
+report that their comparison or snapshot no longer holds.
+
+## Independent mutations and eviction
+
+On a strong, unowned size cache with default scheduling and clock, no
+time policy, load timeout, listeners or bulk loader, distinct key stripes
+can publish concurrently from the first write. Equal keys still share the
+same installation and publication boundary. Colliding keys, growth, a
+full write journal or victim selection can delay an operation. A configured
+bulk loader uses the coordinated path even for requests of one key.
+
+All keys share a maximum and an adaptive policy. New values can be found
+before maintenance has considered them for admission. Capacity checks
+and policy views can race newer writes. Stop producers and call `CleanUp`
+before comparing the resident set to the configured bound. See
+[resource bounds](resource-model.md) and [the ownership model](concurrency.md).
 
 ## Weight and variable expiry
 
@@ -129,11 +175,17 @@ Weight is immutable per value version, recalculated for creation, update, refres
 
 `SetMaximum` accepts positive values up to `int.MaxValue` for size and `long.MaxValue` for weight. It coordinates resize/eviction, preserves legal proportions on growth and handles tiny/zero-weight cases on shrink. Clear does not restore the builder maximum. Pending flights and execution quotas are unaffected. After publishers stop and cleanup completes, count/weight converge to their bounds.
 
-Variable expiry is mutually exclusive with fixed TTL/TTI; refresh can coexist with either. Create/update/read callbacks receive value, monotonic time and applicable remaining duration. Zero or negative duration means immediate expiry; `TimeSpan.MaxValue` is a maximum finite duration. Lookup freshness never waits for the TimerWheel. Scheduling, rescheduling and removal use exact nodes, including wrap, large jumps and budgeted remainder handling. A single prompt timer schedules the next necessary wake-up.
+Variable expiry excludes fixed TTL and TTI. Refresh can coexist with either
+form of expiry. Callbacks receive the key, value and current duration.
+Creation starts with `TimeSpan.MaxValue`. A nonpositive result expires
+immediately and `TimeSpan.MaxValue` removes the variable deadline. Lookup
+freshness is independent of TimerWheel progress. Scheduling, rescheduling
+and removal use exact nodes, including on wrap, large jumps and bounded
+continuations. One optional prompt timer schedules the next wake-up.
 
 Runtime fixed-duration changes affect later freshness checks without rewriting original write/access age. Explicit variable-duration changes affect only the validated value version. Old queued observations cannot revive expired/replaced versions.
 
-`SetDuration` and its fixed-policy alias `SetExpiresAfter` do not recover accesses already coalesced under an earlier duration. Their timestamp error can therefore remain as large as the old tolerance (still at most one millisecond), even if the new duration allows less, until an actual touch or value replacement. Shrinking TTI can expire an entry whose most recent successful access would otherwise keep it fresh. For example, with a one-day TTI, a hit one millisecond after insertion may be coalesced; immediately shortening TTI to one millisecond then expires the entry. A later actual touch uses the new duration's tolerance. Duration changes never increase the absolute one-millisecond error bound.
+`SetDuration` cannot recover accesses already coalesced under an earlier duration. The timestamp error can therefore remain as large as the old tolerance (still at most one millisecond), even if the new duration allows less, until an actual touch or value replacement. Shrinking TTI can expire an entry whose most recent successful access would otherwise keep it fresh. For example, with a one-day TTI, a hit one millisecond after insertion may be coalesced; immediately shortening TTI to one millisecond then expires the entry. A later actual touch uses the new duration's tolerance. Duration changes never increase the absolute one-millisecond error bound.
 
 ## Weak references, listeners and diagnostics
 
@@ -141,15 +193,17 @@ Weak keys require reference types and use identity, not value equality. Stored h
 
 A resident value version generates at most one removal event. Causes distinguish explicit removal, replacement, expiry, size, weight, collection, clear and memory pressure. Eviction listeners receive automatic causes (expiry, collection, size, weight, memory pressure), not explicit/replaced/cleared events. They run reliably outside all cache locks before the owning synchronous step or normal successful load completion returns. They may delay that operation; shutdown does not wait for another operation's slow callback. This differs from Caffeine's callback lock/visibility boundary.
 
-Removal listeners use bounded asynchronous capture/dispatch and may drop on pressure, scheduler rejection or shutdown. Neither listener is a disposal protocol. `GetNotificationStatistics()` alone remains usable after disposal to inspect shutdown drops; it neither reopens admission nor waits for callbacks.
+Removal listeners use bounded asynchronous capture and dispatch. They may drop events under pressure, on scheduler rejection or during shutdown. Neither listener owns value disposal. Read `NotificationStatistics` after disposal to inspect shutdown drops. This snapshot does not reopen admission or wait for callbacks.
 
 Statistics default off. Enabled counters are bounded, striped and saturating; gauges reflect real ownership. Pre-cancelled/invalid/disposed calls do not count. Fresh `Get`/`TryGet` count hits; absent/pending/expired reads count misses. One hundred callers sharing a new flight can produce 100 misses, one load and 99 coalesced waiters. Caller cancellation is not loader cancellation. Successful invalidated work remains a load success. Clear does not reset lifetime counters.
 
-`LoadsStarted`, outcomes and total load time count actual delegate invocations. Manual `Put(Task)` does not invent one, although a cache-owned deadline can still count a timeout. Explicit refresh uses refresh counters; joining a flight also records miss/coalescing. Bulk request counts are per deduplicated requested key, backend counts per invocation. `Evictions` counts capacity removals (size/weight/memory pressure), with other causes separate.
+`LoadsStarted`, outcomes and total load time count actual delegate invocations. Manual `PutTask` does not invent one, although a cache-owned deadline can still count a timeout. Explicit refresh uses refresh counters; joining a flight also records miss/coalescing. Bulk request counts are per deduplicated requested key, backend counts per invocation. `Evictions` counts capacity removals (size/weight/memory pressure), with other causes separate.
 
-Disabled public cumulative counters are zero; in-flight/backlog gauges remain meaningful. Metrics-only mode may maintain internal counters while public cumulative statistics stay hidden. `InFlightLoads` excludes unstarted/finalising reservations and is not remaining admission capacity. Read/write backlog is approximate; full reliable writes drain/retry, never silently drop. Read drop totals combine terminal Full/Failed/Shutdown once, not each CAS retry. Snapshot aggregation avoids double-counting rings shared across expanded tables. Zero hidden counters do not mean no read events were dropped. Labels contain bounded cache/cause/status dimensions, never keys, tenants or content.
+Disabled public cumulative counters are zero; in-flight/backlog gauges remain meaningful. Metrics-only mode may maintain internal counters while public cumulative statistics stay hidden. `InFlightLoads` excludes unstarted reservations and cleanup after execution retirement. Use the reservation count to check outstanding work. Read/write backlog is approximate and includes pending recent hits. Full reliable writes drain and retry without silently dropping events. Read drop totals combine terminal Full/Failed/Shutdown once, not each CAS retry. Snapshot aggregation avoids double-counting rings shared across expanded tables. Zero hidden counters do not mean no read events were dropped. Labels contain bounded cache/cause/status dimensions, never keys, tenants or content.
 
 ## Policy views
+
+Under sustained read-only traffic the default scheduler may space out read maintenance. A hit still verifies freshness, handles access time and updates enabled request counters. It can lose its policy observation when a stripe is full. Newly accessed identities can trigger early maintenance, and a full write queue can replay a bounded read batch before selecting victims. Future eviction order and hit ratios can therefore change with traffic and scheduling.
 
 Only enabled features have policy views; construction-time absent expiry cannot be introduced through a fast-path cache. Quiet lookup returns a fresh resident value without statistics, access/expiry updates, refresh or loading. It need not physically remove an expired value.
 

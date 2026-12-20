@@ -228,20 +228,22 @@ internal sealed partial class CacheEngine<TKey, TValue>
         int maximumTrimCount
     )
     {
-        lock (_gate)
+        using (EnterExclusive())
         {
             if (_disposed != 0)
             {
                 return null;
             }
 
+            if (HasKeyStripes)
+                DrainChanges();
             int residentCount = _policy.ResidentCount;
             int trimCount = Math.Min(
                 (int)Math.Ceiling(residentCount * trimFraction),
                 maximumTrimCount
             );
             var selected = new List<MemoryPressureCandidate>(trimCount);
-            foreach (object candidate in _policy.Snapshot(hottest: false, trimCount))
+            foreach (PolicyEntry candidate in _policy.Snapshot(hottest: false, trimCount))
             {
                 if (
                     candidate is not Entry entry
@@ -268,7 +270,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
     {
         using SynchronousEvictionScope evictionScope = BeginSynchronousEvictionScope();
         int removed = 0;
-        lock (_gate)
+        using (EnterExclusive())
         {
             if (_disposed != 0 || _epoch != snapshot.Epoch)
             {
@@ -280,6 +282,10 @@ internal sealed partial class CacheEngine<TKey, TValue>
             {
                 return 0;
             }
+
+            // Reconcile pending writes only for a live, nonempty trim.
+            if (HasKeyStripes)
+                DrainChanges();
 
             // Keep indexed traversal: foreach over IReadOnlyList allocates an interface enumerator during clean-up.
             // ReSharper disable once ForCanBeConvertedToForeach
@@ -308,7 +314,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
                     _testHooks?.BeforeEntryMutationCommit?.Invoke(current.Sync);
                     RemoveCurrentEntryLocked(current, RemovalCause.MemoryPressure);
                     RecordCounter(CacheCounterKind.Evictions);
-                    RecordCounter(CacheCounterKind.EvictedWeight, current.Weight);
+                    RecordCounter(CacheCounterKind.EvictedWeight, current.ResidentWeight);
 
                     removed++;
                 }

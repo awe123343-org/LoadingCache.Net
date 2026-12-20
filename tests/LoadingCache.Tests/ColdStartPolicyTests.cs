@@ -16,13 +16,13 @@ public sealed class ColdStartPolicyTests
             lazySketch: true
         );
         policy.IsSketchInitialized.Should().BeFalse();
-        policy.Add(new PolicyNode<int>(1, 1, Hash(1)));
+        policy.Add(new PolicyNode<int>.Standalone(1, 1, Hash(1)));
         policy.MissesInSample.Should().Be(1);
         policy.IsSketchInitialized.Should().BeFalse();
         policy.Maintain();
         policy.MissesInSample.Should().Be(0);
         policy.IsSketchInitialized.Should().BeFalse();
-        policy.Add(new PolicyNode<int>(2, 1, Hash(2)));
+        policy.Add(new PolicyNode<int>.Standalone(2, 1, Hash(2)));
         policy.IsSketchInitialized.Should().BeTrue();
         policy.SketchSampleSize.Should().BeGreaterThan(0);
     }
@@ -39,7 +39,7 @@ public sealed class ColdStartPolicyTests
             maximumCount: maximum,
             lazySketch: true
         );
-        policy.Add(new PolicyNode<int>(1, 1, Hash(1)));
+        policy.Add(new PolicyNode<int>.Standalone(1, 1, Hash(1)));
         policy.IsSketchInitialized.Should().BeTrue();
     }
 
@@ -47,8 +47,8 @@ public sealed class ColdStartPolicyTests
     public void SetMaximumInitializesTheSketchAndClearCreatesAColdPolicy()
     {
         using WindowTinyLfuEnginePolicy policy = CreateEnginePolicy(maximum: 4);
-        WindowTinyLfuEnginePolicy.EngineEntryToken first = CreateToken(1);
-        WindowTinyLfuEnginePolicy.EngineEntryToken second = CreateToken(2);
+        PolicyEntry first = CreateToken(1);
+        PolicyEntry second = CreateToken(2);
         policy.IsSketchInitialized.Should().BeFalse();
         policy.SetMaximum(4, weighted: false);
         policy.IsSketchInitialized.Should().BeTrue();
@@ -171,9 +171,9 @@ public sealed class ColdStartPolicyTests
             readStripeCount: 1,
             readStripeCapacity: 8
         );
-        WindowTinyLfuEnginePolicy.EngineEntryToken old = CreateToken(1);
-        WindowTinyLfuEnginePolicy.EngineEntryToken first = CreateToken(2);
-        WindowTinyLfuEnginePolicy.EngineEntryToken second = CreateToken(3);
+        PolicyEntry old = CreateToken(1);
+        PolicyEntry first = CreateToken(2);
+        PolicyEntry second = CreateToken(3);
         policy.OnPublish(old, 1);
         policy.FlushWrites();
         policy.Clear();
@@ -184,7 +184,7 @@ public sealed class ColdStartPolicyTests
         policy
             .Snapshot(hottest: true, limit: 4)
             .Should()
-            .BeEquivalentTo([first.Entry, second.Entry]);
+            .BeEquivalentTo([first, second], options => options.ComparingByValue<PolicyEntry>());
         policy.GetReadBufferStatistics().Queued.Should().Be(0);
     }
 
@@ -220,8 +220,7 @@ public sealed class ColdStartPolicyTests
         );
     }
 
-    private static WindowTinyLfuEnginePolicy.EngineEntryToken CreateToken(int value) =>
-        new(value, Hash(value));
+    private static PolicyEntry CreateToken(int value) => new(Hash(value));
 
     private static uint Hash(int value) => unchecked((uint)value * 0x9E3779B9u);
 

@@ -10,6 +10,72 @@ public sealed class FixedWritePublicationTests
     private static readonly TimeSpan TimeToLive = TimeSpan.FromSeconds(10);
 
     [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task TimedManualReadRechecksIdentityAfterConcurrentReplacement(bool dictionary)
+    {
+        await using var timestamp = new BlockingTestHook(Watchdog);
+        var clock = new ReaderGatedTimeProvider(timestamp);
+        using var cache = CacheBuilder
+            .Create<int, LargeValue>(4)
+            .ExpireAfterWrite(TimeToLive)
+            .TimeProvider(clock)
+            .Build();
+        var replacement = new LargeValue(5, 6, 7, 8);
+        cache.Put(1, new LargeValue(1, 2, 3, 4));
+        clock.Advance(TimeSpan.FromSeconds(11));
+        Task<LargeValue> read = Task.Run(() =>
+            clock.ReadAtNextTimestamp(() =>
+            {
+                cache.TryGet(1, out LargeValue value).Should().BeTrue();
+                return value;
+            })
+        );
+        try
+        {
+            await timestamp.Entered.WaitAsync(Watchdog);
+            if (dictionary)
+                cache.AsDictionary()[1] = replacement;
+            else
+                cache.Put(1, replacement);
+            cache.Policy.ExpireAfterWrite!.SetDuration(TimeSpan.FromSeconds(20));
+        }
+        finally
+        {
+            timestamp.Release();
+            await read.WaitAsync(Watchdog);
+        }
+        (await read).Should().Be(replacement);
+        clock.Advance(TimeSpan.FromSeconds(20));
+        cache.TryGet(1, out _).Should().BeFalse();
+    }
+
+    [Test]
+    public async Task AsyncManualTimedTaskPublicationKeepsTheWholeValueAndDeadline()
+    {
+        var clock = new FakeTimeProvider();
+        await using var cache = CacheBuilder
+            .Create<int, LargeValue>(4)
+            .ExpireAfterWrite(TimeToLive)
+            .TimeProvider(clock)
+            .BuildAsync();
+        var first = new LargeValue(1, 2, 3, 4);
+        var replacement = new LargeValue(5, 6, 7, 8);
+        cache.PutTask(1, Task.FromResult(first));
+        (await cache.GetOrAddAsync(1, static (_, _) => throw new InvalidOperationException()))
+            .Should()
+            .Be(first);
+        clock.Advance(TimeSpan.FromSeconds(9));
+        cache.PutTask(1, Task.FromResult(replacement));
+        clock.Advance(TimeSpan.FromSeconds(1));
+        (await cache.GetOrAddAsync(1, static (_, _) => throw new InvalidOperationException()))
+            .Should()
+            .Be(replacement);
+        clock.Advance(TimeSpan.FromSeconds(9));
+        cache.TryGetTask(1, out _).Should().BeFalse();
+    }
+
+    [Test]
     public async Task AccessReadThatCapturedUpdatingPublicationKeepsAnExactTouch()
     {
         await using var publication = new BlockingTestHook(Watchdog);
@@ -32,7 +98,7 @@ public sealed class FixedWritePublicationTests
             static (_, _) => throw new InvalidOperationException("Unexpected load."),
             static (_, _, _) => Task.FromResult("refreshed")
         );
-        cache.Set(1, "old");
+        cache.Put(1, "old");
         clock.Advance(TimeSpan.FromTicks(1));
         Task<string> refresh = StartRefresh(cache);
         Task<string>? reader = null;
@@ -158,7 +224,7 @@ public sealed class FixedWritePublicationTests
                 return reloadResult.Task;
             }
         );
-        cache.Set(1, "old");
+        cache.Put(1, "old");
         cache.CleanUp();
         clock.Advance(TimeSpan.FromSeconds(9));
         string expectedValue = replaceWithSet ? "replacement" : "refreshed";
@@ -195,7 +261,7 @@ public sealed class FixedWritePublicationTests
             {
                 // Fixed-write Set replaces the physical Entry and revokes the
                 // old refresh's publication, but still serves its original waiter.
-                cache.Set(1, expectedValue);
+                cache.Put(1, expectedValue);
             }
 
             reloadResult.TrySetResult("refreshed");
@@ -250,7 +316,7 @@ public sealed class FixedWritePublicationTests
             loadEntered.TrySetResult();
             return loadResult.Task;
         });
-        cache.Set(1, "old");
+        cache.Put(1, "old");
         cache.CleanUp();
         clock.Advance(TimeSpan.FromSeconds(11));
         Task<bool> reader = Task.Factory.StartNew(
@@ -326,7 +392,7 @@ public sealed class FixedWritePublicationTests
             new LoadingCacheTestHooks { BeforeRefreshSnapshotPublished = publication.Invoke }
         );
         await using var cache = CreateCache(engine, oldValue, refreshedValue);
-        cache.Set(1, oldValue);
+        cache.Put(1, oldValue);
         cache.CleanUp();
         cache.TryGetTask(1, out Task<TValue>? oldTask).Should().BeTrue();
         clock.Advance(TimeSpan.FromSeconds(5));
@@ -394,7 +460,7 @@ public sealed class FixedWritePublicationTests
             }
         );
         await using var cache = CreateCache(engine, oldValue, refreshedValue);
-        cache.Set(1, oldValue);
+        cache.Put(1, oldValue);
         cache.CleanUp();
         cache.TryGetTask(1, out Task<TValue>? oldTask).Should().BeTrue();
         clock.Advance(TimeSpan.FromSeconds(5));

@@ -14,7 +14,17 @@ Validate entry, epoch, publication and relevant expiry revisions, never just val
 
 Same logical-chain transform re-entry, explicit same-key mutation or cache clear makes the outer transform fail fast while preserving the successful inner mutation. Restore/deactivate scope in `finally`. Different-key dependencies and external contention are allowed; no arbitrary retry cap or general cross-task deadlock guarantee is added.
 
-A missing snapshot captures engine mutation sequence and rollover era. Record every successful exact detach, including natural eviction, failed loads and exceptional refresh cleanup, plus explicit intent/missing-key invalidation. Otherwise absent → cold load → resident replacement → eviction → absent could fool an old callback. Capture the sequence _after_ the snapshot's own expired/collected cleanup. Clear/disposal use epoch/admission fencing. Eligible resident-only replacement can avoid a global sequence update; present/pending snapshots still validate their exact revision. An era changes on sequence exhaustion instead of retaining per-key tombstones or adding an observer lock.
+As revised in [ADR 0019](0019-independent-key-writes.md), missing
+snapshots take a lazily allocated marker under key ownership. Each exact
+detach, including natural eviction, failed loads and exceptional refresh
+cleanup, invalidates that stripe's marker. Explicit mutation intent,
+including absent invalidation, does the same. The commit checks marker
+identity and absence. An absent → installed → removed → absent sequence
+cannot fool an earlier callback. Capture follows the snapshot's own
+expired or collected cleanup. Clear and disposal also fence the epoch
+or admission. Stable replacement validates the present entry's revision.
+At most one current marker is needed per stripe. There is no numeric
+rollover or retained tombstone per missing key.
 
 ## Bulk prefetch
 

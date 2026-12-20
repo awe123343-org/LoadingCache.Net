@@ -26,7 +26,7 @@ public sealed class ParallelResidentPutRaceTests
         await using var cache = new AsyncLoadingCache<int, string>(engine, static (_, _) =>
             Task.FromResult("v2")
         );
-        cache.Set(1, "v1");
+        cache.Put(1, "v1");
         cache.CleanUp();
         cache.TryGetTask(1, out Task<string>? original).Should().BeTrue();
         Task<string> refresh = StartRefresh(cache);
@@ -39,7 +39,7 @@ public sealed class ParallelResidentPutRaceTests
             ready.Should().Be("v2");
             cache.TryGetTask(1, out refreshed).Should().BeTrue();
             (await refreshed!).Should().Be("v2");
-            cache.Set(1, "v3");
+            cache.Put(1, "v3");
             probe.AssertSingleFastCommit();
             cache.TryGetTask(1, out replacement).Should().BeTrue();
             (await replacement!).Should().Be("v3");
@@ -90,7 +90,7 @@ public sealed class ParallelResidentPutRaceTests
             ready.Should().Be("v1");
             cache.TryGetTask(1, out original).Should().BeTrue();
             original!.IsCompleted.Should().BeFalse();
-            cache.Set(1, "v2");
+            cache.Put(1, "v2");
             probe.AssertSingleFastCommit();
             cache.TryGetTask(1, out replacement).Should().BeTrue();
             replacement.Should().NotBeSameAs(original);

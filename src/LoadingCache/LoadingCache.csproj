@@ -5,7 +5,6 @@
     <LoadingCachePackageRole>core</LoadingCachePackageRole>
     <PackageId>LoadingCache</PackageId>
     <IsPackable>false</IsPackable>
-    <Version>0.1.0-alpha.1</Version>
     <Description>Experimental .NET-native cache engine. Full Caffeine-class release gates are still in progress.</Description>
     <IsAotCompatible>true</IsAotCompatible>
   </PropertyGroup>

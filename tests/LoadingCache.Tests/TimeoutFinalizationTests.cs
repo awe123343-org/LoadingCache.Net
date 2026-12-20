@@ -11,8 +11,7 @@ public sealed class TimeoutFinalizationTests
     public async Task CompletedAsyncLoadImmediatelyAllowsTheNextDistinctKey()
     {
         await using IAsyncLoadingCache<int, int> cache = CacheBuilder
-            .Create<int, int>()
-            .MaximumSize(4)
+            .Create<int, int>(4)
             .MaxConcurrentLoads(1)
             .LoadTimeout(TimeSpan.FromMinutes(1))
             .BuildAsyncLoading(
@@ -35,8 +34,7 @@ public sealed class TimeoutFinalizationTests
     {
         var time = new ThrowingDisposeTimeProvider();
         var builder = CacheBuilder
-            .Create<int, int>()
-            .MaximumSize(4)
+            .Create<int, int>(4)
             .MaxConcurrentLoads(1)
             .LoadTimeout(TimeSpan.FromMinutes(1))
             .TimeProvider(time);
@@ -59,7 +57,7 @@ public sealed class TimeoutFinalizationTests
             .WithMessage("Backend failure.");
         (await cache.GetAsync(2).AsTask().WaitAsync(Watchdog)).Should().Be(2);
         time.DisposeCalls.Should().Be(2);
-        cache.GetStatistics().MaintenanceFaults.Should().Be(statistics ? 1 : 0);
+        cache.Statistics.MaintenanceFaults.Should().Be(statistics ? 1 : 0);
     }
 
     [Test]
@@ -73,8 +71,7 @@ public sealed class TimeoutFinalizationTests
             TaskCreationOptions.RunContinuationsAsynchronously
         );
         IAsyncLoadingCache<int, int> cache = CacheBuilder
-            .Create<int, int>()
-            .MaximumSize(4)
+            .Create<int, int>(4)
             .MaxConcurrentLoads(1)
             .LoadTimeout(TimeSpan.FromMinutes(1))
             .TimeProvider(time)
@@ -87,7 +84,7 @@ public sealed class TimeoutFinalizationTests
             await disposal.Entered.WaitAsync(Watchdog);
             if (replaceValue)
             {
-                cache.Set(1, 99);
+                cache.Put(1, 99);
             }
 
             disposal.Release();
@@ -97,7 +94,7 @@ public sealed class TimeoutFinalizationTests
             value.Should().Be(expected);
             cache.TryGetTask(1, out Task<int>? valueTask).Should().BeTrue();
             (await valueTask!.WaitAsync(Watchdog)).Should().Be(expected);
-            cache.GetStatistics().MaintenanceFaults.Should().Be(1);
+            cache.Statistics.MaintenanceFaults.Should().Be(1);
         }
         finally
         {
@@ -128,8 +125,7 @@ public sealed class TimeoutFinalizationTests
             TaskCreationOptions.RunContinuationsAsynchronously
         );
         var builder = CacheBuilder
-            .Create<int, int>()
-            .MaximumSize(4)
+            .Create<int, int>(4)
             .MaxConcurrentLoads(1)
             .LoadTimeout(TimeSpan.FromSeconds(1))
             .TimeProvider(time)
@@ -150,8 +146,8 @@ public sealed class TimeoutFinalizationTests
             backend.TrySetResult(42);
             SpinWait.SpinUntil(() => !engine.HasActiveFlights, Watchdog).Should().BeTrue();
             (await cache.GetAsync(2).AsTask().WaitAsync(Watchdog)).Should().Be(2);
-            cache.GetStatistics().MaintenanceFaults.Should().Be(1);
-            cache.GetStatistics().LoadTimeouts.Should().Be(1);
+            cache.Statistics.MaintenanceFaults.Should().Be(1);
+            cache.Statistics.LoadTimeouts.Should().Be(1);
         }
         finally
         {
@@ -180,8 +176,7 @@ public sealed class TimeoutFinalizationTests
             TaskCreationOptions.RunContinuationsAsynchronously
         );
         var builder = CacheBuilder
-            .Create<int, int>()
-            .MaximumSize(4)
+            .Create<int, int>(4)
             .MaxConcurrentLoads(1)
             .LoadTimeout(TimeSpan.FromSeconds(1))
             .TimeProvider(time);
@@ -255,10 +250,7 @@ public sealed class TimeoutFinalizationTests
     }
 
     private static void WaitForBackendCompletion(AsyncLoadingCache<int, int> cache) =>
-        SpinWait
-            .SpinUntil(() => cache.GetStatistics().InFlightLoads == 0, Watchdog)
-            .Should()
-            .BeTrue();
+        SpinWait.SpinUntil(() => cache.Statistics.InFlightLoads == 0, Watchdog).Should().BeTrue();
 
     private sealed class RetirementCleanupException : Exception;
 

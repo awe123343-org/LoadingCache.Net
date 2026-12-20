@@ -82,8 +82,7 @@ internal static class Program
     private static CacheBuilder<Key, Payload> Builder(Options options)
     {
         var builder = CacheBuilder
-            .Create<Key, Payload>()
-            .MaximumSize(options.Capacity)
+            .Create<Key, Payload>(options.Capacity)
             .MaxConcurrentLoads(options.Workers);
         if (options.Statistics)
             builder.RecordStatistics();

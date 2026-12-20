@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using FluentAssertions;
 
 namespace LoadingCache.Tests;
@@ -5,6 +6,81 @@ namespace LoadingCache.Tests;
 public sealed class BulkParentChainTests
 {
     private static readonly TimeSpan Watchdog = TimeSpan.FromSeconds(10);
+
+    [Test]
+    public async Task MixedKeyTypesUseOnlyTheirOwnComparerAndRestoreTheParent(
+        CancellationToken cancellationToken
+    )
+    {
+        await using var outer = CreateEngine<int, int>();
+        await using var inner = CreateEngine<string, string>(StringComparer.OrdinalIgnoreCase);
+        var ambient = LoadChainContext.Current;
+        int result = await outer
+            .GetAsync(7, LoadParent, cancellationToken)
+            .AsTask()
+            .WaitAsync(Watchdog, cancellationToken);
+        result.Should().Be(2);
+        LoadChainContext.Current.Should().BeSameAs(ambient);
+        outer.AssertInvariants();
+        inner.AssertInvariants();
+        return;
+
+        async Task<int> LoadParent(int key, CancellationToken token)
+        {
+            var parent = LoadChainContext.Current;
+            var values = await Load(inner, true, ["leader", "other"], LoadChildren, token);
+            LoadChainContext.Current.Should().BeSameAs(parent);
+            LoadChainContext.Contains(outer, key).Should().BeTrue();
+            LoadChainContext.Contains(inner, "LEADER").Should().BeFalse();
+            return values.Count;
+        }
+
+        async Task<IReadOnlyDictionary<string, string>> LoadChildren(
+            IReadOnlyCollection<string> keys,
+            CancellationToken _
+        )
+        {
+            await Task.Yield();
+            LoadChainContext.Contains(inner, "OTHER").Should().BeTrue();
+            LoadChainContext.Contains(outer, 7).Should().BeTrue();
+            LoadChainContext.Contains(outer, 8).Should().BeFalse();
+            var ids = BulkKeyIndex<int>.FromDistinct([8, 7], outer.Comparer);
+            LoadChainContext.Overlaps(outer, ids, LoadChainContext.Current).Should().BeTrue();
+            return keys.ToDictionary(static key => key, static key => key);
+        }
+    }
+
+    [Test]
+    public void CapturedContextPreservesComparerSemanticsAfterTheGroupIndexIsCollected()
+    {
+        using var engine = CreateEngine<string, string>(StringComparer.OrdinalIgnoreCase);
+        var (context, index) = CaptureBulkContext(engine);
+        GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, blocking: true, compacting: true);
+        index.IsAlive.Should().BeFalse();
+        LoadChainContext.Contains(engine, "SIBLING", context).Should().BeTrue();
+        LoadChainContext.Contains(engine, "PARENT", context).Should().BeTrue();
+        LoadChainContext.Contains(engine, "other", context).Should().BeFalse();
+        var requested = BulkKeyIndex<string>.FromDistinct(["SIBLING"], engine.Comparer);
+        LoadChainContext.Overlaps(engine, requested, context).Should().BeTrue();
+        requested = BulkKeyIndex<string>.FromDistinct(["PARENT"], engine.Comparer);
+        LoadChainContext.Overlaps(engine, requested, context).Should().BeTrue();
+        requested = BulkKeyIndex<string>.FromDistinct(["other"], engine.Comparer);
+        LoadChainContext.Overlaps(engine, requested, context).Should().BeFalse();
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static (LoadChainContext.Node Context, WeakReference Index) CaptureBulkContext(
+        CacheEngine<string, string> engine
+    )
+    {
+        var owner = engine.LoadChainIdentity;
+        string[] keys = ["first", "sibling"];
+        var index = BulkKeyIndex<string>.FromDistinct(keys, engine.Comparer);
+        var parent = new LoadChainContext.SingleNode<string>(owner, "parent", null);
+        var context = new LoadChainContext.BulkNode<string>(owner, keys, index, parent);
+        LoadChainContext.Contains(engine, "SIBLING", context).Should().BeTrue();
+        return (context, new WeakReference(index));
+    }
 
     [Test]
     [Arguments(false)]
@@ -181,6 +257,127 @@ public sealed class BulkParentChainTests
             LoadChainContext.Contains(engine, 4095).Should().BeTrue();
             token.ThrowIfCancellationRequested();
             return expected;
+        }
+    }
+
+    [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task NestedBulkChecksIndexedSiblingsAndRetainsOuterKeys(
+        bool asynchronous,
+        CancellationToken cancellationToken
+    )
+    {
+        const int count = 1024;
+        var comparer = new CountingComparer();
+        await using var engine = CreateEngine<int, int>(comparer);
+        int[] parents = [.. Enumerable.Range(0, count)];
+        int[] children = [.. Enumerable.Range(count, count)];
+        foreach (int key in children)
+        {
+            if ((key & 1) == 0)
+                engine.Put(key, key * 2);
+        }
+
+        int calls = 0;
+        var result = await Load(engine, asynchronous, parents, LoadParents, cancellationToken)
+            .WaitAsync(Watchdog, cancellationToken);
+        result.Keys.Should().Equal(parents);
+        result.Values.Should().Equal(children.Select(key => key * 2));
+        calls.Should().Be(1);
+        engine.EstimatedCount.Should().Be(2 * count);
+        engine.AssertInvariants();
+        return;
+
+        async Task<IReadOnlyDictionary<int, int>> LoadParents(
+            IReadOnlyCollection<int> keys,
+            CancellationToken token
+        )
+        {
+            await Task.Yield();
+            long before = comparer.Comparisons;
+            var nested = await Load(engine, asynchronous, children, LoadChildren, token);
+            // Count actual comparisons instead of assuming a particular scheduling speed.
+            (comparer.Comparisons - before).Should().BeLessThan(64L * count);
+            nested.Keys.Should().Equal(children);
+            LoadChainContext.Contains(engine, count - 1).Should().BeTrue();
+            LoadChainContext.Contains(engine, count + 1).Should().BeFalse();
+            return keys.ToDictionary(key => key, key => nested[count + key]);
+        }
+
+        async Task<IReadOnlyDictionary<int, int>> LoadChildren(
+            IReadOnlyCollection<int> keys,
+            CancellationToken token
+        )
+        {
+            calls++;
+            keys.Should().Equal(children.Where(key => (key & 1) != 0));
+            await Task.Yield();
+            LoadChainContext.Contains(engine, 0).Should().BeTrue();
+            LoadChainContext.Contains(engine, count - 1).Should().BeTrue();
+            LoadChainContext.Contains(engine, 2 * count - 1).Should().BeTrue();
+            LoadChainContext.Contains(engine, count).Should().BeFalse();
+            await FluentActions
+                .Awaiting(() =>
+                    Load(engine, asynchronous, [2 * count, count - 1], LoadChildren, token)
+                )
+                .Should()
+                .ThrowExactlyAsync<LoadingCacheReentrancyException>();
+            return keys.ToDictionary(key => key, key => key * 2);
+        }
+    }
+
+    private sealed class CountingComparer : IEqualityComparer<int>
+    {
+        private long _comparisons;
+        internal long Comparisons => Volatile.Read(ref _comparisons);
+
+        public bool Equals(int x, int y)
+        {
+            Interlocked.Increment(ref _comparisons);
+            return x == y;
+        }
+
+        public int GetHashCode(int obj) => obj;
+    }
+
+    [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task ArraySnapshotGrowsOnDistinctKeysAndRetainsOnlyTheFirstSpelling(
+        bool asynchronous,
+        CancellationToken cancellationToken
+    )
+    {
+        await using var engine = CreateEngine<string, string>(StringComparer.OrdinalIgnoreCase);
+        string[] expected = [.. Enumerable.Range(0, 4_103).Select(static i => $"Key{i}")];
+        string[] requested =
+        [
+            .. expected.Take(1025),
+            .. expected.Take(1025).Select(static s => s.ToUpperInvariant()),
+            .. expected.Skip(1025),
+            "key4097",
+            "KEY4102",
+        ];
+        var result = await Load(engine, asynchronous, requested, LoadDistinct, cancellationToken)
+            .WaitAsync(Watchdog, cancellationToken);
+        result.Keys.Should().Equal(expected);
+        result["KEY4102"].Should().Be("Key4102");
+        engine.EstimatedCount.Should().Be(expected.Length);
+        engine.AssertInvariants();
+        return;
+
+        Task<IReadOnlyDictionary<string, string>> LoadDistinct(
+            IReadOnlyCollection<string> keys,
+            CancellationToken token
+        )
+        {
+            token.ThrowIfCancellationRequested();
+            Array.Fill(requested, "changed");
+            keys.Should().Equal(expected);
+            return Task.FromResult<IReadOnlyDictionary<string, string>>(
+                keys.ToDictionary(static k => k)
+            );
         }
     }
 

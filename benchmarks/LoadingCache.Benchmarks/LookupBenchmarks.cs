@@ -36,7 +36,7 @@ public class LookupBenchmarks : IAsyncDisposable
             new MemoryCacheOptions { SizeLimit = Capacity, TrackStatistics = Statistics }
         );
         _bitFaster = new ConcurrentLfuBuilder<int, int>().WithCapacity(Capacity).Build();
-        var builder = CacheBuilder.Create<int, int>().MaximumSize(Capacity).MaxConcurrentLoads(16);
+        var builder = CacheBuilder.Create<int, int>(Capacity).MaxConcurrentLoads(16);
         if (Statistics)
         {
             builder.RecordStatistics();
@@ -53,22 +53,50 @@ public class LookupBenchmarks : IAsyncDisposable
             _memory.Set(key, key, new MemoryCacheEntryOptions { Size = 1 });
             _bitFaster.AddOrUpdate(key, key);
             _manual.Put(key, key);
-            _loading.Set(key, key);
+            _loading.Put(key, key);
         }
 
         _manual.CleanUp();
         _loading.CleanUp();
-        if (!_manual.TryGet(0, out _) || !_loading.TryGet(0, out _))
+        VerifyResidentKey();
+    }
+
+    // Zero is also the default returned on a MemoryCache miss. Check presence
+    // as well as the value on both sides of the timed workload.
+    private void VerifyResidentKey()
+    {
+        if (
+            _dictionary[0] != 0
+            || _lru.Read(0) != 0
+            || !_memory.TryGetValue(0, out int memory)
+            || memory != 0
+            || !_bitFaster.TryGet(0, out int bitFaster)
+            || bitFaster != 0
+            || !_manual.TryGet(0, out int manual)
+            || manual != 0
+            || !_loading.TryGet(0, out int loading)
+            || loading != 0
+        )
         {
             throw new InvalidOperationException(
-                "The benchmark key must be resident before timing."
+                "Every backend must retain the benchmark key and original value."
             );
         }
     }
 
     /// <summary>Releases owned objects after a benchmark case.</summary>
     [GlobalCleanup]
-    public Task Cleanup() => DisposeAsync().AsTask();
+    public async Task Cleanup()
+    {
+        try
+        {
+            VerifyResidentKey();
+        }
+        finally
+        {
+            await DisposeAsync().ConfigureAwait(false);
+        }
+    }
 
     /// <summary>Releases benchmark resources, including asynchronous cache lifetime state.</summary>
     public async ValueTask DisposeAsync()

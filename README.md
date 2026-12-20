@@ -5,15 +5,16 @@
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
 [![pre-commit: prek](https://img.shields.io/badge/pre--commit-prek-white?logo=precommit&logoColor=FAB040&labelColor=white)](https://github.com/j178/prek)
 
-A typed, in-process cache for **.NET 8+**: adaptive Window TinyLFU eviction,
-single-flight loading, expiration and refresh, with a BCL-only core.
+A typed, in-process cache for **.NET 8+** with adaptive Window TinyLFU eviction,
+single-flight loading, expiration and refresh. The core uses only the BCL.
 
 One managed package targets `net8.0` and can be used by .NET 8, .NET 10 and .NET 11
 applications. DI integration is an optional separate package.
 
-**Experimental.** The API is not frozen and the full 1.0 release gates are not
-complete. Caffeine inspires the engine; this is not an official port or a claim
-of identical behaviour or performance.
+**0.5.0 · Experimental.** This checkout contains breaking
+changes. [Migrate your code](docs/migration-0.5.md) and rebuild consumers.
+The full 1.0 release gates remain open. LoadingCache is an independent
+.NET implementation inspired by Caffeine.
 
 [Quick start](#quick-start) · [Features](#features) ·
 [Benchmarks](docs/benchmark-methodology.md) ·
@@ -21,21 +22,22 @@ of identical behaviour or performance.
 
 ## Quick start
 
-Install the prerelease package (one `net8.0` asset supports .NET 8, .NET 10 and .NET 11):
+For the API in this checkout, reference the core project from your application.
+Adjust the relative path to the repository.
 
 ```sh
-dotnet add package LoadingCache.Net --prerelease
+dotnet add reference ../LoadingCache.NET/src/LoadingCache/LoadingCache.csproj
 ```
 
-For DI integration, add `LoadingCache.Net.Extensions.DependencyInjection` at the
-same version. [NuGet](https://www.nuget.org/packages/LoadingCache.Net) lists the
-published versions; the API remains experimental.
+For published packages, choose a version of
+[LoadingCache.Net](https://www.nuget.org/packages/LoadingCache.Net) and use
+the matching documentation. Add `LoadingCache.Net.Extensions.DependencyInjection`
+at the same version for [DI integration](docs/dependency-injection.md).
 
 ```csharp
 using LoadingCache;
 
-await using var cache = CacheBuilder.Create<string, string>()
-    .MaximumSize(1_000)
+await using var cache = CacheBuilder.Create<string, string>(maximumSize: 1_000)
     .ExpireAfterWrite(TimeSpan.FromMinutes(10))
     .ExpireAfterAccess(TimeSpan.FromMinutes(2))
     .Comparer(StringComparer.Ordinal)
@@ -45,27 +47,28 @@ var value = await cache.GetAsync("configuration");
 cache.Invalidate("configuration");
 ```
 
-Replace the sample loader with your asynchronous backend call. Resident capacity
-must be explicitly positive; the sample size is not production sizing advice.
+Replace the sample loader with your asynchronous backend call. Choose a
+positive capacity based on the working set and the cost of retained values.
 The loader receives a cache-owned token. Pass a request token to `GetAsync` to
 cancel only that caller's wait.
 
 Loader concurrency is unlimited by configuration unless you opt in with
 `.MaxConcurrentLoads(16)`. At that limit, a new distinct-key load fails with
-`CacheLoadRejectedException`; resident hits and callers joining an existing flight
+`CacheLoadRejectedException`. Resident hits and callers joining an existing flight
 still work. There is no loader wait queue. Use this option when the cache should
 protect backend capacity, or manage admission in your host.
 
 ## Choose a cache
 
-All four APIs share the same policy engine. Synchronous loading uses a genuine
-synchronous loader; it does not block on the asynchronous implementation.
+All four interfaces share `ICacheEntries<TKey, TValue>` for ready values,
+invalidation, statistics and policy access. `TryGet` and `GetAllPresent`
+never start a loader. Synchronous caches run synchronous factories directly.
 
 | API                  | Builder                     | Populate or load                          |
 | -------------------- | --------------------------- | ----------------------------------------- |
 | Manual synchronous   | `Build()`                   | `Put`, `GetOrAdd`                         |
 | Loading synchronous  | `BuildLoading(loader)`      | `Get`, `GetAll`, `RefreshAsync`           |
-| Manual asynchronous  | `BuildAsync()`              | `Put(Task<TValue>)`, `GetOrAddAsync`      |
+| Manual asynchronous  | `BuildAsync()`              | `Put`, `PutTask`, `GetOrAddAsync`         |
 | Loading asynchronous | `BuildAsyncLoading(loader)` | `GetAsync`, `GetAllAsync`, `RefreshAsync` |
 
 ## Features
@@ -86,8 +89,9 @@ Statistics are disabled by default. Call `RecordStatistics()` on the builder to 
 For true bulk loading, implement `IBulkSyncCacheLoader` or `IBulkAsyncCacheLoader`
 and configure `MaxPendingLoadKeys` and `MaximumBulkKeys`. `MaxConcurrentLoads`
 remains optional. Without that capability, bulk reads use single-key loading.
-Weighted caches also require a `Weigher` and `MaximumResidentCount`, which bounds
-zero-weight entries. See the [feature matrix](docs/feature-matrix.md) for supported
+For weighted entries use `CacheBuilder.CreateWeighted<TKey, TValue>(maximumWeight,
+maximumResidentCount, weigher)`. Zero-weight entries count toward the resident
+limit. See the [feature matrix](docs/feature-matrix.md) for supported
 combinations and verification gaps.
 
 ## Contracts that matter
@@ -95,7 +99,8 @@ combinations and verification gaps.
 - **Cancellation belongs to the waiter.** Cancelling one or all callers does not
   cancel their shared load. A failed load can be retried; null keys, values and
   loader tasks are rejected.
-- **Old work cannot overwrite new state.** `Put`/`Set`, `Invalidate` and `Clear`
+- **Old work cannot overwrite new state.** `Put`, `PutTask`, `Invalidate`,
+  `InvalidateAll` and `Clear`
   revoke older publication rights. Existing waiters may still receive the old
   result, but it cannot replace a newer value.
 - **Expiration stays authoritative.** Expired values are misses even before
@@ -128,8 +133,13 @@ eviction is a separate policy, not an OOM guarantee. See
 
 ## Benchmarks and release status
 
-See [benchmarks](docs/benchmark-methodology.md) for workload-specific comparisons
-with Caffeine and MemoryCache, measurement methods and reproducible results.
+Strong, size-bounded caches with default scheduling and no time policy,
+listeners, bulk loader or ownership callbacks can update independent keys
+concurrently. One policy decides which entries to evict across all keys.
+See [the design and its limits](docs/adr/0019-independent-key-writes.md),
+[0.5 measurements](docs/benchmarks/redesign-20261219/parallel.md) and
+[benchmark methodology](docs/benchmark-methodology.md) for comparisons
+with Caffeine, Guava and MemoryCache.
 [Release status](docs/release-readiness.md) tracks validation coverage, known
 limitations and the remaining 1.0 requirements.
 

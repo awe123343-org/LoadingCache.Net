@@ -25,18 +25,22 @@ recycles four key windows and two value arrays through the same modulo-8 sequenc
 allocation is now bounded in both harnesses. This suite is a cross-runtime workload comparison;
 nanoseconds from JDK 25 and .NET are reported separately.
 
-For a focused caffeine workload, add one or more filters. These filters require `--suite caffeine`
-and must match one of the suite's configured dimensions; a valid filter combination with no matching
-workload fails clearly instead of producing an empty report:
+For a focused workload, use `--suite caffeine` with one or more filters.
+The defaults retain the original matrix. An explicit capacity or write count can
+select any positive value up to 2,000,000. The worker choices remain 1, 4 and 10.
+Compare custom dimensions only against runs of the same trace. An empty selection fails.
 
 ```sh
 dotnet run --project tools/LoadingCache.WriteProbe -c Release -f net10.0 --no-restore -- \
   --suite caffeine --capacity 16384 --workers 1 --writes-per-worker 4096 \
   --statistics on --value-mode changed --runs 3 --warmups 1 --no-progress
+dotnet run --project tools/LoadingCache.WriteProbe -c Release -f net10.0 --no-restore -- \
+  --suite caffeine --capacity 262144 --workers 10 --writes-per-worker 32768 \
+  --statistics off --value-mode changed --target-operations 524288 --warmups 7 --runs 5 --no-progress
 ```
 
 The available filters are `--capacity`, `--workers`, `--writes-per-worker`, `--statistics on|off`,
-and `--value-mode same|changed`. Filtering only selects workloads; it does not change the trace,
+and `--value-mode same|changed`. These select the dimensions without changing trace generation,
 batching, cleanup, or operation-count normalisation.
 
 Build and run the repeatable regression loop from a clean source snapshot:

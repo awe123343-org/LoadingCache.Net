@@ -22,7 +22,7 @@ if (scenario is not ("resident" or "mixed" or "fan-in"))
 using var callerSource = new CancellationTokenSource();
 CancellationToken callerToken = cancelable ? callerSource.Token : CancellationToken.None;
 LoaderState loader = new(scenario);
-var builder = CacheBuilder.Create<int, int>().MaximumSize(capacity).MaxConcurrentLoads(concurrency);
+var builder = CacheBuilder.Create<int, int>(capacity).MaxConcurrentLoads(concurrency);
 if (statistics)
 {
     builder.RecordStatistics();
@@ -46,7 +46,7 @@ try
     {
         for (int key = 0; key < capacity; key++)
         {
-            cache.Set(key, key);
+            cache.Put(key, key);
         }
     }
     long allocatedBefore = GC.GetTotalAllocatedBytes(precise: true);
@@ -177,7 +177,7 @@ try
                 expectedLoaderInvocations = expectedLoads,
                 backendCallsAvoided = operations - actualLoads,
                 estimatedResidentCount = cache.EstimatedCount,
-                cacheStatistics = cache.GetStatistics(),
+                cacheStatistics = cache.Statistics,
             }
         )
     );

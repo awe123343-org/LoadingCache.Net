@@ -3,210 +3,194 @@ using JetBrains.Annotations;
 
 namespace LoadingCache;
 
-/// <summary>Common operations for a synchronous cache.</summary>
+/// <summary>
+/// Operations on materialized entries shared by manual and loading caches.
+/// Reading an entry here never starts or waits for a load.
+/// </summary>
 [PublicAPI]
-public interface ICache<TKey, TValue> : IDisposable
+public interface ICacheEntries<TKey, TValue>
     where TKey : notnull
     where TValue : notnull
 {
-    /// <summary>Attempts to read a resident value.</summary>
+    /// <summary>Reads a live value. A pending load is a miss.</summary>
     bool TryGet(TKey key, [MaybeNullWhen(false)] out TValue value);
 
-    /// <summary>Returns the existing value or computes and stores one.</summary>
-    TValue GetOrAdd(TKey key, Func<TKey, TValue> valueFactory);
-
-    /// <summary>Returns all currently resident values for the supplied keys.</summary>
+    /// <summary>Reads the live values among the distinct requested keys.</summary>
     IReadOnlyDictionary<TKey, TValue> GetAllPresent(IEnumerable<TKey> keys);
 
-    /// <summary>Stores a value for a key.</summary>
+    /// <summary>Stores a value and supersedes any pending publication for the key.</summary>
     void Put(TKey key, TValue value);
 
-    /// <summary>Stores a value with an explicit variable expiration duration.</summary>
+    /// <summary>Stores a value with an explicit duration for a variable expiration policy.</summary>
+    /// <remarks>Nonpositive durations expire immediately. Use <see cref="TimeSpan.MaxValue"/> for no deadline.</remarks>
     void Put(TKey key, TValue value, TimeSpan duration);
 
-    /// <summary>Stores a snapshot of key/value pairs.</summary>
+    /// <summary>Validates the input snapshot, then stores each value independently.</summary>
     void PutAll(IEnumerable<KeyValuePair<TKey, TValue>> values);
 
-    /// <summary>Removes the current value for a key.</summary>
+    /// <summary>Removes a mapping and revokes its right to publish a pending result.</summary>
     bool Invalidate(TKey key);
 
-    /// <summary>Removes the current values for a snapshot of keys.</summary>
-    int Invalidate(IEnumerable<TKey> keys);
+    /// <summary>Invalidates distinct keys independently and returns the number removed.</summary>
+    int InvalidateAll(IEnumerable<TKey> keys);
 
-    /// <summary>Removes all current values and advances the epoch.</summary>
+    /// <summary>Removes all mappings and revokes outstanding publications.</summary>
     void Clear();
 
     /// <summary>Performs available expiration and policy maintenance.</summary>
     void CleanUp();
 
-    /// <summary>Gets the approximate resident value count.</summary>
+    /// <summary>Gets the approximate number of resident values, excluding pending loads.</summary>
     long EstimatedCount { get; }
 
-    /// <summary>Gets a point-in-time statistics snapshot.</summary>
+    /// <summary>
+    /// Gets the number of outstanding load reservations, including refreshes and
+    /// work still finishing after a timeout or invalidation. A bulk load counts once.
+    /// Stop producers before using zero as a drain condition.
+    /// </summary>
+    int ReservedLoadCount { get; }
+
+    /// <summary>Gets a snapshot of counters and live gauges.</summary>
     CacheStatistics Statistics { get; }
 
-    /// <summary>
-    /// Gets a point-in-time snapshot of the bounded listener dispatcher. This remains available
-    /// after disposal so shutdown drops can be observed.
-    /// </summary>
-    CacheNotificationStatistics GetNotificationStatistics();
+    /// <summary>Gets listener dispatch statistics, including shutdown drops after disposal.</summary>
+    CacheNotificationStatistics NotificationStatistics { get; }
 
-    /// <summary>Gets the read-only policy view.</summary>
+    /// <summary>Gets the policy view for this cache.</summary>
     ICachePolicy<TKey, TValue> Policy { get; }
+}
 
-    /// <summary>
-    /// Gets a mutable cache-aware dictionary view. Reads expose only ready,
-    /// non-expired values and never invoke a loader.
-    /// </summary>
+/// <summary>A synchronous cache with per-call value factories.</summary>
+[PublicAPI]
+public interface ICache<TKey, TValue> : ICacheEntries<TKey, TValue>, IDisposable
+    where TKey : notnull
+    where TValue : notnull
+{
+    /// <summary>Returns a live value or joins or starts the shared computation for this key.</summary>
+    TValue GetOrAdd(TKey key, Func<TKey, TValue> valueFactory);
+
+    /// <summary>Gets a mutable dictionary view of live entries. Reads never invoke a loader.</summary>
     SyncCacheDictionary<TKey, TValue> AsDictionary();
 }
 
-/// <summary>Common operations for a synchronous loading cache.</summary>
+/// <summary>A synchronous cache with a fixed loader.</summary>
 [PublicAPI]
 public interface ILoadingCache<TKey, TValue> : ICache<TKey, TValue>
     where TKey : notnull
     where TValue : notnull
 {
-    /// <summary>Gets a value, computing it with the fixed loader when absent.</summary>
-    // Keep the published Get operation: renaming it breaks cache implementations and consumers.
-#pragma warning disable CA1716
+    /// <summary>Gets a value, invoking the configured loader on a miss.</summary>
+    [SuppressMessage(
+        "Naming",
+        "CA1716:Identifiers should not match keywords",
+        Justification = "Get is the synchronous counterpart of GetAsync."
+    )]
     TValue Get(TKey key);
-#pragma warning restore CA1716
 
-    /// <summary>Gets all requested values with the fixed loader.</summary>
+    /// <summary>Gets a snapshot in request order, retaining the first representative of each distinct key.</summary>
     IReadOnlyDictionary<TKey, TValue> GetAll(IEnumerable<TKey> keys);
 
-    /// <summary>Reloads or loads a key and observes the shared refresh result.</summary>
+    /// <summary>Reloads or loads a key. Cancellation stops only this caller's wait.</summary>
     Task<TValue> RefreshAsync(TKey key, CancellationToken cancellationToken = default);
 }
 
-/// <summary>Common operations for a manually populated asynchronous cache.</summary>
+/// <summary>An asynchronous cache with per-call value factories.</summary>
 [PublicAPI]
-public interface IAsyncCache<TKey, TValue> : IAsyncDisposable
+public interface IAsyncCache<TKey, TValue> : ICacheEntries<TKey, TValue>, IAsyncDisposable
     where TKey : notnull
     where TValue : notnull
 {
-    /// <summary>Attempts to obtain a resident value or shared flight task.</summary>
+    /// <summary>Attempts to obtain a task for the resident value or current load.</summary>
     bool TryGetTask(TKey key, [NotNullWhen(true)] out Task<TValue>? valueTask);
 
-    /// <summary>Gets or computes a value using a shared asynchronous flight.</summary>
+    /// <summary>Gets a value or shares a computation. Cancellation stops only this caller's wait.</summary>
     ValueTask<TValue> GetOrAddAsync(
         TKey key,
         Func<TKey, CancellationToken, Task<TValue>> valueFactory,
         CancellationToken cancellationToken = default
     );
 
-    /// <summary>Publishes a task result when it completes.</summary>
-    void Put(TKey key, Task<TValue> valueTask);
+    /// <summary>Installs a pending load and publishes the task's result if it still owns the key.</summary>
+    void PutTask(TKey key, Task<TValue> valueTask);
 
-    /// <summary>Publishes a value with an explicit variable expiration duration.</summary>
-    void Put(TKey key, TValue value, TimeSpan duration);
-
-    /// <summary>Removes the current value or flight for a key.</summary>
-    bool Invalidate(TKey key);
-
-    /// <summary>Removes all values and advances the epoch.</summary>
-    void Clear();
-
-    /// <summary>Performs available expiration and policy maintenance.</summary>
-    void CleanUp();
-
-    /// <summary>Gets the approximate resident value count.</summary>
-    long EstimatedCount { get; }
-
-    /// <summary>Gets a point-in-time statistics snapshot.</summary>
-    CacheStatistics Statistics { get; }
-
-    /// <summary>
-    /// Gets a point-in-time snapshot of the bounded listener dispatcher. This remains available
-    /// after disposal so shutdown drops can be observed.
-    /// </summary>
-    CacheNotificationStatistics GetNotificationStatistics();
-
-    /// <summary>Gets the read-only policy view.</summary>
-    ICachePolicy<TKey, TValue> Policy { get; }
-
-    /// <summary>
-    /// Gets a value-materialized mutable dictionary view. Reads never block on
-    /// asynchronous flights; pending values are absent from the view.
-    /// </summary>
+    /// <summary>Gets a mutable dictionary view of live entries. Pending loads are absent.</summary>
     AsyncCacheDictionary<TKey, TValue> AsDictionary();
 }
 
-/// <summary>A manually populated synchronous cache.</summary>
-public class Cache<TKey, TValue> : ICache<TKey, TValue>
+/// <summary>An asynchronous cache with a fixed loader. Caller cancellation affects only that wait.</summary>
+[PublicAPI]
+public interface IAsyncLoadingCache<TKey, TValue> : IAsyncCache<TKey, TValue>
     where TKey : notnull
     where TValue : notnull
 {
-    private protected readonly CacheEngine<TKey, TValue> Engine;
+    /// <summary>Gets a value, invoking the configured loader on a miss.</summary>
+    ValueTask<TValue> GetAsync(TKey key, CancellationToken cancellationToken = default);
 
-    internal Cache(CacheEngine<TKey, TValue> engine)
-    {
-        Engine = engine;
-    }
+    /// <summary>Gets a snapshot in request order, retaining the first representative of each distinct key.</summary>
+    ValueTask<IReadOnlyDictionary<TKey, TValue>> GetAllAsync(
+        IEnumerable<TKey> keys,
+        CancellationToken cancellationToken = default
+    );
 
-    /// <summary>Attempts to read a resident value.</summary>
+    /// <summary>Reloads or loads a key and observes the shared refresh result.</summary>
+    ValueTask<TValue> RefreshAsync(TKey key, CancellationToken cancellationToken = default);
+}
+
+internal abstract class CacheEntries<TKey, TValue>(CacheEngine<TKey, TValue> engine)
+    : ICacheEntries<TKey, TValue>
+    where TKey : notnull
+    where TValue : notnull
+{
+    internal readonly CacheEngine<TKey, TValue> Engine = engine;
+
     public bool TryGet(TKey key, [MaybeNullWhen(false)] out TValue value) =>
         Engine.TryGet(key, out value);
 
-    /// <summary>Returns the existing value or computes and stores one.</summary>
-    public TValue GetOrAdd(TKey key, Func<TKey, TValue> valueFactory) =>
-        Engine.GetOrAdd(key, valueFactory);
-
-    /// <summary>Returns all currently resident values for the supplied keys.</summary>
     public IReadOnlyDictionary<TKey, TValue> GetAllPresent(IEnumerable<TKey> keys) =>
         Engine.GetAllPresent(keys);
 
-    /// <summary>Stores a value for a key.</summary>
     public void Put(TKey key, TValue value) => Engine.Put(key, value);
 
-    /// <summary>Stores a value with an explicit variable expiration duration.</summary>
-    [PublicAPI]
     public void Put(TKey key, TValue value, TimeSpan duration) => Engine.Put(key, value, duration);
 
-    /// <summary>Stores a snapshot of key/value pairs.</summary>
     public void PutAll(IEnumerable<KeyValuePair<TKey, TValue>> values) => Engine.PutAll(values);
 
-    /// <summary>Removes the current value for a key.</summary>
     public bool Invalidate(TKey key) => Engine.Invalidate(key);
 
-    /// <summary>Removes the current values for a snapshot of keys.</summary>
-    public int Invalidate(IEnumerable<TKey> keys) => Engine.Invalidate(keys);
+    public int InvalidateAll(IEnumerable<TKey> keys) => Engine.InvalidateAll(keys);
 
-    /// <summary>Removes all current values and advances the epoch.</summary>
     public void Clear() => Engine.Clear();
 
-    /// <summary>Performs available expiration and policy maintenance.</summary>
     public void CleanUp() => Engine.CleanUp();
 
-    /// <summary>Gets the approximate resident value count.</summary>
     public long EstimatedCount => Engine.EstimatedCount;
-
-    /// <summary>Gets a point-in-time statistics snapshot.</summary>
+    public int ReservedLoadCount => Engine.ReservedLoadCount;
     public CacheStatistics Statistics => Engine.GetStatistics();
-
-    /// <summary>Gets a point-in-time snapshot of the bounded listener dispatcher.</summary>
-    public CacheNotificationStatistics GetNotificationStatistics() =>
-        Engine.GetNotificationStatistics();
-
-    /// <summary>Gets the read-only policy view.</summary>
+    public CacheNotificationStatistics NotificationStatistics => Engine.GetNotificationStatistics();
     public ICachePolicy<TKey, TValue> Policy => Engine.Policy;
 
-    /// <summary>Gets a mutable cache-aware dictionary view.</summary>
+    internal void AssertInvariants() => Engine.AssertInvariants();
+}
+
+internal class Cache<TKey, TValue>(CacheEngine<TKey, TValue> engine)
+    : CacheEntries<TKey, TValue>(engine),
+        ICache<TKey, TValue>
+    where TKey : notnull
+    where TValue : notnull
+{
+    public TValue GetOrAdd(TKey key, Func<TKey, TValue> valueFactory) =>
+        Engine.GetOrAdd(key, valueFactory);
+
     public SyncCacheDictionary<TKey, TValue> AsDictionary() => new(Engine);
 
-    /// <summary>Releases cache-owned resources without waiting for user code.</summary>
     public void Dispose()
     {
         Engine.Dispose();
         GC.SuppressFinalize(this);
     }
-
-    internal void AssertInvariants() => Engine.AssertInvariants();
 }
 
-/// <summary>A synchronous cache populated by a fixed value factory.</summary>
-public sealed class LoadingCache<TKey, TValue> : Cache<TKey, TValue>, ILoadingCache<TKey, TValue>
+internal sealed class LoadingCache<TKey, TValue> : Cache<TKey, TValue>, ILoadingCache<TKey, TValue>
     where TKey : notnull
     where TValue : notnull
 {
@@ -236,90 +220,46 @@ public sealed class LoadingCache<TKey, TValue> : Cache<TKey, TValue>, ILoadingCa
     public TValue Get(TKey key) => Engine.GetOrAdd(key, _loader, _reload);
 
     /// <summary>Gets all requested values with the fixed loader.</summary>
-    public IReadOnlyDictionary<TKey, TValue> GetAll(IEnumerable<TKey> keys)
-    {
-        ArgumentNullException.ThrowIfNull(keys);
-        return Engine.GetAll(keys, _loader, _reload, _bulkLoader);
-    }
+    public IReadOnlyDictionary<TKey, TValue> GetAll(IEnumerable<TKey> keys) =>
+        Engine.GetAll(keys, _loader, _reload, _bulkLoader);
 
     /// <summary>Reloads or loads a key without converting an async loader to sync code.</summary>
     public Task<TValue> RefreshAsync(TKey key, CancellationToken cancellationToken = default) =>
         Engine.RefreshSyncAsync(key, _loader, _reload, cancellationToken);
 }
 
-/// <summary>A manually populated asynchronous cache.</summary>
-public class AsyncCache<TKey, TValue> : IAsyncCache<TKey, TValue>
+internal class AsyncCache<TKey, TValue>(CacheEngine<TKey, TValue> engine)
+    : CacheEntries<TKey, TValue>(engine),
+        IAsyncCache<TKey, TValue>
     where TKey : notnull
     where TValue : notnull
 {
-    private readonly CacheEngine<TKey, TValue> _engine;
-
-    internal AsyncCache(CacheEngine<TKey, TValue> engine)
-    {
-        _engine = engine;
-    }
-
-    /// <summary>Attempts to obtain a resident value or shared flight task.</summary>
     public bool TryGetTask(TKey key, [NotNullWhen(true)] out Task<TValue>? valueTask) =>
-        _engine.TryGetTask(key, out valueTask);
+        Engine.TryGetTask(key, out valueTask);
 
-    /// <summary>Gets or computes a value using a shared asynchronous flight.</summary>
     public ValueTask<TValue> GetOrAddAsync(
         TKey key,
         Func<TKey, CancellationToken, Task<TValue>> valueFactory,
         CancellationToken cancellationToken = default
-    ) => _engine.GetOrAddAsync(key, valueFactory, cancellationToken);
+    ) => Engine.GetAsync(key, valueFactory, cancellationToken);
 
-    /// <summary>Publishes a task result when it completes.</summary>
-    public void Put(TKey key, Task<TValue> valueTask) => _engine.PutTask(key, valueTask);
+    public void PutTask(TKey key, Task<TValue> valueTask) => Engine.PutTask(key, valueTask);
 
-    /// <summary>Publishes a value with an explicit variable expiration duration.</summary>
-    [PublicAPI]
-    public void Put(TKey key, TValue value, TimeSpan duration) => _engine.Put(key, value, duration);
+    public AsyncCacheDictionary<TKey, TValue> AsDictionary() => new(Engine);
 
-    /// <summary>Removes the current value or flight for a key.</summary>
-    public bool Invalidate(TKey key) => _engine.Invalidate(key);
-
-    /// <summary>Removes all values and advances the epoch.</summary>
-    public void Clear() => _engine.Clear();
-
-    /// <summary>Performs available expiration and policy maintenance.</summary>
-    public void CleanUp() => _engine.CleanUp();
-
-    /// <summary>Gets the approximate resident value count.</summary>
-    public long EstimatedCount => _engine.EstimatedCount;
-
-    /// <summary>Gets a point-in-time statistics snapshot.</summary>
-    public CacheStatistics Statistics => _engine.GetStatistics();
-
-    /// <summary>Gets a point-in-time snapshot of the bounded listener dispatcher.</summary>
-    public CacheNotificationStatistics GetNotificationStatistics() =>
-        _engine.GetNotificationStatistics();
-
-    /// <summary>Gets the read-only policy view.</summary>
-    public ICachePolicy<TKey, TValue> Policy => _engine.Policy;
-
-    /// <summary>Gets a value-materialized mutable dictionary view.</summary>
-    public AsyncCacheDictionary<TKey, TValue> AsDictionary() => new(_engine);
-
-    /// <summary>Releases cache-owned resources without waiting for user code.</summary>
     public ValueTask DisposeAsync()
     {
         GC.SuppressFinalize(this);
-        return _engine.DisposeAsync();
+        return Engine.DisposeAsync();
     }
-
-    internal void AssertInvariants() => _engine.AssertInvariants();
 }
 
-/// <summary>An asynchronous cache populated by a fixed loader.</summary>
-public class AsyncLoadingCache<TKey, TValue>
+internal sealed class AsyncLoadingCache<TKey, TValue>
     : AsyncCache<TKey, TValue>,
         IAsyncLoadingCache<TKey, TValue>
     where TKey : notnull
     where TValue : notnull
 {
-    private readonly CacheEngine<TKey, TValue> _engine;
     private readonly Func<TKey, CancellationToken, Task<TValue>> _loader;
     private readonly Func<TKey, TValue, CancellationToken, Task<TValue>> _reload;
     private readonly Func<
@@ -340,7 +280,6 @@ public class AsyncLoadingCache<TKey, TValue>
     )
         : base(engine)
     {
-        _engine = engine;
         _loader = loader;
         _reload = reload ?? ReloadAsync;
         _bulkLoader = bulkLoader;
@@ -351,31 +290,17 @@ public class AsyncLoadingCache<TKey, TValue>
 
     /// <summary>Gets a value, invoking the fixed asynchronous loader when absent.</summary>
     public ValueTask<TValue> GetAsync(TKey key, CancellationToken cancellationToken = default) =>
-        _engine.GetAsync(key, _loader, _reload, cancellationToken);
+        Engine.GetAsync(key, _loader, _reload, cancellationToken);
 
     /// <summary>Reloads or loads a key and observes the shared refresh result.</summary>
     public ValueTask<TValue> RefreshAsync(
         TKey key,
         CancellationToken cancellationToken = default
-    ) => _engine.RefreshAsync(key, _loader, _reload, cancellationToken);
-
-    /// <summary>Attempts to read a resident value without loading.</summary>
-    public bool TryGet(TKey key, [MaybeNullWhen(false)] out TValue value) =>
-        _engine.TryGet(key, out value);
-
-    /// <summary>Replaces the current value for a key.</summary>
-    public void Set(TKey key, TValue value) => _engine.Put(key, value);
-
-    /// <summary>Replaces the current value with an explicit expiration duration.</summary>
-    [PublicAPI]
-    public void Set(TKey key, TValue value, TimeSpan duration) => _engine.Put(key, value, duration);
-
-    /// <summary>Gets a point-in-time statistics snapshot.</summary>
-    public CacheStatistics GetStatistics() => Statistics;
+    ) => Engine.RefreshAsync(key, _loader, _reload, cancellationToken);
 
     /// <summary>Gets and loads a sequence of keys.</summary>
     public ValueTask<IReadOnlyDictionary<TKey, TValue>> GetAllAsync(
         IEnumerable<TKey> keys,
         CancellationToken cancellationToken = default
-    ) => _engine.GetAllAsync(_loader, _reload, _bulkLoader, keys, cancellationToken);
+    ) => Engine.GetAllAsync(_loader, _reload, _bulkLoader, keys, cancellationToken);
 }

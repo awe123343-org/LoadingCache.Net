@@ -6,11 +6,25 @@ namespace LoadingCache.Tests;
 public sealed class EnginePersonalityTests
 {
     [Test]
+    public void ExceptionPayloadDoesNotUseTheFailureCompletionPath()
+    {
+        Exception payload = new OperationCanceledException();
+        using var cache = CacheBuilder
+            .Create<int, Exception>(4)
+            .MaxConcurrentLoads(1)
+            .BuildLoading(key => key == 1 ? payload : throw new FormatException());
+        cache.Get(1).Should().BeSameAs(payload);
+        Action fail = () => cache.Get(2);
+        fail.Should().ThrowExactly<FormatException>();
+        cache.TryGet(2, out _).Should().BeFalse();
+        cache.Get(1).Should().BeSameAs(payload);
+    }
+
+    [Test]
     public void BuilderCreatesManualSynchronousCache()
     {
         using ICache<int, string> cache = CacheBuilder
-            .Create<int, string>()
-            .MaximumSize(8)
+            .Create<int, string>(8)
             .MaxConcurrentLoads(8)
             .Build();
         cache.Policy.Eviction.Should().NotBeNull();
@@ -26,8 +40,7 @@ public sealed class EnginePersonalityTests
     {
         int calls = 0;
         using ILoadingCache<int, string> cache = CacheBuilder
-            .Create<int, string>()
-            .MaximumSize(8)
+            .Create<int, string>(8)
             .MaxConcurrentLoads(8)
             .BuildLoading(key =>
             {
@@ -40,14 +53,86 @@ public sealed class EnginePersonalityTests
     }
 
     [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task SynchronousCompletionWakesEveryJoinerAndReleasesItsOnlyPermit(
+        bool fail,
+        CancellationToken cancellationToken
+    )
+    {
+        await using var loading = new BlockingTestHook(TestTimeout);
+        int starts = 0;
+        using var cache = CacheBuilder
+            .Create<int, int>(8)
+            .MaxConcurrentLoads(1)
+            .RecordStatistics()
+            .BuildLoading(key =>
+            {
+                if (Interlocked.Increment(ref starts) == 1)
+                {
+                    loading.Invoke();
+                    if (fail)
+                        throw new FormatException("shared failure");
+                }
+                return key;
+            });
+
+        const int callers = 5;
+        var reads = new Task<int>[callers];
+        for (int i = 0; i < reads.Length; i++)
+        {
+            reads[i] = Task.Factory.StartNew(
+                static state =>
+                {
+                    try
+                    {
+                        return ((ILoadingCache<int, int>)state!).Get(1);
+                    }
+                    catch (FormatException)
+                    {
+                        return -1;
+                    }
+                },
+                cache,
+                CancellationToken.None,
+                TaskCreationOptions.LongRunning,
+                TaskScheduler.Default
+            );
+        }
+
+        int[] results;
+        try
+        {
+            await loading.Entered.WaitAsync(TestTimeout, cancellationToken);
+            SpinWait
+                .SpinUntil(() => cache.Statistics.CoalescedWaiters == callers - 1, TestTimeout)
+                .Should()
+                .BeTrue();
+            cache.Statistics.InFlightLoads.Should().Be(1);
+            starts.Should().Be(1);
+        }
+        finally
+        {
+            loading.Release();
+            results = await Task.WhenAll(reads).WaitAsync(TestTimeout, CancellationToken.None);
+        }
+        results.Should().Equal(Enumerable.Repeat(fail ? -1 : 1, callers));
+        cache.Get(2).Should().Be(2);
+        starts.Should().Be(2);
+        cache.Statistics.LoadRejections.Should().Be(0);
+        cache.Statistics.InFlightLoads.Should().Be(0);
+        cache.Statistics.LoadFailures.Should().Be(fail ? 1 : 0);
+        loading.TimedOut.Should().BeFalse();
+    }
+
+    [Test]
     public async Task ManualAsyncFactoryIsSharedPerKey()
     {
         int calls = 0;
         var entered = NewSignal();
         var release = NewSignal();
         await using IAsyncCache<int, string> cache = CacheBuilder
-            .Create<int, string>()
-            .MaximumSize(8)
+            .Create<int, string>(8)
             .MaxConcurrentLoads(8)
             .BuildAsync();
         ValueTask<string> first = cache.GetOrAddAsync(1, Load);
@@ -75,8 +160,7 @@ public sealed class EnginePersonalityTests
     {
         int calls = 0;
         await using IAsyncLoadingCache<int, string> cache = CacheBuilder
-            .Create<int, string>()
-            .MaximumSize(8)
+            .Create<int, string>(8)
             .MaxConcurrentLoads(8)
             .BuildAsyncLoading(
                 async (key, _) =>
@@ -97,8 +181,7 @@ public sealed class EnginePersonalityTests
         var entered = NewSignal();
         var release = NewSignal();
         await using IAsyncCache<int, int> cache = CacheBuilder
-            .Create<int, int>()
-            .MaximumSize(8)
+            .Create<int, int>(8)
             .MaxConcurrentLoads(8)
             .BuildAsync();
         using var canceled = new CancellationTokenSource();
@@ -119,29 +202,42 @@ public sealed class EnginePersonalityTests
     }
 
     [Test]
-    public void WeightedBuilderRequiresAnExplicitResidentCount()
+    public void CapacityFactoriesValidateAllRequiredInputs()
     {
-        Action action = () =>
-            CacheBuilder
-                .Create<int, string>()
-                .MaximumWeight(100)
-                .Weigher((_, value) => value.Length)
-                .Build();
-        action.Should().ThrowExactly<InvalidOperationException>();
+        Action size = () => CacheBuilder.Create<int, string>(-1);
+        Action weight = () => CacheBuilder.CreateWeighted<int, string>(0, 3, static (_, _) => 0);
+        Action count = () => CacheBuilder.CreateWeighted<int, string>(1, -1, static (_, _) => 0);
+        Action callback = () => CacheBuilder.CreateWeighted<int, string>(2, 1, null!);
+        size.Should().ThrowExactly<ArgumentOutOfRangeException>().WithParameterName("maximumSize");
+        weight
+            .Should()
+            .ThrowExactly<ArgumentOutOfRangeException>()
+            .WithParameterName("maximumWeight");
+        count
+            .Should()
+            .ThrowExactly<ArgumentOutOfRangeException>()
+            .WithParameterName("maximumResidentCount");
+        callback.Should().ThrowExactly<ArgumentNullException>().WithParameterName("weigher");
     }
 
     [Test]
-    public void MaximumSizeAndMaximumWeightAreMutuallyExclusive()
+    public void EachBuildKeepsItsOwnWeightAndCountLimits()
     {
-        Action action = () =>
-            CacheBuilder
-                .Create<int, string>()
-                .MaximumSize(10)
-                .MaximumWeight(10)
-                .MaximumResidentCount(10)
-                .Weigher((_, _) => 1)
-                .Build();
-        action.Should().ThrowExactly<InvalidOperationException>();
+        var builder = CacheBuilder.CreateWeighted<int, string>(8, 2, static (_, value) =>
+            value.Length
+        );
+        using var first = builder.Build();
+        first.Policy.Eviction.SetMaximum(4);
+        using var cache = builder.Build();
+        cache.Put(1, "one");
+        cache.Put(2, "two");
+        cache.CleanUp();
+        cache.Policy.Eviction.WeightedSize.Should().Be(6);
+        cache.Policy.Eviction.Maximum.Should().Be(8);
+        cache.Put(3, "");
+        cache.CleanUp();
+        cache.EstimatedCount.Should().Be(2);
+        first.Policy.Eviction.Maximum.Should().Be(4);
     }
 
     [Test]
@@ -151,19 +247,14 @@ public sealed class EnginePersonalityTests
         using var releaseWeigher = new ManualResetEventSlim(false);
         Func<TimeSpan, bool> waitForWeigherRelease = releaseWeigher.Wait;
         using ICache<int, string> cache = CacheBuilder
-            .Create<int, string>()
-            .MaximumWeight(100)
-            .MaximumResidentCount(8)
+            .CreateWeighted<int, string>(100, 8, (_, item) =>
+            {
+                weigherEntered.TrySetResult(true);
+                return waitForWeigherRelease(TestTimeout)
+                    ? item.Length
+                    : throw new TimeoutException("The controlled weigher was not released.");
+            })
             .MaxConcurrentLoads(8)
-            .Weigher(
-                (_, item) =>
-                {
-                    weigherEntered.TrySetResult(true);
-                    return waitForWeigherRelease(TestTimeout)
-                        ? item.Length
-                        : throw new TimeoutException("The controlled weigher was not released.");
-                }
-            )
             .Build();
         Task put = Task.Factory.StartNew(
             static state => ((ICache<int, string>)state!).Put(1, "value"),
@@ -193,11 +284,8 @@ public sealed class EnginePersonalityTests
     public async Task WeightedPolicyUsesZeroWeightEntriesWithinResidentCountBound()
     {
         await using IAsyncLoadingCache<int, string> cache = CacheBuilder
-            .Create<int, string>()
-            .MaximumWeight(1)
-            .MaximumResidentCount(2)
+            .CreateWeighted<int, string>(1, 2, (_, _) => 0)
             .MaxConcurrentLoads(8)
-            .Weigher((_, _) => 0)
             .BuildAsyncLoading(
                 (key, _) =>
                     Task.FromResult(key.ToString(System.Globalization.CultureInfo.InvariantCulture))
@@ -215,12 +303,11 @@ public sealed class EnginePersonalityTests
     {
         var load = NewSignal<string>();
         await using IAsyncLoadingCache<int, string> cache = CacheBuilder
-            .Create<int, string>()
-            .MaximumSize(8)
+            .Create<int, string>(8)
             .MaxConcurrentLoads(8)
             .BuildAsyncLoading((_, _) => load.Task);
         Task<string> pending = cache.GetAsync(1).AsTask();
-        cache.Set(1, "new");
+        cache.Put(1, "new");
         load.TrySetResult("old");
         (await pending).Should().Be("old");
         (await cache.GetAsync(1)).Should().Be("new");
@@ -233,8 +320,7 @@ public sealed class EnginePersonalityTests
         var newLoad = NewSignal<string>();
         int calls = 0;
         await using IAsyncLoadingCache<int, string> cache = CacheBuilder
-            .Create<int, string>()
-            .MaximumSize(8)
+            .Create<int, string>(8)
             .MaxConcurrentLoads(8)
             .BuildAsyncLoading(
                 (_, _) => Interlocked.Increment(ref calls) == 1 ? oldLoad.Task : newLoad.Task
@@ -256,8 +342,7 @@ public sealed class EnginePersonalityTests
         int maximum = 0;
         var release = NewSignal();
         await using IAsyncCache<int, int> cache = CacheBuilder
-            .Create<int, int>()
-            .MaximumSize(8)
+            .Create<int, int>(8)
             .MaxConcurrentLoads(2)
             .BuildAsync();
         Task<int> first = cache.GetOrAddAsync(1, Load).AsTask();
@@ -308,6 +393,7 @@ public sealed class EnginePersonalityTests
         var source = NewSignal<string>();
         await using var cache = new AsyncLoadingCache<int, string>(engine, (_, _) => source.Task);
         Task<string> load = cache.GetAsync(1).AsTask();
+        cache.TryGetTask(1, out Task<string>? pending).Should().BeTrue();
         Task<bool>? probe = null;
         try
         {
@@ -321,6 +407,9 @@ public sealed class EnginePersonalityTests
                 TaskScheduler.Default
             );
             (await probe.WaitAsync(TestTimeout, CancellationToken.None)).Should().BeFalse();
+            cache.TryGetTask(1, out Task<string>? publishing).Should().BeTrue();
+            publishing.Should().BeSameAs(pending);
+            publishing!.IsCompleted.Should().BeFalse();
             publication.Release();
             (await load.WaitAsync(TestTimeout, CancellationToken.None)).Should().Be("1");
             cache.TryGet(1, out string? value).Should().BeTrue();
@@ -358,7 +447,7 @@ public sealed class EnginePersonalityTests
                     Task<string>
                 ))
                     state!;
-                current.Put(1, pending);
+                current.PutTask(1, pending);
             },
             (cache, source.Task),
             CancellationToken.None,

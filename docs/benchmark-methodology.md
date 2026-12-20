@@ -4,6 +4,23 @@ Measurements use Release builds without a debugger. BenchmarkDotNet, JMH and cus
 
 ## Retained comparisons
 
+The [0.5 redesign](benchmarks/redesign-20261219/README.md) separates
+replacement, full-cache insertion and fresh-key loading from repeated
+invalidation. A nested fanout is the number of sequential child batches.
+The worker count in a parallel stream is the number of concurrent callers.
+Only the latter tests scaling across threads. Comparisons across the API
+break use the [same driver source with explicit changes to construction and
+population calls](benchmarks/redesign-20261219/reference.patch). Each side
+has its own assembly hash. Older control measurements keep their original
+timestamps and configurations.
+
+The [19 December 2026 scaling study](benchmarks/scaling-20261219/README.md)
+compares a frozen pre-change core with intermediate build D on the
+same host. It separates count sampling, nested batch loading, direct hits,
+changed writes and admission quality. See the [protocol](benchmarks/scaling-20261219/methodology.md)
+for the MemoryCache, Caffeine and Guava configurations and reproduction steps.
+The earlier measurements below refer to their original builds.
+
 | Evidence                                                                    | Scope and result                                                                                                                                                                                                                                |
 | --------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | [MemoryCache matrix](benchmarks/parallel-resident-put-20260916/README.md)   | 584 processes, 152 backend pairs, 2,920 measured samples. Of 100 main comparisons, LoadingCache was cheaper in both rounds in 68, dearer in 27 and mixed in five. Reads: 39/26/3; replacements: 29/1/2. Single-reader expiration remains a gap. |

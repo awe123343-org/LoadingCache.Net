@@ -30,7 +30,7 @@ public class ReferenceLookupBenchmarks : IDisposable
     [GlobalSetup]
     public void Setup()
     {
-        var builder = CacheBuilder.Create<object, byte[]>().MaximumSize(64).MaxConcurrentLoads(4);
+        var builder = CacheBuilder.Create<object, byte[]>(64).MaxConcurrentLoads(4);
         if (WeakKeys)
             builder.WeakKeys();
         if (WeakValues)

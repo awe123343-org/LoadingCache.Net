@@ -5,6 +5,13 @@ namespace LoadingCache;
 /// <summary>
 /// Calculates the next expiration duration for a variable-expiration cache.
 /// </summary>
+/// <remarks>
+/// Callbacks run outside cache locks. A duration of zero or less expires
+/// immediately. <see cref="TimeSpan.MaxValue"/> removes the deadline.
+/// A concurrent value or deadline change can cause a callback to be retried.
+/// Keep callbacks safe to repeat. A put or refresh that cannot commit after
+/// 32 attempts fails with <see cref="InvalidOperationException"/>.
+/// </remarks>
 /// <typeparam name="TKey">The cache key type.</typeparam>
 /// <typeparam name="TValue">The cache value type.</typeparam>
 [PublicAPI]
@@ -32,11 +39,9 @@ public interface IExpiry<in TKey, in TValue>
 /// Inspects and mutates the variable expiration of resident entries.
 /// </summary>
 /// <typeparam name="TKey">The cache key type.</typeparam>
-/// <typeparam name="TValue">The cache value type.</typeparam>
 [PublicAPI]
-public interface IVariableExpirationPolicy<in TKey, in TValue>
+public interface IVariableExpirationPolicy<in TKey>
     where TKey : notnull
-    where TValue : notnull
 {
     /// <summary>
     /// Gets the remaining duration for a current resident entry.
@@ -52,9 +57,4 @@ public interface IVariableExpirationPolicy<in TKey, in TValue>
     /// Gets the age of a current resident entry.
     /// </summary>
     TimeSpan? AgeOf(TKey key);
-
-    /// <summary>
-    /// Publishes a value with an explicit variable expiration duration.
-    /// </summary>
-    void Put(TKey key, TValue value, TimeSpan duration);
 }

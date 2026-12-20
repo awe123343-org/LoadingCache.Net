@@ -1,4 +1,5 @@
 using LoadingCache.Diagnostics;
+using LoadingCache.Maintenance;
 
 namespace LoadingCache;
 
@@ -6,35 +7,185 @@ internal sealed partial class CacheEngine<TKey, TValue>
     where TKey : notnull
     where TValue : notnull
 {
-    private WriteMaintenanceBackstop? _writeMaintenanceBackstop;
+    private MaintenanceBackstop? _writeMaintenanceBackstop;
+    private MaintenanceBackstop? _readMaintenanceBackstop;
 
-    private void DeferPolicyWriteMaintenance()
+    private void FlushPolicyChanges()
     {
-        WriteMaintenanceBackstop? backstop = Volatile.Read(ref _writeMaintenanceBackstop);
-        if (backstop is null)
+        if (HasKeyStripes)
+            DrainChanges();
+        else
+            _policy.FlushWrites();
+    }
+
+    internal void CleanUp()
+    {
+        ThrowIfDisposed();
+        using SynchronousEvictionScope evictionScope = BeginSynchronousEvictionScope();
+        lock (_gate)
         {
-            var created = new WriteMaintenanceBackstop(this, _timeProvider);
-            backstop = Interlocked.CompareExchange(ref _writeMaintenanceBackstop, created, null)
-                ?? created;
+            ThrowIfDisposedLocked();
+            FlushPolicyChanges();
+            CleanUpCollectedReferencesLocked();
+            if (_expirationWheel is not null)
+            {
+                AdvanceExpirationLocked(GetExpirationNowLocked());
+            }
+
+            _policy.RequestReadDrain();
         }
 
-        // Disposal may have observed a null holder before this producer installed it.
-        if (Volatile.Read(ref _disposed) != 0)
+        MaintenanceCleanupResult cleanup = _maintenanceCoordinator.CleanUp();
+        if (cleanup.FallbackRequired)
         {
-            backstop.Dispose();
+            DrainRejectedPolicyWrites();
+        }
+
+        evictionScope.Dispatch();
+        RequestExpirationTimer();
+    }
+
+    private bool RequestPolicyMaintenance()
+    {
+        MaintenanceRequestResult result = _maintenanceCoordinator.Request();
+        if (result != MaintenanceRequestResult.ScheduleRejected)
+        {
+            return false;
+        }
+
+        // A rejected scheduler must not turn a resident hit into an unbounded
+        // drain loop. One coordinator invocation already has its own bounded
+        // pass budget; a remaining lossy read batch is retried by a later hit
+        // or explicit CleanUp.
+        _policy.RequestReadDrain();
+        MaintenanceCleanupResult cleanup = _maintenanceCoordinator.CleanUp();
+        if (cleanup.FallbackRequired)
+        {
+            DrainRejectedPolicyWrites();
+        }
+        return cleanup.FallbackRequired;
+    }
+
+    // Called by mutation scopes only after releasing their coordination locks.
+    // An inline/rejected scheduler must never dispatch a callback beneath an
+    // outer engine lock. A nested internal step leaves the request to its owner.
+    private void CompletePolicyWriteBoundary(bool force = false)
+    {
+        if (
+            Volatile.Read(ref _disposed) != 0
+            || !_policy.HasPendingWrites
+            || Monitor.IsEntered(_gate)
+            || Monitor.IsEntered(_expirationTimerGate)
+        )
+        {
             return;
         }
 
-        if (!backstop.TryArm())
+        if (_evictionListener is not null)
+        {
+            // Preserve synchronous eviction delivery before this operation's
+            // promise/return. Events stay in its existing scope and FIFO batch.
+            lock (_gate)
+            {
+                if (_disposed == 0)
+                {
+                    _policy.FlushWrites();
+                }
+            }
+        }
+        else if (!force && _policy.ShouldDeferWriteMaintenance && _maintenanceCoordinator.IsIdle)
+        {
+            DeferPolicyWriteMaintenance();
+        }
+        else if (
+            _policy.TryRequestWriteMaintenance()
+            && _maintenanceCoordinator.Request() == MaintenanceRequestResult.ScheduleRejected
+        )
+        {
+            DrainRejectedPolicyWrites();
+        }
+    }
+
+    private void DrainRejectedPolicyWrites()
+    {
+        using SynchronousEvictionScope evictionScope = BeginSynchronousEvictionScope(
+            completePolicyWrites: false
+        );
+        lock (_gate)
+        {
+            if (_disposed == 0)
+            {
+                FlushPolicyChanges();
+            }
+        }
+        _policy.ResetReadMaintenanceSignalAfterFallback();
+        evictionScope.Dispatch();
+    }
+
+    private bool DrainPolicyMaintenance()
+    {
+        if (Volatile.Read(ref _disposed) != 0)
+        {
+            return false;
+        }
+
+        using SynchronousEvictionScope evictionScope = BeginSynchronousEvictionScope(
+            completePolicyWrites: false
+        );
+        bool moreWork;
+        bool defer;
+        lock (_gate)
+        {
+            if (HasKeyStripes && _disposed == 0)
+                DrainChanges();
+            defer = _disposed == 0 && _policy.ShouldPaceReadsLocked();
+            moreWork = !defer && _disposed == 0 && _policy.CleanUp();
+        }
+
+        if (defer)
+        {
+            return !TryArmMaintenance(ref _readMaintenanceBackstop, reads: true);
+        }
+
+        evictionScope.Dispatch();
+        InvokeHook(_testHooks?.AfterPolicyMaintenance);
+        return moreWork;
+    }
+
+    private void DeferPolicyWriteMaintenance()
+    {
+        if (!TryArmMaintenance(ref _writeMaintenanceBackstop, reads: false))
         {
             // Timer-provider failure cannot make reliable progress depend on later traffic.
             DrainRejectedPolicyWrites();
         }
     }
 
-    private sealed class WriteMaintenanceBackstop(
+    private bool TryArmMaintenance(ref MaintenanceBackstop? slot, bool reads)
+    {
+        MaintenanceBackstop? backstop = Volatile.Read(ref slot);
+        if (backstop is null)
+        {
+            var clock = (reads ? _testHooks?.ReadPacingClock : _testHooks?.WritePacingClock)
+                ?? _timeProvider;
+            var created = new MaintenanceBackstop(this, clock, reads);
+            backstop = Interlocked.CompareExchange(ref slot, created, null) ?? created;
+        }
+
+        // Disposal may have observed a null holder before this producer installed it.
+        if (Volatile.Read(ref _disposed) != 0)
+        {
+            backstop.Dispose();
+            return true;
+        }
+
+        return backstop.TryArm();
+    }
+
+    private sealed class MaintenanceBackstop(
         CacheEngine<TKey, TValue> owner,
-        TimeProvider timeProvider
+        TimeProvider timeProvider,
+        bool reads
     ) : IDisposable
     {
         private const int Idle = 0;
@@ -85,7 +236,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
             }
             catch (Exception)
             {
-                // The caller performs the existing bounded write fallback.
+                // The caller resumes bounded maintenance without depending on another timer.
             }
 
             int observed;
@@ -109,7 +260,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
 
             ITimer Create() =>
                 timeProvider.CreateTimer(
-                    static state => ((WriteMaintenanceBackstop)state!).OnTimer(),
+                    static state => ((MaintenanceBackstop)state!).OnTimer(),
                     this,
                     Timeout.InfiniteTimeSpan,
                     Timeout.InfiniteTimeSpan
@@ -118,16 +269,32 @@ internal sealed partial class CacheEngine<TKey, TValue>
 
         private void OnTimer()
         {
-            if (
-                Volatile.Read(ref _timer) is null
-                || Interlocked.CompareExchange(ref _state, Idle, Armed) != Armed
-            )
+            if (Volatile.Read(ref _timer) is null || !_owner.TryGetTarget(out var cache))
                 return;
+            if (!reads && cache.HasKeyStripes)
+            {
+                // Keep the deadline claimed while waiting behind a busy
+                // policy owner. Disarm before acquiring any published tail.
+                lock (cache._gate)
+                {
+                    cache._testHooks?.BeforeWriteDeadlineDrain?.Invoke();
+                    if (
+                        Interlocked.CompareExchange(ref _state, Idle, Armed) == Armed
+                        && cache._disposed == 0
+                    )
+                        cache.DrainChanges();
+                }
+                return;
+            }
 
-            // Release before requesting: a racing new tail can arm its own deadline. An old
-            // callback after Clear may drain current work early, never revive old identities.
-            if (_owner.TryGetTarget(out CacheEngine<TKey, TValue>? cache))
+            // A racing producer can arm the next deadline before the
+            // coordinator runs. Redundant requests are coalesced there.
+            if (Interlocked.CompareExchange(ref _state, Idle, Armed) != Armed)
+                return;
+            if (!reads)
                 cache.CompletePolicyWriteBoundary(force: true);
+            else if (cache.RequestPolicyMaintenance())
+                cache._policy.ResetReadMaintenanceSignalAfterFallback();
         }
 
         public void Dispose()

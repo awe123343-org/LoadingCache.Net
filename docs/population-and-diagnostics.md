@@ -22,7 +22,7 @@ A lookup captures one strong local reference for the operation. Resident policy/
 
 Eviction listeners receive automatic removal causes outside all locks before the owning synchronous step or normal successful load completion returns. Slow callbacks delay that step; exceptions are observed without rollback. Other operations' shutdown does not wait for them. Removal listeners asynchronously observe all actual value-version removals through bounded queues, with measured drops/rejections/shutdown losses. No global ordering across concurrent operations or exactly-once delivery is promised.
 
-Capture and dispatch queues each default to 1,024 entries; total payload retention is twice the configured capacity plus constant handoff/active events. Collected events may have no surviving key/value. `GetNotificationStatistics()` remains readable after disposal. Listener events are not safe value-disposal signals; use [OwnedCache leases](native-policies-and-ownership.md).
+Capture and dispatch queues each default to 1,024 entries; total payload retention is twice the configured capacity plus constant handoff/active events. Collected events may have no surviving key/value. `NotificationStatistics` remains readable after disposal. Listener events are not safe value-disposal signals; use [OwnedCache leases](native-policies-and-ownership.md).
 
 `RecordStatistics()` enables at most 64 fixed stripes of saturating counters. Requests and backend work are separate: 100 waiting misses can share one load; bulk counts deduplicated requested keys separately from backend calls. Pre-cancelled/quiet operations do not count, prefetch adds no requests, and caller cancellation is not loader cancellation. Snapshots are weak aggregates, not transactions or latency histograms.
 

@@ -1,18 +1,23 @@
 # Differences from Caffeine
 
-Reference: pinned Caffeine v3.2.4. This is a contract comparison, not a speed ranking or compatibility certification. Four personalities, true bulk loading, adaptive W-TinyLFU, weight/size, expiry/TimerWheel, refresh, weak references, listeners, statistics and policy views are implemented; qualification remains separate. Version 0.2.0 is experimental, without an SLA; APIs may still change.
+This contract comparison uses Caffeine v3.2.4 as the design reference.
+The benchmarks identify each measured peer separately. Version 0.5.0
+remains experimental, the API can change and there is no support SLA.
+The [feature matrix](feature-matrix.md) tracks implementation and
+qualification separately.
 
-The legacy non-generic `LoadingCache.Create` and `LoadingCacheOptions` are removed,
-an intentional source/binary break from published 0.1.0 and 0.1.0-alpha.1.2 packages. Use the typed
-`CacheBuilder.Create<TKey, TValue>()` with explicit capacity; generic synchronous
-`LoadingCache<TKey, TValue>` remains supported. See
-[migration](semantics.md#migration-from-published-010-packages).
+Use the [0.5 API](migration-0.5.md) when porting a caller. Both typed builder
+factories require an explicit capacity. The four population contracts expose
+a common ready-value interface. Task publication and batch invalidation
+have distinct method names even when a task or sequence is itself a valid
+value or key.
 
 | Area                  | Local contract and practical difference                                                                                                                                                                                                                                                                                                                                      |
 | --------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Loader admission      | No configured concurrency limit by default. Optional limits reject new flights without a queue; hits/joins continue. True bulk still requires pending-key/batch bounds, unlike Caffeine.                                                                                                                                                                                     |
 | Fixed idle expiry     | Eligible lock-free TTI hits coalesce nearby touches with at most 1 ms timestamp error, without accumulation. A runtime shrink cannot recover a skipped access and can expire immediately; other touch paths remain exact. [Contract](semantics.md#expiration-and-refresh).                                                                                                   |
 | Coarse fixed TTL      | Default-off `EnableCoarseExpirationChecks` requires `TimeProvider.System` and only affects eligible strong fixed-TTL value hits. Expiry detection can be late with no upper lag bound; task/quiet/policy, TTI, variable, weak/owned and refresh paths stay precise. A quiet miss can coexist with a coarse hit.                                                              |
+| Isolated admission    | At capacity, the writer may replay a short read batch before selecting a victim. A full 256-read pass, a sample transition or older work leaves the admission with the reliable queue.                                                                                                                                                                                       |
 | Idle maintenance      | Default-scheduler, built-in count-bounded/no-expiry caches without listeners may defer small idle write tails below `max(1,B/4)`. Pressure, threshold, active-owner and cleanup/forced boundaries or a non-sliding 1 ms target backstop drive progress. Other configurations signal immediately; the target is not an SLA. [ADR0013](adr/0013-bounded-write-maintenance.md). |
 | Soft values           | No CLR equivalent to JVM SoftReference. Separately named opt-in GC-pressure trimming may sacrifice hit rate; observations can be stale and do not guarantee OOM prevention.                                                                                                                                                                                                  |
 | Listeners             | Synchronous eviction outside locks before the owning step completes; bounded async removal may drop. Lock/visibility timing differs from Caffeine, and slow eviction callbacks delay their operation.                                                                                                                                                                        |
@@ -22,7 +27,7 @@ an intentional source/binary break from published 0.1.0 and 0.1.0-alpha.1.2 pack
 | Disposal              | Additional manual OwnedCache/CacheLease API waits for residency and leases to end. Ordinary raw values cannot safely be automatically disposed.                                                                                                                                                                                                                              |
 | Statistics            | Local per-key request/per-backend load and timeout/refresh/removal definitions; not a field-for-field CacheStats substitute. Capacity evictions include size/weight/pressure, with expiry/collection separate.                                                                                                                                                               |
 | Transport diagnostics | Internal accepted read-enqueue totals exclude rejected offers and derive from reservations minus unpublished slots. Settled totals are exact/saturating, in-flight snapshots weakly consistent; no new public `CacheStatistics` field.                                                                                                                                       |
-| Adaptation            | Stable reactive policy plus selected tiny-cache fixes; not the complete newer master WindowClimber density controller.                                                                                                                                                                                                                                                       |
+| Adaptation            | The local hill climber adjusts tiny caches separately. Above 512 units, a contraction to one can reverse if the window earns more than its proposed expanded share of capacity in hits. See [ADR 0002](adr/0002-adaptive-policy.md).                                                                                                                                         |
 
 Weak keys/values use identity. Async weak values are illegal in both designs, not a unique missing feature here. CacheWriter was removed in Caffeine 3.x and is not a parity requirement. Reliable bounded writes are implemented; see ADR0013. Remaining engineering gaps are kept current in [release readiness](release-readiness.md), rather than duplicating stale platform/test counts here.
 

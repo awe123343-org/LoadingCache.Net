@@ -173,7 +173,7 @@ public sealed class ProbeCleanupTests
     {
         internal int CleanupCalls { get; private set; }
 
-        void ICache<int, string>.CleanUp()
+        void ICacheEntries<int, string>.CleanUp()
         {
             base.CleanUp();
             CleanupCalls++;

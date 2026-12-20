@@ -268,6 +268,51 @@ public sealed class WriteMaintenanceBackstopTests
     }
 
     [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task AsyncDeliveryWaitsForTheWriteBoundaryOrShutdown(bool dispose)
+    {
+        await using var arm = new BlockingTestHook(Watchdog);
+        var clock = new TrackingClock { BeforeChange = arm.Invoke };
+        await using var engine = CreateEngine(clock);
+        var release = new TaskCompletionSource<string>(
+            TaskCreationOptions.RunContinuationsAsynchronously
+        );
+        await using var cache = new AsyncLoadingCache<int, string>(engine, (_, _) => release.Task);
+        Task<string> load = cache.GetAsync(1).AsTask();
+        release.SetResult("loaded");
+        try
+        {
+            await arm.Entered.WaitAsync(Watchdog, CancellationToken.None);
+            cache.TryGetTask(1, out var published).Should().BeTrue();
+            published.Should().BeSameAs(load);
+            load.IsCompleted.Should().BeFalse();
+            engine.ReservedLoadCount.Should().Be(1);
+            if (dispose)
+                await engine.DisposeAsync();
+        }
+        finally
+        {
+            arm.Release();
+        }
+
+        if (dispose)
+        {
+            Func<Task> wait = () => load.WaitAsync(Watchdog, CancellationToken.None);
+            await wait.Should().ThrowAsync<ObjectDisposedException>();
+        }
+        else
+        {
+            (await load.WaitAsync(Watchdog, CancellationToken.None)).Should().Be("loaded");
+            clock.Advance(TimeSpan.FromMilliseconds(1));
+            WaitForDrain(engine);
+            engine.AssertInvariants();
+        }
+        SpinWait.SpinUntil(() => !engine.HasActiveFlights, Watchdog).Should().BeTrue();
+        arm.TimedOut.Should().BeFalse();
+    }
+
+    [Test]
     public void TheBackstopAlsoReplaysASmallReadTail()
     {
         var clock = new TrackingClock();
@@ -720,13 +765,14 @@ public sealed class WriteMaintenanceBackstopTests
         }
     }
 
-    private sealed class TrackingClock : FakeTimeProvider
+    internal sealed class TrackingClock : FakeTimeProvider
     {
         internal readonly List<TrackingTimer> Timers = [];
         internal string? Failure { get; init; }
         internal bool FireOnCreate { get; init; }
         internal bool FireOnChange { get; init; }
         internal Action? BeforeCreate { get; init; }
+        internal Action? BeforeChange { get; init; }
         internal Action? BeforeDispose { get; init; }
         internal Func<bool>? IsLockHeld;
         internal bool SawLock;
@@ -757,7 +803,7 @@ public sealed class WriteMaintenanceBackstopTests
         }
     }
 
-    private sealed class TrackingTimer(
+    internal sealed class TrackingTimer(
         TrackingClock clock,
         ITimer timer,
         TimerCallback callback,
@@ -785,6 +831,7 @@ public sealed class WriteMaintenanceBackstopTests
             Delays.Add(dueTime);
             if (clock.FireOnChange)
                 callback(state);
+            clock.BeforeChange?.Invoke();
             return timer.Change(dueTime, period);
         }
 

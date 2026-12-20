@@ -75,7 +75,7 @@ public sealed class AdversarialRegressionTests
             .Should()
             .ThrowExactly<ObjectDisposedException>();
         FluentActions
-            .Invoking(() => cache.Set(1, 1))
+            .Invoking(() => cache.Put(1, 1))
             .Should()
             .ThrowExactly<ObjectDisposedException>();
         FluentActions
@@ -85,7 +85,7 @@ public sealed class AdversarialRegressionTests
         FluentActions.Invoking(cache.Clear).Should().ThrowExactly<ObjectDisposedException>();
         FluentActions.Invoking(cache.CleanUp).Should().ThrowExactly<ObjectDisposedException>();
         FluentActions
-            .Invoking(cache.GetStatistics)
+            .Invoking(() => cache.Statistics)
             .Should()
             .ThrowExactly<ObjectDisposedException>();
         FluentActions
@@ -148,7 +148,7 @@ public sealed class AdversarialRegressionTests
                 value.Should().Be(130);
             }
 
-            var statistics = cache.GetStatistics();
+            var statistics = cache.Statistics;
             statistics.Misses.Should().Be(callerCount);
             statistics.LoadsStarted.Should().Be(1);
             statistics.CoalescedWaiters.Should().Be(callerCount - 1);
@@ -192,7 +192,7 @@ public sealed class AdversarialRegressionTests
         try
         {
             await AwaitWithTestTimeout(loaderEntered.Task, cancellationToken);
-            var running = cache.GetStatistics();
+            var running = cache.Statistics;
             running.Hits.Should().Be(0);
             running.Misses.Should().Be(0);
             running.LoadsStarted.Should().Be(0);
@@ -206,7 +206,7 @@ public sealed class AdversarialRegressionTests
             await ObserveForCleanup(pending);
         }
 
-        var idle = cache.GetStatistics();
+        var idle = cache.Statistics;
         idle.Hits.Should().Be(0);
         idle.Misses.Should().Be(0);
         idle.LoadsStarted.Should().Be(0);

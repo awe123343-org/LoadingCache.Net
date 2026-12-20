@@ -53,7 +53,7 @@ public sealed class ExpirationNodeOwnershipTests
 
             // Model an old Entry retained by a caller but absent from the Clear/Dispose
             // map snapshot. Keep its node so teardown and late scheduling are both tested.
-            Invoke(entries, "TryRemoveExact", entry).Should().Be(true);
+            Invoke(entries, "TryExchangeExact", entry, null).Should().Be(true);
             ReadField(entry, "TimerNode").Should().BeSameAs(node);
             ReadProperty<bool>(node, "IsRetired").Should().BeFalse();
             ReadProperty<bool>(node, "IsScheduled").Should().Be(nodeState == "bucket");
@@ -263,7 +263,7 @@ public sealed class ExpirationNodeOwnershipTests
             static (_, _) => throw new InvalidOperationException("Unexpected cold load."),
             (_, _, _) => completion.Task
         );
-        cache.Set(1, "old");
+        cache.Put(1, "old");
         Task<string> refresh = cache.RefreshAsync(1).AsTask();
         try
         {
@@ -315,11 +315,11 @@ public sealed class ExpirationNodeOwnershipTests
         }
         else
         {
-            IFixedExpirationPolicy<int, string> policy =
+            IFixedExpirationPolicy<int> policy =
                 expiration == "write"
                     ? cache.Policy.ExpireAfterWrite!
                     : cache.Policy.ExpireAfterAccess!;
-            policy.SetExpiresAfter(duration);
+            policy.SetDuration(duration);
         }
     }
 
@@ -332,8 +332,11 @@ public sealed class ExpirationNodeOwnershipTests
     private static T ReadProperty<T>(object instance, string name) =>
         (T)instance.GetType().GetProperty(name, InstanceMembers)!.GetValue(instance)!;
 
-    private static object? Invoke(object instance, string name, params object[] arguments) =>
-        instance.GetType().GetMethod(name, InstanceMembers)!.Invoke(instance, arguments);
+    private static object? Invoke(object instance, string name, params object?[] arguments) =>
+        (
+            instance.GetType().GetMethod(name, InstanceMembers)
+            ?? throw new MissingMethodException(instance.GetType().Name, name)
+        ).Invoke(instance, arguments);
 
     private sealed class ConstantExpiry : IExpiry<int, string>
     {

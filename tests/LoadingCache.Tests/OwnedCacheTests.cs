@@ -8,21 +8,52 @@ namespace LoadingCache.Tests;
 public sealed class OwnedCacheTests
 {
     [Test]
+    public void ResidentLimitsAndActiveOwnershipAreBothMandatory()
+    {
+        Action size = () => _ = new OwnedCacheOptions<int, DisposableValue>(0, 1);
+        Action active = () => _ = new OwnedCacheOptions<int, DisposableValue>(1, -1);
+        Action weight = () =>
+            _ = new OwnedCacheOptions<int, DisposableValue>(0, 1, 2, static (_, _) => 1);
+        Action count = () =>
+            _ = new OwnedCacheOptions<int, DisposableValue>(1, 0, 2, static (_, _) => 1);
+        Action callback = () => _ = new OwnedCacheOptions<int, DisposableValue>(1, 1, 2, null!);
+        Action weightedActive = () =>
+            _ = new OwnedCacheOptions<int, DisposableValue>(1, 1, 0, static (_, _) => 1);
+        size.Should().ThrowExactly<ArgumentOutOfRangeException>().WithParameterName("maximumSize");
+        active
+            .Should()
+            .ThrowExactly<ArgumentOutOfRangeException>()
+            .WithParameterName("maximumActiveValues");
+        weight
+            .Should()
+            .ThrowExactly<ArgumentOutOfRangeException>()
+            .WithParameterName("maximumWeight");
+        count
+            .Should()
+            .ThrowExactly<ArgumentOutOfRangeException>()
+            .WithParameterName("maximumResidentCount");
+        callback.Should().ThrowExactly<ArgumentNullException>().WithParameterName("weigher");
+        weightedActive
+            .Should()
+            .ThrowExactly<ArgumentOutOfRangeException>()
+            .WithParameterName("maximumActiveValues");
+    }
+
+    [Test]
     public void WeigherFailureAfterTransferDisposesNewValueAndPreservesOldValue()
     {
         var oldValue = new DisposableValue();
         var rejected = new DisposableValue();
         using var cache = OwnedCache.Create(
-            new OwnedCacheOptions<int, DisposableValue>
-            {
-                MaximumWeight = 4,
-                MaximumResidentCount = 4,
-                MaximumActiveValues = 8,
-                Weigher = (_, value) =>
+            new OwnedCacheOptions<int, DisposableValue>(
+                maximumWeight: 4,
+                maximumResidentCount: 4,
+                maximumActiveValues: 8,
+                weigher: (_, value) =>
                     ReferenceEquals(value, rejected)
                         ? throw new InvalidOperationException("controlled weight failure")
-                        : 1,
-            },
+                        : 1
+            ),
             static value => value.Dispose()
         );
         cache.Put(1, oldValue);
@@ -64,7 +95,7 @@ public sealed class OwnedCacheTests
         using var cache = OwnedCache.Create(CreateOptions(64, 128), static item => item.Dispose());
         WeakReference[] values = PopulateOwnedValues(cache);
         cache.Clear();
-        Func<OwnedCacheDisposalStatistics> readDisposalStatistics = cache.GetDisposalStatistics;
+        Func<OwnedCacheDisposalStatistics> readDisposalStatistics = () => cache.DisposalStatistics;
         WaitUntil(() => readDisposalStatistics().ActiveValueCount == 0, TimeSpan.FromSeconds(5));
         for (int attempt = 0; attempt < 8 && values.Any(static item => item.IsAlive); attempt++)
         {
@@ -218,26 +249,26 @@ public sealed class OwnedCacheTests
             maintenance.RunAll();
             cache.EstimatedCount.Should().Be(1);
             disposals.Should().ContainSingle();
-            cache.GetDisposalStatistics().PendingDisposals.Should().Be(1);
+            cache.DisposalStatistics.PendingDisposals.Should().Be(1);
             first.DisposeCount.Should().Be(0);
             second.DisposeCount.Should().Be(0);
             disposals.TryDequeue(out Action? disposeEvicted).Should().BeTrue();
             disposeEvicted!();
             (first.DisposeCount + second.DisposeCount).Should().Be(1);
-            cache.GetDisposalStatistics().PendingDisposals.Should().Be(0);
-            cache.GetDisposalStatistics().ActiveValueCount.Should().Be(1);
+            cache.DisposalStatistics.PendingDisposals.Should().Be(0);
+            cache.DisposalStatistics.ActiveValueCount.Should().Be(1);
             disposals.Should().BeEmpty();
             cache.Dispose();
             maintenance.RunAll();
             disposals.Should().ContainSingle();
-            cache.GetDisposalStatistics().PendingDisposals.Should().Be(1);
+            cache.DisposalStatistics.PendingDisposals.Should().Be(1);
             (first.DisposeCount + second.DisposeCount).Should().Be(1);
             disposals.TryDequeue(out Action? disposeRemaining).Should().BeTrue();
             disposeRemaining!();
             first.DisposeCount.Should().Be(1);
             second.DisposeCount.Should().Be(1);
-            cache.GetDisposalStatistics().PendingDisposals.Should().Be(0);
-            cache.GetDisposalStatistics().ActiveValueCount.Should().Be(0);
+            cache.DisposalStatistics.PendingDisposals.Should().Be(0);
+            cache.DisposalStatistics.ActiveValueCount.Should().Be(0);
             disposals.Should().BeEmpty();
         }
         finally
@@ -257,10 +288,8 @@ public sealed class OwnedCacheTests
         var clock = new FakeTimeProvider(DateTimeOffset.UnixEpoch);
         var value = new DisposableValue();
         using var cache = OwnedCache.Create(
-            new OwnedCacheOptions<int, DisposableValue>
+            new OwnedCacheOptions<int, DisposableValue>(maximumSize: 1, maximumActiveValues: 2)
             {
-                MaximumSize = 1,
-                MaximumActiveValues = 2,
                 ExpireAfterWrite = TimeSpan.FromSeconds(1),
                 TimeProvider = clock,
             },
@@ -301,18 +330,17 @@ public sealed class OwnedCacheTests
             TaskCreationOptions.RunContinuationsAsynchronously
         );
         var cache = OwnedCache.Create(
-            new OwnedCacheOptions<int, DisposableValue>
-            {
-                MaximumWeight = 10,
-                MaximumResidentCount = 1,
-                MaximumActiveValues = 2,
-                Weigher = (_, item) =>
+            new OwnedCacheOptions<int, DisposableValue>(
+                maximumWeight: 10,
+                maximumResidentCount: 1,
+                maximumActiveValues: 2,
+                weigher: (_, item) =>
                 {
                     weigherEntered.SetResult(null);
                     releaseWeigher.Task.GetAwaiter().GetResult();
                     return item.DisposeCount == 0 ? 1 : 2;
-                },
-            },
+                }
+            ),
             item => item.Dispose()
         );
         try
@@ -369,13 +397,12 @@ public sealed class OwnedCacheTests
         var value = new DisposableValue();
         ConcurrentQueue<Action> disposals = new();
         using var cache = new OwnedCache<int, DisposableValue>(
-            new OwnedCacheOptions<int, DisposableValue>
-            {
-                MaximumWeight = 1,
-                MaximumResidentCount = 1,
-                MaximumActiveValues = 2,
-                Weigher = (_, _) => 2,
-            },
+            new OwnedCacheOptions<int, DisposableValue>(
+                maximumWeight: 1,
+                maximumResidentCount: 1,
+                maximumActiveValues: 2,
+                weigher: (_, _) => 2
+            ),
             static item => item.Dispose(),
             disposeValueAsync: null,
             scheduleDisposal: work =>
@@ -393,13 +420,13 @@ public sealed class OwnedCacheTests
             disposals.Should().BeEmpty();
             lease.Dispose();
             disposals.Should().ContainSingle();
-            cache.GetDisposalStatistics().PendingDisposals.Should().Be(1);
+            cache.DisposalStatistics.PendingDisposals.Should().Be(1);
             value.DisposeCount.Should().Be(0);
             disposals.TryDequeue(out Action? dispose).Should().BeTrue();
             dispose!();
             value.DisposeCount.Should().Be(1);
-            cache.GetDisposalStatistics().PendingDisposals.Should().Be(0);
-            cache.GetDisposalStatistics().ActiveValueCount.Should().Be(0);
+            cache.DisposalStatistics.PendingDisposals.Should().Be(0);
+            cache.DisposalStatistics.ActiveValueCount.Should().Be(0);
             disposals.Should().BeEmpty();
         }
         finally
@@ -432,7 +459,7 @@ public sealed class OwnedCacheTests
         // ReSharper disable once MethodHasAsyncOverload -- Verify synchronous lease release queues disposal without waiting.
         lease.Dispose();
         await firstDisposed.Task.WaitAsync(TimeSpan.FromSeconds(2));
-        Func<OwnedCacheDisposalStatistics> readDisposalStatistics = cache.GetDisposalStatistics;
+        Func<OwnedCacheDisposalStatistics> readDisposalStatistics = () => cache.DisposalStatistics;
         WaitUntil(() => readDisposalStatistics().ActiveValueCount == 0, TimeSpan.FromSeconds(2));
         cache.Put(2, second);
         cache.Invalidate(2).Should().BeTrue();
@@ -450,7 +477,7 @@ public sealed class OwnedCacheTests
         cache.Put(1, value);
         cache.Invalidate(1).Should().BeTrue();
         WaitForDisposal(value);
-        Func<OwnedCacheDisposalStatistics> readDisposalStatistics = cache.GetDisposalStatistics;
+        Func<OwnedCacheDisposalStatistics> readDisposalStatistics = () => cache.DisposalStatistics;
         WaitUntil(() => readDisposalStatistics().ActiveValueCount == 0, TimeSpan.FromSeconds(2));
         Action republish = cache.Invoking(current => current.Put(2, value));
         republish.Should().Throw<InvalidOperationException>();
@@ -527,7 +554,7 @@ public sealed class OwnedCacheTests
             disposals.Should().BeEmpty();
             cache.Invalidate(1).Should().BeTrue();
             disposals.Should().ContainSingle();
-            cache.GetDisposalStatistics().PendingDisposals.Should().Be(1);
+            cache.DisposalStatistics.PendingDisposals.Should().Be(1);
             first.DisposeCount.Should().Be(0);
             started.Task.IsCompleted.Should().BeFalse();
             disposals.TryDequeue(out Action? startDisposal).Should().BeTrue();
@@ -539,7 +566,7 @@ public sealed class OwnedCacheTests
             release.SetResult(null);
             await completed.Task.WaitAsync(TimeSpan.FromSeconds(2));
             WaitUntil(
-                () => cache.GetDisposalStatistics().PendingDisposals == 0,
+                () => cache.DisposalStatistics.PendingDisposals == 0,
                 TimeSpan.FromSeconds(2)
             );
             cache.Put(2, second);
@@ -549,7 +576,7 @@ public sealed class OwnedCacheTests
             disposals.TryDequeue(out Action? disposeSecond).Should().BeTrue();
             disposeSecond!();
             second.DisposeCount.Should().Be(1);
-            cache.GetDisposalStatistics().PendingDisposals.Should().Be(0);
+            cache.DisposalStatistics.PendingDisposals.Should().Be(0);
             disposals.Should().BeEmpty();
         }
         finally
@@ -577,19 +604,16 @@ public sealed class OwnedCacheTests
         );
         cache.Put(1, value);
         cache.Invalidate(1).Should().BeTrue();
-        Func<OwnedCacheDisposalStatistics> readDisposalStatistics = cache.GetDisposalStatistics;
+        Func<OwnedCacheDisposalStatistics> readDisposalStatistics = () => cache.DisposalStatistics;
         WaitUntil(() => readDisposalStatistics().PendingDisposals == 0, TimeSpan.FromSeconds(2));
-        cache
-            .GetDisposalStatistics()
-            .LastDisposalError.Should()
-            .BeOfType<InvalidOperationException>();
+        cache.DisposalStatistics.LastDisposalError.Should().BeOfType<InvalidOperationException>();
         value.DisposeCount.Should().Be(1);
     }
 
     private static OwnedCacheOptions<int, DisposableValue> CreateOptions(
         int maximumSize,
         int maximumActiveValues
-    ) => new() { MaximumSize = maximumSize, MaximumActiveValues = maximumActiveValues };
+    ) => new(maximumSize, maximumActiveValues);
 
     private static void WaitForDisposal(DisposableValue value)
     {

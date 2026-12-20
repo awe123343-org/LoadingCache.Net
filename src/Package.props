@@ -7,9 +7,10 @@
     <PackageId
       Condition="'$(LoadingCachePackageRole)' == 'dependency-injection' and '$(LoadingCacheDependencyInjectionPackageId)' != ''"
       >$(LoadingCacheDependencyInjectionPackageId)</PackageId>
-    <PackageVersion Condition="'$(PackageVersion)' == '' and '$(Version)' != ''"
-      >$(Version)</PackageVersion>
-    <PackageVersion Condition="'$(PackageVersion)' == ''">0.1.0-alpha.1</PackageVersion>
+    <Version Condition="'$(Version)' == '' and '$(PackageVersion)' != ''"
+      >$(PackageVersion)</Version>
+    <Version Condition="'$(Version)' == ''">0.5.0</Version>
+    <PackageVersion Condition="'$(PackageVersion)' == ''">$(Version)</PackageVersion>
     <Authors Condition="'$(Authors)' == ''">UNCONFIRMED-PACKAGE-AUTHOR</Authors>
     <PackageLicenseExpression>Apache-2.0</PackageLicenseExpression>
     <PackageRequireLicenseAcceptance>false</PackageRequireLicenseAcceptance>

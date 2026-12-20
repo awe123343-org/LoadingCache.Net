@@ -6,6 +6,19 @@ internal sealed class LoadingCacheTestHooks
     // replace the precise provider or mutate the process-wide production ticker.
     internal Expiration.CoarseExpirationClock? CoarseExpirationClock { get; init; }
 
+    // Opt a manual scheduler and fake clock into the default read-only pacing path.
+    internal TimeProvider? ReadPacingClock { get; init; }
+    internal TimeProvider? WritePacingClock { get; init; }
+
+    // Exercise the system-clock count path with a monotonic fake clock.
+    internal bool MonotonicCountClock { get; init; }
+
+    // Observe pressure after releasing the key lock, before waiting.
+    internal Action? OnWriteStripeFull { get; init; }
+    internal Action? BeforeWriteDeadlineDrain { get; init; }
+    internal Action<object>? BeforeVictimRetirement { get; init; }
+    internal int InitialWriteCursor { get; init; }
+
     internal Action? AfterFlightInstalled { get; init; }
 
     internal Action? BeforePublish { get; init; }
@@ -14,7 +27,7 @@ internal sealed class LoadingCacheTestHooks
     // but IsReady has not yet been release-published.
     internal Action? BeforeReadyPublish { get; init; }
 
-    // Internal race-test seam. The engine and entry locks are held immediately
+    // Internal race-test seam. The entry monitor is held immediately
     // before an in-place resident replacement publishes its new value.
     internal Action? BeforeResidentValuePublished { get; init; }
 
@@ -27,7 +40,7 @@ internal sealed class LoadingCacheTestHooks
     internal Action<object>? BeforeEntryPublicationCommit { get; init; }
 
     // A read observed expiry and released entry.Sync, before physical cleanup
-    // acquires the engine gate. No hook is invoked on a resident hit.
+    // acquires key ownership. No hook is invoked on a resident hit.
     internal Action? BeforeExpiredReadCleanup { get; init; }
 
     // Refresh holds entry.Sync with mutable fields prepared, before releasing

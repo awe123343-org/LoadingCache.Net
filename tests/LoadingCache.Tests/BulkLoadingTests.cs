@@ -12,8 +12,7 @@ public sealed class BulkLoadingTests
     {
         var loader = new SyncLoader();
         using ILoadingCache<int, int> cache = CacheBuilder
-            .Create<int, int>()
-            .MaximumSize(16)
+            .Create<int, int>(16)
             .MaxPendingLoadKeys(4)
             .MaximumBulkKeys(4)
             .BuildLoading(loader);
@@ -30,8 +29,7 @@ public sealed class BulkLoadingTests
     {
         var loader = new StringSyncLoader();
         using ILoadingCache<string, string> cache = CacheBuilder
-            .Create<string, string>()
-            .MaximumSize(16)
+            .Create<string, string>(16)
             .MaxConcurrentLoads(1)
             .MaxPendingLoadKeys(4)
             .MaximumBulkKeys(4)
@@ -48,8 +46,7 @@ public sealed class BulkLoadingTests
     {
         var loader = new SyncLoader { ReturnMissingKeyOnce = true };
         using ILoadingCache<int, int> cache = CacheBuilder
-            .Create<int, int>()
-            .MaximumSize(16)
+            .Create<int, int>(16)
             .MaxConcurrentLoads(1)
             .MaxPendingLoadKeys(4)
             .MaximumBulkKeys(4)
@@ -68,8 +65,7 @@ public sealed class BulkLoadingTests
     public void FallbackGetAllHonorsAnExplicitMaximumBulkKeysBound()
     {
         using ILoadingCache<int, int> cache = CacheBuilder
-            .Create<int, int>()
-            .MaximumSize(16)
+            .Create<int, int>(16)
             .MaxConcurrentLoads(1)
             .MaximumBulkKeys(2)
             .BuildLoading(static key => key * 10);
@@ -86,8 +82,7 @@ public sealed class BulkLoadingTests
         var clock = new FakeTimeProvider(DateTimeOffset.UnixEpoch);
         var loader = new ReloadingSyncLoader();
         using ILoadingCache<int, int> cache = CacheBuilder
-            .Create<int, int>()
-            .MaximumSize(4)
+            .Create<int, int>(4)
             .MaxConcurrentLoads(2)
             .ExpireAfterWrite(TimeSpan.FromMinutes(1))
             .RefreshAfterWrite(TimeSpan.FromSeconds(1))
@@ -107,8 +102,7 @@ public sealed class BulkLoadingTests
     {
         var loader = new AsyncLoader();
         await using IAsyncLoadingCache<int, int> cache = CacheBuilder
-            .Create<int, int>()
-            .MaximumSize(16)
+            .Create<int, int>(16)
             .MaxPendingLoadKeys(4)
             .MaximumBulkKeys(4)
             .BuildAsyncLoading(loader);
@@ -145,8 +139,7 @@ public sealed class BulkLoadingTests
     {
         var loader = new AsyncLoader();
         await using IAsyncLoadingCache<int, int> cache = CacheBuilder
-            .Create<int, int>()
-            .MaximumSize(16)
+            .Create<int, int>(16)
             .MaxConcurrentLoads(1)
             .MaxPendingLoadKeys(4)
             .MaximumBulkKeys(4)
@@ -170,8 +163,7 @@ public sealed class BulkLoadingTests
     {
         var loader = new AsyncLoader();
         await using IAsyncLoadingCache<int, int> cache = CacheBuilder
-            .Create<int, int>()
-            .MaximumSize(16)
+            .Create<int, int>(16)
             .MaxConcurrentLoads(2)
             .MaxPendingLoadKeys(3)
             .MaximumBulkKeys(3)
