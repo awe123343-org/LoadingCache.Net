@@ -170,7 +170,8 @@ internal static class Program
         long? Misses = null,
         long? Evictions = null,
         long? DroppedReadEvents = null,
-        long? LockContentions = null
+        long? LockContentions = null,
+        double? GcPauseMs = null
     );
 
     private static double Milliseconds(long ticks) => 1000.0 * ticks / Stopwatch.Frequency;
@@ -275,6 +276,7 @@ internal static class Program
             ready.Wait();
             var before = readsPerAddition.HasValue ? cache.Statistics : default;
             long contentions = Monitor.LockContentionCount;
+            TimeSpan paused = GC.GetTotalPauseDuration();
             long allocated = GC.GetTotalAllocatedBytes(precise: true);
             long begin = Stopwatch.GetTimestamp();
             start.Set();
@@ -330,7 +332,8 @@ internal static class Program
                     Misses: calls + totalMisses,
                     Evictions: evictions,
                     DroppedReadEvents: dropped,
-                    LockContentions: contentions
+                    LockContentions: contentions,
+                    GcPauseMs: (GC.GetTotalPauseDuration() - paused).TotalMilliseconds
                 )
             );
         }

@@ -66,7 +66,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
             lock (entry.Sync)
             {
                 long now = _timeProvider.GetTimestamp();
-                if (!IsRefreshEligibleLocked(entry, now) || !CanReserveFlightsLocked(1))
+                if (!IsRefreshEligibleLocked(entry, now) || !TryReserveSingleLoadLocked())
                 {
                     RecordCounter(CacheCounterKind.RefreshSkipped);
                     return;
@@ -110,7 +110,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
             lock (entry.Sync)
             {
                 long now = _timeProvider.GetTimestamp();
-                if (!IsRefreshEligibleLocked(entry, now) || !CanReserveFlightsLocked(1))
+                if (!IsRefreshEligibleLocked(entry, now) || !TryReserveSingleLoadLocked())
                 {
                     RecordCounter(CacheCounterKind.RefreshSkipped);
                     return;
@@ -521,7 +521,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
                     value,
                     out long revision
                 );
-                using (EnterFlight(flight))
+                using (EnterFlight(flight, 1))
                 {
                     // All deadline commits take the engine gate. Validate
                     // before claiming terminal ownership so a timeout or
@@ -584,16 +584,9 @@ internal sealed partial class CacheEngine<TKey, TValue>
                                 if (published)
                                 {
                                     _testHooks?.BeforeEntryPublicationCommit?.Invoke(entry.Sync);
-                                    // An untimed, unit-weight refresh changes only the value.
-                                    // Its earlier admission follows the same identity.
-                                    if (!HasKeyStripes)
+                                    if (RefreshChangesPolicy)
                                         PublishPolicyWriteLocked(entry, entry.ResidentWeight);
-                                    if (_expirationWheel is not null)
-                                    {
-                                        ulong normalizedNow = GetExpirationNowLocked();
-                                        AdvanceExpirationLocked(normalizedNow);
-                                        ScheduleExpirationNodeLocked(entry, normalizedNow);
-                                    }
+                                    ScheduleDeadlineLocked(entry);
                                     entry.PublicationPending = false;
                                 }
                             }
@@ -672,7 +665,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
     {
         using SynchronousEvictionScope evictionScope = BeginSynchronousEvictionScope();
         bool requestTimer = false;
-        using (EnterFlight(flight))
+        using (EnterFlight(flight, 2))
         {
             Entry? entry = publishedEntry ?? flight.Mapping;
             if (entry is not null && entry.Epoch == _epoch && _entries.IsCurrent(entry))
@@ -715,7 +708,8 @@ internal sealed partial class CacheEngine<TKey, TValue>
                     {
                         _testHooks?.BeforeEntryPublicationCommit?.Invoke(entry.Sync);
                         bool policyRestored =
-                            HasKeyStripes || RestoreRefreshPolicyLocked(entry, previousSnapshot);
+                            !RefreshChangesPolicy
+                            || RestoreRefreshPolicyLocked(entry, previousSnapshot);
                         if (!policyRestored)
                         {
                             // A policy exception must not leave a resident value
@@ -742,6 +736,8 @@ internal sealed partial class CacheEngine<TKey, TValue>
                         {
                             bool expired = IsExpired(entry, _timeProvider.GetTimestamp());
 
+                            if (!expired && policyRestored)
+                                ReattachPolicyLocked(entry);
                             if (expired)
                             {
                                 RemoveExpiredEntryLocked(entry);
@@ -752,9 +748,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
                                 && _entries.IsCurrent(entry)
                             )
                             {
-                                ulong normalizedNow = GetExpirationNowLocked();
-                                AdvanceExpirationLocked(normalizedNow);
-                                ScheduleExpirationNodeLocked(entry, normalizedNow);
+                                ScheduleDeadlineLocked(entry);
                                 requestTimer = true;
                             }
                             if (policyRestored)
@@ -798,6 +792,22 @@ internal sealed partial class CacheEngine<TKey, TValue>
         CompletePromise(flight, default!, exception, exception is OperationCanceledException);
     }
 
+    // An untimed, unit-weight refresh changes only the value. With key
+    // stripes its earlier admission already follows the same identity.
+    private bool RefreshChangesPolicy =>
+        !HasKeyStripes || _requiresReadTime || _weigher is not null;
+
+    // The refresh kept an expired entry in the directory but not in the policy.
+    // A longer duration can revive the old value before that refresh fails.
+    private void ReattachPolicyLocked(Entry entry)
+    {
+        if (!entry.PolicyDetached)
+            return;
+        _entries.SetPolicyDetached(entry, false);
+        PublishPolicyWriteLocked(entry, entry.ResidentWeight);
+        ScheduleDeadlineLocked(entry);
+    }
+
     private bool RestoreRefreshPolicyLocked(
         Entry entry,
         RefreshPublicationSnapshot previousSnapshot
@@ -805,6 +815,12 @@ internal sealed partial class CacheEngine<TKey, TValue>
     {
         try
         {
+            if (HasKeyStripes)
+            {
+                CommitPolicyChange(entry, entry.PolicyDetached);
+                return true;
+            }
+
             // OnPublish may have updated an existing node or admitted a node
             // that was detached while the value was hard-expired.  Reconcile
             // the exact token before exposing the restored snapshot.
@@ -838,7 +854,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
         using SynchronousEvictionScope evictionScope = BeginSynchronousEvictionScope();
         bool claimed;
         bool removeExpired = false;
-        using (EnterFlight(flight))
+        using (EnterFlight(flight, 1))
         {
             claimed = Interlocked.CompareExchange(ref flight.TerminalClaimed, 1, 0) == 0;
             if (claimed)
@@ -859,6 +875,10 @@ internal sealed partial class CacheEngine<TKey, TValue>
                     if (removeExpired)
                     {
                         RemoveExpiredEntryLocked(entry);
+                    }
+                    else
+                    {
+                        ReattachPolicyLocked(entry);
                     }
                 }
             }

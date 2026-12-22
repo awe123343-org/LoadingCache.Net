@@ -2,9 +2,17 @@ namespace LoadingCache.Policy;
 
 internal static class PolicyOwnerIds
 {
-    internal static long Next() => Interlocked.Increment(ref _next);
+    // Zero marks an unclaimed node. Every clear and dispose retires its
+    // nodes, so an identity reused after 2^32 policies has no live holder.
+    internal static uint Next()
+    {
+        uint id;
+        do id = Interlocked.Increment(ref _next);
+        while (id == 0);
+        return id;
+    }
 
-    private static long _next;
+    private static uint _next;
 }
 
 internal enum PolicyQueue : byte
@@ -13,6 +21,9 @@ internal enum PolicyQueue : byte
     Window,
     Probation,
     Protected,
+
+    // Terminal. A retired node can never join a queue again.
+    Retired,
 }
 
 /// <summary>
@@ -41,7 +52,6 @@ internal abstract class PolicyNode<T>
     {
         SetWeight(weight);
         Hash = hash;
-        IsAlive = true;
     }
 
     internal abstract T Value { get; }
@@ -56,13 +66,13 @@ internal abstract class PolicyNode<T>
         set
         {
             if (value != 1 || _weights is not null)
-                (_weights ??= new WeightState()).Published = value;
+                Weights.Published = value;
         }
     }
 
     internal uint Hash { get; private protected set; }
 
-    internal bool IsAlive { get; private set; }
+    internal bool IsAlive => Queue != PolicyQueue.Retired;
 
     internal PolicyQueue Queue { get; set; }
 
@@ -70,17 +80,12 @@ internal abstract class PolicyNode<T>
 
     internal PolicyNode<T>? Next { get; set; }
 
-    // A candidate never belongs to the eligibility list. The single
-    // policy owner unlinks it from one list before joining the other.
-    internal PolicyNode<T>? SelectionPrevious { get; set; }
-
-    internal PolicyNode<T>? SelectionNext { get; set; }
-
     internal bool IsCandidate { get; set; }
 
-    internal long OwnerId { get; private set; }
+    internal uint OwnerId { get; private set; }
 
     // Only weighted policies need independent orders that skip zero weights.
+    // Unit entries leave this unset unless they are admitted a second time.
     // Weight changes can cross zero repeatedly during one node's lifetime.
     private sealed class WeightState
     {
@@ -88,11 +93,25 @@ internal abstract class PolicyNode<T>
         internal long Published = 1;
         internal PolicyNode<T>? Previous;
         internal PolicyNode<T>? Next;
-        internal PolicyNode<T>? EligiblePrevious;
-        internal PolicyNode<T>? EligibleNext;
+        internal PolicyNode<T>? Readmitted;
     }
 
     private WeightState? _weights;
+
+    // The key owner publishes a weight while the policy owner applies one.
+    private WeightState Weights =>
+        _weights ?? Interlocked.CompareExchange(ref _weights, new WeightState(), null) ?? _weights;
+
+    // A second admission is rare and only happens on the coordinated path.
+    private protected PolicyNode<T>? Readmitted
+    {
+        get => _weights?.Readmitted;
+        set
+        {
+            if (value is not null || _weights is not null)
+                Weights.Readmitted = value;
+        }
+    }
 
     internal PolicyNode<T>? PositivePrevious
     {
@@ -106,19 +125,7 @@ internal abstract class PolicyNode<T>
         set => _weights!.Next = value;
     }
 
-    internal PolicyNode<T>? EligiblePositivePrevious
-    {
-        get => _weights?.EligiblePrevious;
-        set => _weights!.EligiblePrevious = value;
-    }
-
-    internal PolicyNode<T>? EligiblePositiveNext
-    {
-        get => _weights?.EligibleNext;
-        set => _weights!.EligibleNext = value;
-    }
-
-    internal void Claim(long ownerId, bool unitWeight)
+    internal void Claim(uint ownerId, bool unitWeight)
     {
         if (ownerId == 0)
         {
@@ -131,7 +138,7 @@ internal abstract class PolicyNode<T>
         }
 
         if (!unitWeight)
-            _weights ??= new WeightState();
+            _ = Weights;
         OwnerId = ownerId;
     }
 
@@ -147,7 +154,7 @@ internal abstract class PolicyNode<T>
         }
 
         if (weight != 1 || _weights is not null)
-            (_weights ??= new WeightState()).Applied = weight;
+            Weights.Applied = weight;
     }
 
     internal void Retire()
@@ -158,15 +165,10 @@ internal abstract class PolicyNode<T>
         {
             weights.Previous = null;
             weights.Next = null;
-            weights.EligiblePrevious = null;
-            weights.EligibleNext = null;
         }
-        IsAlive = false;
         IsCandidate = false;
-        Queue = PolicyQueue.None;
+        Queue = PolicyQueue.Retired;
         Previous = null;
         Next = null;
-        SelectionPrevious = null;
-        SelectionNext = null;
     }
 }

@@ -35,7 +35,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
         ValidateDuration(duration, nameof(duration));
         ThrowIfDisposed();
         using SynchronousEvictionScope evictionScope = BeginSynchronousEvictionScope();
-        lock (_gate)
+        using (EnterExclusive())
         {
             ThrowIfDisposedLocked();
             if (kind == ExpirationKind.Write)
@@ -134,10 +134,14 @@ internal sealed partial class CacheEngine<TKey, TValue>
         using SynchronousEvictionScope evictionScope = BeginSynchronousEvictionScope();
         bool reschedule = false;
         bool result;
-        lock (_gate)
+        uint hash = _entries.Hash(key);
+        using (EnterKey(hash, 1))
         {
             ThrowIfDisposedLocked();
-            if (!_entries.TryGetValue(key, out Entry? entry) || !Volatile.Read(ref entry.IsReady))
+            if (
+                !_entries.TryGetValue(key, hash, out Entry? entry)
+                || !Volatile.Read(ref entry.IsReady)
+            )
             {
                 result = false;
             }
@@ -191,12 +195,8 @@ internal sealed partial class CacheEngine<TKey, TValue>
                 else
                 {
                     result = true;
-                    if (reschedule && _expirationWheel is not null)
-                    {
-                        ulong normalizedNow = GetExpirationNowLocked();
-                        AdvanceExpirationLocked(normalizedNow);
-                        ScheduleExpirationNodeLocked(entry, normalizedNow);
-                    }
+                    if (reschedule)
+                        RescheduleEntryLocked(entry);
                 }
             }
         }
@@ -495,6 +495,27 @@ internal sealed partial class CacheEngine<TKey, TValue>
         }
     }
 
+    private void AdvanceExpirationLocked()
+    {
+        if (_expirationWheel is not null)
+            AdvanceExpirationLocked(GetExpirationNowLocked());
+    }
+
+    // The changes behind this pass are already visible to readers. A custom
+    // clock that throws must not keep them from the policy, so follow them at
+    // the last sample. The next pass advances the wheel.
+    private void AdvanceExpirationForChangesLocked()
+    {
+        try
+        {
+            AdvanceExpirationLocked();
+        }
+        catch (Exception)
+        {
+            // Lookups and CleanUp read the same clock and report the failure.
+        }
+    }
+
     private void AdvanceExpirationLocked(ulong now)
     {
         TimerWheel<Entry>? wheel = _expirationWheel;
@@ -513,7 +534,6 @@ internal sealed partial class CacheEngine<TKey, TValue>
         {
             return;
         }
-        long timestamp = _timeProvider.GetTimestamp();
         foreach (IdentityTimerNode<Entry> node in advanced.DueNodes)
         {
             var entry = (TimedEntry)node.Value;
@@ -532,33 +552,56 @@ internal sealed partial class CacheEngine<TKey, TValue>
                 continue;
             }
 
-            bool expired;
-            bool collected;
-            lock (entry.Sync)
+            // Hold the key from the check to the removal. A refresh could
+            // otherwise publish a fresh value in between.
+            lock (KeyOwner(entry.Hash))
             {
-                bool ready = Volatile.Read(ref entry.IsReady);
-                collected =
-                    ready
-                    && (
-                        (_weakKeys && !entry.TryGetKey(out _))
-                        || (_weakValues && !entry.TryGetValue(out _))
-                    );
-                expired = !ready || (!collected && IsExpired(entry, timestamp));
-            }
+                bool expired;
+                bool collected;
+                lock (entry.Sync)
+                {
+                    bool ready = Volatile.Read(ref entry.IsReady);
+                    collected =
+                        ready
+                        && (
+                            (_weakKeys && !entry.TryGetKey(out _))
+                            || (_weakValues && !entry.TryGetValue(out _))
+                        );
+                    expired = !ready || (!collected && IsExpired(entry, _expirationTimestamp));
+                }
 
-            if (collected)
-            {
-                RemoveCurrentEntryLocked(entry, collected: true);
-            }
-            else if (expired)
-            {
-                RemoveExpiredEntryLocked(entry);
-            }
-            else
-            {
-                ScheduleExpirationNodeLocked(entry, now);
+                if (collected)
+                {
+                    RemoveCurrentEntryLocked(entry, collected: true);
+                }
+                else if (expired)
+                {
+                    RemoveExpiredEntryLocked(entry);
+                }
+                else
+                {
+                    ScheduleExpirationNodeLocked(entry, now);
+                }
             }
         }
+    }
+
+    private void RescheduleEntryLocked(Entry entry)
+    {
+        if (HasKeyStripes)
+            CommitPolicyChange(entry, false);
+        else
+            ScheduleDeadlineLocked(entry);
+    }
+
+    // With key stripes the policy owner follows the recorded change instead.
+    private void ScheduleDeadlineLocked(Entry entry)
+    {
+        if (_expirationWheel is null || HasKeyStripes)
+            return;
+        ulong now = GetExpirationNowLocked();
+        AdvanceExpirationLocked(now);
+        ScheduleExpirationNodeLocked(entry, now);
     }
 
     private static TimeSpan GetTimerDelay(TimerWheel<Entry> wheel)
@@ -589,11 +632,10 @@ internal sealed partial class CacheEngine<TKey, TValue>
 
         // The provider reference is readonly; its thread-safe clock/timer API is used in both lock contexts.
         // ReSharper disable once InconsistentlySynchronizedField
+        _expirationTimestamp = _timeProvider.GetTimestamp();
         TimeSpan elapsed = _timeProvider.GetElapsedTime(
             _expirationOriginTimestamp,
-            // The provider reference is readonly; its thread-safe clock/timer API is used in both lock contexts.
-            // ReSharper disable once InconsistentlySynchronizedField
-            _timeProvider.GetTimestamp()
+            _expirationTimestamp
         );
         if (elapsed <= TimeSpan.Zero)
         {
@@ -649,7 +691,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
             collected =
                 (_weakKeys && !entry.TryGetKey(out _))
                 || (_weakValues && !entry.TryGetValue(out _));
-            remaining = collected ? TimeSpan.Zero : GetEntryExpirationDuration(entry, now);
+            remaining = collected ? TimeSpan.Zero : GetEntryExpirationDuration(entry);
         }
 
         if (collected)
@@ -702,8 +744,14 @@ internal sealed partial class CacheEngine<TKey, TValue>
 
     private void RetireExpirationNodeLocked(Entry entry)
     {
+        // The wheel belongs to the policy owner. A key owner has recorded, or
+        // is about to record, the change that brings it here.
         TimerWheel<Entry>? wheel = _expirationWheel;
-        if (wheel is null || entry is not TimedEntry { TimerNode: { } node } timed)
+        if (
+            wheel is null
+            || (HasKeyStripes && !Monitor.IsEntered(_gate))
+            || entry is not TimedEntry { TimerNode: { } node } timed
+        )
         {
             return;
         }
@@ -731,7 +779,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
         _expirationWheel = new TimerWheel<Entry>(now);
     }
 
-    private void AssertExpirationInvariantsLocked()
+    private void AssertExpirationInvariantsLocked(bool quiescent)
     {
         _expirationWheel?.AssertInvariants();
         int scheduled = 0;
@@ -755,15 +803,15 @@ internal sealed partial class CacheEngine<TKey, TValue>
             }
         }
 
-        if (scheduled != (_expirationWheel?.Count ?? 0))
+        if (quiescent && scheduled != (_expirationWheel?.Count ?? 0))
         {
             throw new InvalidOperationException("Entry and timer wheel membership differ.");
         }
     }
 
-    private TimeSpan GetEntryExpirationDuration(Entry entry, ulong normalizedNow)
+    private TimeSpan GetEntryExpirationDuration(Entry entry)
     {
-        long timestamp = _timeProvider.GetTimestamp();
+        long timestamp = _expirationTimestamp;
         TimeSpan minimum = TimeSpan.MaxValue;
         long writeTicks = Volatile.Read(ref _expireAfterWriteTicks);
         if (writeTicks >= 0)
@@ -788,7 +836,6 @@ internal sealed partial class CacheEngine<TKey, TValue>
             minimum = variable < minimum ? variable : minimum;
         }
 
-        _ = normalizedNow;
         return minimum;
     }
 

@@ -73,7 +73,7 @@ public sealed class PolicyTests
         IReadOnlyList<PolicyNode<int>> evicted = policy.Add(node);
         evicted.Should().ContainSingle().Which.Should().BeSameAs(node);
         node.IsAlive.Should().BeFalse();
-        node.Queue.Should().Be(PolicyQueue.None);
+        node.Queue.Should().Be(PolicyQueue.Retired);
         policy.WeightedSize.Should().Be(0);
         policy.ResidentCount.Should().Be(0);
     }
@@ -355,6 +355,39 @@ public sealed class PolicyTests
     }
 
     [Test]
+    public void CandidatesLeftByAShrinkingWindowKeepMaintenanceDueUntilDirectAdmissionResumes()
+    {
+        const int capacity = 1024;
+        const int budget = 16;
+        var policy = new WindowTinyLfuPolicy<int>(
+            capacity,
+            seed: 59,
+            maximumCount: capacity,
+            unitWeight: true
+        );
+        var nodes = AddNodes(policy, capacity);
+        long sample = policy.SketchSampleSize;
+        for (long i = policy.MissesInSample; i < sample; i++)
+            policy.RecordAccess(nodes[^1]);
+        policy.Maintain();
+        for (long i = 0; i < sample; i++)
+            policy.RecordMiss(Hash((int)i));
+
+        // Spend every pass on the transfer, so none of it clears candidates.
+        do policy.Maintain(budget);
+        while (policy.Adjustment != 0);
+        policy.CanAdmitUnit.Should().BeFalse();
+        policy.MaintenanceDue.Should().BeTrue();
+
+        for (int pass = 0; pass < capacity / budget && policy.MaintenanceDue; pass++)
+            policy.Maintain(budget);
+        policy.MaintenanceDue.Should().BeFalse();
+        policy.CanAdmitUnit.Should().BeTrue();
+        policy.ResidentCount.Should().Be(capacity);
+        policy.AssertInvariants();
+    }
+
+    [Test]
     public void AdaptiveWindowGrowsThenShrinksAcrossSamples()
     {
         WindowTinyLfuPolicy<int> policy = new(256, seed: 59);
@@ -536,15 +569,11 @@ public sealed class PolicyTests
             }
             else
             {
-                node.Queue.Should().Be(PolicyQueue.None);
+                node.Queue.Should().Be(PolicyQueue.Retired);
                 node.Previous.Should().BeNull();
                 node.Next.Should().BeNull();
                 node.PositivePrevious.Should().BeNull();
                 node.PositiveNext.Should().BeNull();
-                node.SelectionPrevious.Should().BeNull();
-                node.SelectionNext.Should().BeNull();
-                node.EligiblePositivePrevious.Should().BeNull();
-                node.EligiblePositiveNext.Should().BeNull();
             }
         }
 
@@ -560,10 +589,6 @@ public sealed class PolicyTests
         node.Next?.Previous.Should().BeSameAs(node);
         node.PositivePrevious?.PositiveNext.Should().BeSameAs(node);
         node.PositiveNext?.PositivePrevious.Should().BeSameAs(node);
-        node.SelectionPrevious?.SelectionNext.Should().BeSameAs(node);
-        node.SelectionNext?.SelectionPrevious.Should().BeSameAs(node);
-        node.EligiblePositivePrevious?.EligiblePositiveNext.Should().BeSameAs(node);
-        node.EligiblePositiveNext?.EligiblePositivePrevious.Should().BeSameAs(node);
     }
 
     private static List<PolicyNode<int>> AddNodes(WindowTinyLfuPolicy<int> policy, int count)

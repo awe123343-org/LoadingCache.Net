@@ -4,7 +4,7 @@ The four cache personalities share one engine and policy implementation. This do
 
 ## Migration from published 0.1.0 packages
 
-The old non-generic factory and options are gone. For 0.5 use a typed
+The old non-generic factory and options are gone. Since 0.5 use a typed
 capacity factory, resolve the resulting cache through its interface and
 rebuild consumers. The [migration guide](migration-0.5.md) also covers
 the changes since 0.2, including task publication and batch invalidation.
@@ -68,7 +68,7 @@ Caller tokens cancel only that caller's wait, using a detached waiting scope suc
 
 Success publication and failure removal check disposed state, epoch, exact entry and flight ownership in the same critical section. Internal identity is reference identity, not value equality. `Put`, `Invalidate` or `Clear` may occur between publication and promise completion.
 
-A logical loader chain detects `K → K` and `K → J → K` using the cache comparer and fails before self-waiting. `K → J` is legal; scope is restored in `finally`. A ready hit need not wait and is not rejected merely for sharing an ambient key. `AsyncLocal` is not a general cross-task cycle detector. Background scheduling avoids retaining request `ExecutionContext`; `ConfigureAwait(false)` alone does not suppress it.
+A logical loader chain detects `K → K` and `K → J → K` using the cache comparer and fails before self-waiting. `K → J` is legal; scope is restored in `finally`. A ready hit need not wait and is not rejected merely for sharing an ambient key. All loaders carry the chain across threads with `AsyncLocal`, so a synchronous loader that waits for its own key through `Task.Run` also fails. Work queued without an `ExecutionContext` is not covered. This is not a general cross-task cycle detector. Background scheduling avoids retaining request `ExecutionContext`; `ConfigureAwait(false)` alone does not suppress it.
 
 A true bulk loader has all its owned keys in the logical chain. Nested loads may request unrelated keys, including keys that were already resident or owned by another flight in the outer request. A captured context continues to recognise equivalent sibling keys if the original group’s index has been collected.
 
@@ -148,6 +148,8 @@ Extra prefetched keys are admitted only while the original epoch is valid, the k
 Weighers run outside locks before explicit mutations commit. A `Put`
 overlapping `Clear` can commit into the new epoch. A clear does not rerun
 the weigher. A throwing or invalid weigher leaves the mapping intact.
+A weigher or `ExpireAfterCreate` must not load the key it is called for.
+That waits for its own load, and recursion detection does not cover it.
 Variable expiry depends on the observed value and deadline. A conflicting
 put or refresh runs the callback again against the current snapshot.
 After 32 conflicts it fails with `InvalidOperationException`. A refresh
@@ -191,7 +193,7 @@ Runtime fixed-duration changes affect later freshness checks without rewriting o
 
 Weak keys require reference types and use identity, not value equality. Stored hashes and dead-wrapper identity remain stable after collection. Ready entries/policy/timer metadata must not strongly root the key; active loaders may retain it. Values referring to keys follow ordinary CLR reachability: this is not an ephemeron guarantee. Weak values require reference types and synchronous personalities; async tasks retain results, so async weak-value combinations fail at build time. Collected reads miss and deferred cleanup removes only the observed version. JVM soft values are intentionally unsupported.
 
-A resident value version generates at most one removal event. Causes distinguish explicit removal, replacement, expiry, size, weight, collection, clear and memory pressure. Eviction listeners receive automatic causes (expiry, collection, size, weight, memory pressure), not explicit/replaced/cleared events. They run reliably outside all cache locks before the owning synchronous step or normal successful load completion returns. They may delay that operation; shutdown does not wait for another operation's slow callback. This differs from Caffeine's callback lock/visibility boundary.
+A resident value version generates at most one removal event. Causes distinguish explicit removal, replacement, expiry, size, weight, collection, clear and memory pressure. Eviction listeners receive automatic causes (expiry, collection, size, weight, memory pressure), not explicit/replaced/cleared events. They run reliably outside all cache locks, on the thread whose maintenance pass evicted the entry and before that operation returns. It need not be the operation that inserted the new entry. That thread's `ExecutionContext` flows to the listener, so waiting for a load that it runs under raises the recursion error instead of deadlocking. A listener of an asynchronous cache must not block on a task from `TryGetTask` for the key whose load is running it: that task completes after the listener returns. `GetAsync` is safe there. Slow callbacks delay it; shutdown does not wait for another operation's slow callback. Caffeine chooses the thread the same way but runs the callback under its eviction lock.
 
 Removal listeners use bounded asynchronous capture and dispatch. They may drop events under pressure, on scheduler rejection or during shutdown. Neither listener owns value disposal. Read `NotificationStatistics` after disposal to inspect shutdown drops. This snapshot does not reopen admission or wait for callbacks.
 

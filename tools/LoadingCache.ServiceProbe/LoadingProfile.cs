@@ -334,6 +334,9 @@ internal sealed class LoadingState : IAsyncDisposable
                     await _failureRelease.Task.ConfigureAwait(false);
                 sample.ServiceStart = Stopwatch.GetTimestamp();
                 await Task.Delay(20, CancellationToken.None).ConfigureAwait(false);
+                // On Linux the coarse timer clock can fire over a millisecond early.
+                while (Stopwatch.GetElapsedTime(sample.ServiceStart).TotalMilliseconds < 20)
+                    await Task.Delay(1, CancellationToken.None).ConfigureAwait(false);
                 if (_fault == "backend-error" && key == 10000)
                     throw new InvalidOperationException("Injected backend failure.");
             }

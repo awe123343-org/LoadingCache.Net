@@ -163,7 +163,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
     {
         ThrowIfDisposed();
         uint hash = _entries.Hash(key);
-        using (EnterKey(hash))
+        using (EnterKey(hash, 1))
         {
             ThrowIfDisposedLocked();
             if (!_entries.TryGetValue(key, hash, out Entry? entry))

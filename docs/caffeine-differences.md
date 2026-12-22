@@ -1,12 +1,12 @@
 # Differences from Caffeine
 
 This contract comparison uses Caffeine v3.2.4 as the design reference.
-The benchmarks identify each measured peer separately. Version 0.5.0
+The benchmarks identify each measured peer separately. Version 0.6.0
 remains experimental, the API can change and there is no support SLA.
 The [feature matrix](feature-matrix.md) tracks implementation and
 qualification separately.
 
-Use the [0.5 API](migration-0.5.md) when porting a caller. Both typed builder
+Use the [current API](migration-0.5.md) when porting a caller. Both typed builder
 factories require an explicit capacity. The four population contracts expose
 a common ready-value interface. Task publication and batch invalidation
 have distinct method names even when a task or sequence is itself a valid
@@ -20,7 +20,7 @@ value or key.
 | Isolated admission    | At capacity, the writer may replay a short read batch before selecting a victim. A full 256-read pass, a sample transition or older work leaves the admission with the reliable queue.                                                                                                                                                                                       |
 | Idle maintenance      | Default-scheduler, built-in count-bounded/no-expiry caches without listeners may defer small idle write tails below `max(1,B/4)`. Pressure, threshold, active-owner and cleanup/forced boundaries or a non-sliding 1 ms target backstop drive progress. Other configurations signal immediately; the target is not an SLA. [ADR0013](adr/0013-bounded-write-maintenance.md). |
 | Soft values           | No CLR equivalent to JVM SoftReference. Separately named opt-in GC-pressure trimming may sacrifice hit rate; observations can be stale and do not guarantee OOM prevention.                                                                                                                                                                                                  |
-| Listeners             | Synchronous eviction outside locks before the owning step completes; bounded async removal may drop. Lock/visibility timing differs from Caffeine, and slow eviction callbacks delay their operation.                                                                                                                                                                        |
+| Listeners             | Synchronous eviction on the thread that evicts, as in Caffeine, but outside locks; bounded async removal may drop. Slow eviction callbacks delay the operation they run in.                                                                                                                                                                                                  |
 | Bulk/prefetch         | Neither is a multi-key transaction. Extras are absent-only and protected from newer same-key mutation. A 1,024-key active journal rotates on overflow, suppressing old extras but allowing new groups. Caffeine extras may overwrite concurrent mappings.                                                                                                                    |
 | Cancellation/shutdown | Caller tokens cancel only their wait, even if all waiters leave. Timeout/clear/invalidation retain non-cooperative-work reservations. Shutdown cannot force user code to stop.                                                                                                                                                                                               |
 | Mutable map           | .NET-style outside-lock retryable factories and exact-version atomic commits. Callback invocation count is not Caffeine compute parity. Pending async values can be replaced without blocking reads.                                                                                                                                                                         |

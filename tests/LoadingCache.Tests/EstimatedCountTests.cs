@@ -65,6 +65,7 @@ public sealed class EstimatedCountTests
             new CacheEngineOptions<int, int>
             {
                 MaximumSize = 8,
+                SupportsBulkLoading = true,
                 MaximumBulkKeys = 4,
                 MaxPendingLoadKeys = 4,
             }

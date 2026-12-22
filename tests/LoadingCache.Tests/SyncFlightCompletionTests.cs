@@ -134,14 +134,36 @@ public sealed class SyncFlightCompletionTests
     }
 
     [Test]
-    public async Task SynchronousLoaderReentrancyFlowsThroughTaskRun()
+    [Arguments(false, false)]
+    [Arguments(false, true)]
+    [Arguments(true, false)]
+    [Arguments(true, true)]
+    public async Task ASynchronousLoaderCannotWaitForItselfFromAnotherThread(
+        bool indirect,
+        bool dedicatedThread
+    )
     {
         ILoadingCache<int, string> cache = null!;
         cache = CacheBuilder
             .Create<int, string>(4)
-            // Keep the self-reference: invocation follows assignment and must re-enter this same cache to test inherited load-chain detection.
-            // ReSharper disable once AccessToModifiedClosure
-            .BuildLoading(key => Task.Run(() => cache.Get(key)).GetAwaiter().GetResult());
+            .BuildLoading(key =>
+            {
+                // Key 1 loads itself, or key 2 which then loads key 1.
+                int next = indirect && key == 1 ? 2 : 1;
+                return Task
+                    .Factory.StartNew(
+                        // The loader first runs after this assignment.
+                        // ReSharper disable once AccessToModifiedClosure
+                        () => cache.Get(next),
+                        CancellationToken.None,
+                        dedicatedThread
+                            ? TaskCreationOptions.LongRunning
+                            : TaskCreationOptions.None,
+                        TaskScheduler.Default
+                    )
+                    .GetAwaiter()
+                    .GetResult();
+            });
         using (cache)
         {
             Task<string> load = Task.Factory.StartNew(
@@ -154,6 +176,72 @@ public sealed class SyncFlightCompletionTests
                 .Awaiting(() => load.WaitAsync(Watchdog))
                 .Should()
                 .ThrowExactlyAsync<LoadingCacheReentrancyException>();
+        }
+    }
+
+    [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task ASynchronousLoaderLeavesTheCallersContextAsItWouldInAPlainCall(
+        bool suppressed
+    )
+    {
+        var ambient = new AsyncLocal<int>();
+        await using var engine = new CacheEngine<int, string>(
+            new CacheEngineOptions<int, string> { MaximumSize = 4 }
+        );
+        // ReSharper disable once AccessToDisposedClosure
+        await Task.Run(() =>
+        {
+            ambient.Value = 1;
+            using (suppressed ? ExecutionContext.SuppressFlow() : default(IDisposable))
+            {
+                engine.GetOrAdd(1, static _ => "plain");
+                ambient.Value.Should().Be(1);
+                engine.GetOrAdd(2, _ =>
+                {
+                    ambient.Value = 2;
+                    return "changed";
+                });
+                ambient.Value.Should().Be(2);
+                LoadChainContext.Current.Should().BeNull();
+                ExecutionContext.IsFlowSuppressed().Should().Be(suppressed);
+            }
+        });
+    }
+
+    [Test]
+    public async Task ASynchronousLoaderPassesItsChainToTheAsyncLoadsItStarts()
+    {
+        await using var engine = new CacheEngine<int, string>(
+            new CacheEngineOptions<int, string> { MaximumSize = 4, MaxConcurrentLoads = 4 }
+        );
+        Task<string> load = Task.Factory.StartNew(
+            // Keep this capture: the load is awaited before the engine is disposed.
+            // ReSharper disable AccessToDisposedClosure
+            () =>
+                engine.GetOrAdd(1, _ =>
+                    engine.GetAsync(2, LoadOuterKey).AsTask().GetAwaiter().GetResult()
+                ),
+            // ReSharper restore AccessToDisposedClosure
+            CancellationToken.None,
+            TaskCreationOptions.LongRunning,
+            TaskScheduler.Default
+        );
+
+        await FluentActions
+            .Awaiting(() => load.WaitAsync(Watchdog))
+            .Should()
+            .ThrowExactlyAsync<LoadingCacheReentrancyException>();
+        engine.EstimatedCount.Should().Be(0);
+        return;
+
+        async Task<string> LoadOuterKey(int key, CancellationToken token)
+        {
+            await Task.Yield();
+            // Keep this capture: the outer load awaits this loader.
+            // ReSharper disable once AccessToDisposedClosure
+            return await engine.GetAsync(1, static (_, _) => Task.FromResult("inner"), token);
         }
     }
 }

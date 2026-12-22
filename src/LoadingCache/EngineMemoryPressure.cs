@@ -228,6 +228,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
         int maximumTrimCount
     )
     {
+        using SynchronousEvictionScope evictionScope = BeginSynchronousEvictionScope();
         using (EnterExclusive())
         {
             if (_disposed != 0)

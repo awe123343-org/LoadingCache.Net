@@ -629,18 +629,11 @@ internal sealed partial class CacheEngine<TKey, TValue>
     private TValue InvokeSyncBulk(BulkSyncFlight flight)
     {
         BulkGroup group = flight.Group;
-        var parent = EnterBulkLoadChain(group);
-        try
-        {
-            RecordCounter(CacheCounterKind.BulkLoads);
-            var values = flight.Loader(group.LoaderKeys)
-                ?? throw new InvalidOperationException("The bulk loading delegate returned null.");
-            return PrepareBulkResult(group, values, _bulkInputKeyLimit, _weigher, _expiry);
-        }
-        finally
-        {
-            LoadChainContext.Current = parent;
-        }
+        using var scope = LoadChainContext.Enter(CreateBulkLoadChainNode(group));
+        RecordCounter(CacheCounterKind.BulkLoads);
+        var values = flight.Loader(group.LoaderKeys)
+            ?? throw new InvalidOperationException("The bulk loading delegate returned null.");
+        return PrepareBulkResult(group, values, _bulkInputKeyLimit, _weigher, _expiry);
     }
 
     private Task<TValue> InvokeAsyncBulk(
@@ -648,22 +641,9 @@ internal sealed partial class CacheEngine<TKey, TValue>
         CancellationToken cancellationToken
     )
     {
-        var parent = EnterBulkLoadChain(flight.Group);
-        try
-        {
-            RecordCounter(CacheCounterKind.BulkLoads);
-            return ExecuteAsyncBulk(
-                flight,
-                _bulkInputKeyLimit,
-                _weigher,
-                _expiry,
-                cancellationToken
-            );
-        }
-        finally
-        {
-            LoadChainContext.Current = parent;
-        }
+        using var scope = LoadChainContext.Enter(CreateBulkLoadChainNode(flight.Group));
+        RecordCounter(CacheCounterKind.BulkLoads);
+        return ExecuteAsyncBulk(flight, _bulkInputKeyLimit, _weigher, _expiry, cancellationToken);
     }
 
     // The backend may never finish. Carry only the validation inputs across
@@ -682,7 +662,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
         return PrepareBulkResult(flight.Group, values, limit, weigher, expiry);
     }
 
-    private LoadChainContext.Node? EnterBulkLoadChain(BulkGroup group)
+    private LoadChainContext.BulkNode<TKey> CreateBulkLoadChainNode(BulkGroup group)
     {
         var parent = LoadChainContext.Current;
         // A helper can start this flight from a different logical parent.
@@ -693,13 +673,12 @@ internal sealed partial class CacheEngine<TKey, TValue>
                     throw new LoadingCacheReentrancyException(
                         "A loading delegate attempted to start an equivalent key in its own logical load chain."
                     );
-        LoadChainContext.Current = new LoadChainContext.BulkNode<TKey>(
+        return new LoadChainContext.BulkNode<TKey>(
             LoadChainIdentity,
             group.OwnedKeys,
             group.Positions,
             parent
         );
-        return parent;
     }
 
     private static TValue PrepareBulkResult(

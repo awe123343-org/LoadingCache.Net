@@ -9,6 +9,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
 {
     private MaintenanceBackstop? _writeMaintenanceBackstop;
     private MaintenanceBackstop? _readMaintenanceBackstop;
+    private int _previousImmediateWriter;
 
     private void FlushPolicyChanges()
     {
@@ -27,10 +28,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
             ThrowIfDisposedLocked();
             FlushPolicyChanges();
             CleanUpCollectedReferencesLocked();
-            if (_expirationWheel is not null)
-            {
-                AdvanceExpirationLocked(GetExpirationNowLocked());
-            }
+            AdvanceExpirationLocked();
 
             _policy.RequestReadDrain();
         }
@@ -93,6 +91,33 @@ internal sealed partial class CacheEngine<TKey, TValue>
                 }
             }
         }
+        else if (
+            _assistImmediateWrites
+            && !_policy.WriteMaintenanceRequested
+            && IsRepeatedWriter()
+            && Monitor.TryEnter(_gate)
+        )
+        {
+            // A worker would need the gate that this writer has just released
+            // and its next write wants, so run the first pass here. Several
+            // writers leave their batch to one worker.
+            bool remaining;
+            try
+            {
+                remaining = _disposed == 0 && _policy.HasPendingWrites && _policy.CleanUp();
+            }
+            finally
+            {
+                Monitor.Exit(_gate);
+            }
+            if (
+                remaining
+                && _maintenanceCoordinator.Request() == MaintenanceRequestResult.ScheduleRejected
+            )
+            {
+                DrainRejectedPolicyWrites();
+            }
+        }
         else if (!force && _policy.ShouldDeferWriteMaintenance && _maintenanceCoordinator.IsIdle)
         {
             DeferPolicyWriteMaintenance();
@@ -104,6 +129,16 @@ internal sealed partial class CacheEngine<TKey, TValue>
         {
             DrainRejectedPolicyWrites();
         }
+    }
+
+    // A racy batching hint. It conveys no right to publish or retire an entry.
+    private bool IsRepeatedWriter()
+    {
+        int writer = Environment.CurrentManagedThreadId;
+        if (_previousImmediateWriter == writer)
+            return true;
+        _previousImmediateWriter = writer;
+        return false;
     }
 
     private void DrainRejectedPolicyWrites()
@@ -167,7 +202,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
         if (backstop is null)
         {
             var clock = (reads ? _testHooks?.ReadPacingClock : _testHooks?.WritePacingClock)
-                ?? _timeProvider;
+                ?? TimeProvider.System;
             var created = new MaintenanceBackstop(this, clock, reads);
             backstop = Interlocked.CompareExchange(ref slot, created, null) ?? created;
         }
@@ -273,6 +308,8 @@ internal sealed partial class CacheEngine<TKey, TValue>
                 return;
             if (!reads && cache.HasKeyStripes)
             {
+                using SynchronousEvictionScope evictionScope =
+                    cache.BeginSynchronousEvictionScope();
                 // Keep the deadline claimed while waiting behind a busy
                 // policy owner. Disarm before acquiring any published tail.
                 lock (cache._gate)

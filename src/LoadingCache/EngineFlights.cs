@@ -55,11 +55,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
         active.Add(flight);
     }
 
-    private void InvokeInstallationHook(
-        Flight? flight,
-        Action afterInstall,
-        Entry? installed = null
-    )
+    private void InvokeInstallationHook(Flight flight, Action afterInstall)
     {
         try
         {
@@ -69,12 +65,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
         {
             // Only an unstarted reservation belongs to the installer. A
             // helper may already be running a backend that still needs it.
-            if (installed is not null)
-            {
-                using (EnterKey(installed.Hash))
-                    flight = ShareInstallationLocked(installed);
-            }
-            RejectUnstartedFlight(flight!, exception);
+            RejectUnstartedFlight(flight, exception);
         }
     }
 
@@ -187,34 +178,18 @@ internal sealed partial class CacheEngine<TKey, TValue>
         CancellationToken cancellationToken
     )
     {
-        var parent = EnterLoadChain(key);
-        try
-        {
-            return factory(key, cancellationToken)
-                ?? throw new InvalidOperationException(
-                    "The loading delegate returned a null Task."
-                );
-        }
-        finally
-        {
-            LoadChainContext.Current = parent;
-        }
+        using var scope = LoadChainContext.Enter(CreateLoadChainNode(key));
+        return factory(key, cancellationToken)
+            ?? throw new InvalidOperationException("The loading delegate returned a null Task.");
     }
 
     private TValue InvokeSyncFactory(Func<TKey, TValue> factory, TKey key)
     {
-        var parent = EnterLoadChain(key);
-        try
-        {
-            return factory(key);
-        }
-        finally
-        {
-            LoadChainContext.Current = parent;
-        }
+        using var scope = LoadChainContext.Enter(CreateLoadChainNode(key));
+        return factory(key);
     }
 
-    private LoadChainContext.Node? EnterLoadChain(TKey key)
+    private LoadChainContext.SingleNode<TKey> CreateLoadChainNode(TKey key)
     {
         var parent = LoadChainContext.Current;
         if (parent is not null && LoadChainContext.Contains(this, key, parent))
@@ -224,12 +199,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
             );
         }
 
-        LoadChainContext.Current = new LoadChainContext.SingleNode<TKey>(
-            LoadChainIdentity,
-            key,
-            parent
-        );
-        return parent;
+        return new LoadChainContext.SingleNode<TKey>(LoadChainIdentity, key, parent);
     }
 
     private void ScheduleObservation(AsyncFlight flight, Task<TValue> load)
@@ -308,7 +278,13 @@ internal sealed partial class CacheEngine<TKey, TValue>
         }
     }
 
-    private void CompleteSuccess(Flight flight, TValue value)
+    // A private load that gained waiters has already run the user's weigher and
+    // expiry callback. They run once per loaded value, so take those results.
+    private void CompleteSuccess(
+        Flight flight,
+        TValue value,
+        (long Weight, TimeSpan Duration)? prepared = null
+    )
     {
         if (flight.IsRefresh)
         {
@@ -331,8 +307,8 @@ internal sealed partial class CacheEngine<TKey, TValue>
                 return;
             }
 
-            long weight = ComputeWeight(flight.Key, value);
-            TimeSpan variableDuration = ComputeCreateDuration(flight.Key, value);
+            var (weight, variableDuration) = prepared
+                ?? (ComputeWeight(flight.Key, value), ComputeCreateDuration(flight.Key, value));
 
             using (EnterPublication(flight.RegistryHash, out forceWriteMaintenance))
             {
@@ -381,14 +357,14 @@ internal sealed partial class CacheEngine<TKey, TValue>
                         if (inline && _disposed == 0)
                         {
                             FinishExecutionLocked(flight);
+                            // Shutdown cannot finish while we own the key.
+                            TryRetireFlightLocked(flight, completing: true);
                             flight.SetResult(value);
                             // Ready task readers acquire entry.Sync when no
                             // completed task is visible. Transfer any mirror
                             // observed by a pending reader before releasing it.
                             if (!_weakValues && flight is AsyncFlight)
                                 entry.SharedTask = flight.ExistingTask;
-                            // Shutdown cannot finish while we own the key.
-                            TryRetireFlightLocked(flight);
                             delivered = true;
                         }
                     }
@@ -570,11 +546,11 @@ internal sealed partial class CacheEngine<TKey, TValue>
         {
             if (_loadTimeoutTicks < 0)
                 FinishExecutionLocked(flight);
+            disposeSource = TryRetireFlightLocked(flight, completing: true);
             if (error is null)
                 flight.SetResult(value);
             else
                 flight.SetError(error, canceled && flight is AsyncFlight);
-            disposeSource = TryRetireFlightLocked(flight);
         }
         if (disposeSource)
             _shutdownCts.Dispose();
@@ -651,13 +627,15 @@ internal sealed partial class CacheEngine<TKey, TValue>
 
     // The caller owns the flight registry. All potentially blocking cleanup
     // has already completed; no group completion gate or user callback is entered.
-    private bool TryRetireFlightLocked(Flight flight)
+    // A completing caller returns the permit first: its waiters may start a
+    // load of another key, which does not wait for this key's owner.
+    private bool TryRetireFlightLocked(Flight flight, bool completing = false)
     {
         if (
             flight.IsRetired
             || !flight.UnderlyingCompleted
             || flight.Deadline is { CleanupCompleted: false }
-            || !flight.IsCompleted
+            || !(completing || flight.IsCompleted)
         )
         {
             return false;

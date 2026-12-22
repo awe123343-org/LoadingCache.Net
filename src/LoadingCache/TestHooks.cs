@@ -15,6 +15,11 @@ internal sealed class LoadingCacheTestHooks
 
     // Observe pressure after releasing the key lock, before waiting.
     internal Action? OnWriteStripeFull { get; init; }
+    internal Action? BetweenPolicyStateReads { get; init; }
+
+    // The key owner is about to commit a policy change, or has queued it.
+    internal Action? BeforePolicyChange { get; init; }
+    internal Action? AfterPolicyChangeRecorded { get; init; }
     internal Action? BeforeWriteDeadlineDrain { get; init; }
     internal Action<object>? BeforeVictimRetirement { get; init; }
     internal int InitialWriteCursor { get; init; }

@@ -369,15 +369,19 @@ internal sealed class TimerWheel<T>
                 continue;
             }
 
-            ulong count = Math.Min((ulong)TimerWheelMetadata.BucketCounts[level], tickDelta + 1);
-
-            for (ulong offset = 0; offset < count; offset++)
-            {
-                int index = (int)(
-                    (previousTick + offset) & (ulong)(TimerWheelMetadata.BucketCounts[level] - 1)
-                );
-                Enqueue(level, index);
-            }
+            // Visit only occupied buckets, still in elapsed order. An empty one
+            // has nothing to expire or cascade.
+            int width = TimerWheelMetadata.BucketCounts[level];
+            ulong count = Math.Min((ulong)width, tickDelta + 1);
+            int first = (int)(previousTick & (ulong)(width - 1));
+            ulong occupied = _levels[level].Occupied;
+            ulong elapsed = occupied >> first;
+            if (first != 0)
+                elapsed |= occupied << (width - first);
+            if (count < 64)
+                elapsed &= (1UL << (int)count) - 1;
+            for (; elapsed != 0; elapsed &= elapsed - 1)
+                Enqueue(level, (first + BitOperations.TrailingZeroCount(elapsed)) & (width - 1));
         }
     }
 

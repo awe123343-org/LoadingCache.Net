@@ -217,6 +217,52 @@ public sealed class ConcurrentMutationTests
     }
 
     [Test]
+    public async Task ABatchRetiresItsOtherVictimsWhenOneWasReplacedAfterSelection()
+    {
+        var gates = new Gates();
+        using var cache = Create(gates, maximum: 1);
+        await BufferWrites(cache, gates);
+        // One owner gets several victims in one batch.
+        cache.Put(2, 2);
+        cache.CleanUp();
+        cache.Put(18, 18);
+        cache.Put(34, 34);
+        cache.Put(50, 50);
+        await using var held = new BlockingTestHook(Watchdog);
+        int key = 0;
+        gates.Selected = selected =>
+        {
+            key = selected;
+            held.Invoke();
+        };
+        Task draining = Start(cache.CleanUp);
+        try
+        {
+            await held.Entered.WaitAsync(Watchdog);
+            // Victims stay readable until their key owner retires them.
+            cache.EstimatedCount.Should().Be(4);
+            await Start(() =>
+                {
+                    cache.Invalidate(key).Should().BeTrue();
+                    cache.Put(key, 99);
+                })
+                .WaitAsync(Watchdog);
+        }
+        finally
+        {
+            held.Release();
+            await draining.WaitAsync(Watchdog);
+        }
+        held.TimedOut.Should().BeFalse();
+        // The replaced victim was removed by its caller. The other two were
+        // evicted. The replacement then competes in a batch of its own.
+        cache.GetStatistics().ExplicitRemovals.Should().Be(17);
+        Check(cache);
+        cache.EstimatedCount.Should().Be(1);
+        cache.GetStatistics().Evictions.Should().Be(3);
+    }
+
+    [Test]
     [Arguments(false)]
     [Arguments(true)]
     public async Task RevokedWorkStillOwnsItsPermitUntilTheOriginalBackendFinishes(bool clear)

@@ -13,7 +13,7 @@ Let N be the size bound or the resident-count limit for a weighted cache, W the 
 | Reads           | R ring references, lossy when full. Eligible mixed traffic can retain an extra 128 recently admitted entries. Freshness, mapping correctness and exact request statistics are independent.                      |
 | Writes          | B journal slots or B coordinated events plus one coordinated publisher. Full producers help.                                                                                                                    |
 | Refresh         | One flight per current generation; reserve before scheduling. Configured C/F bound accepted work; full admission skips automatic refresh but can reject explicit refresh.                                       |
-| Notifications   | Capture and dispatch each hold Q events: 2Q plus a constant number of handoff/active events. Values may be retained until delivery/drop.                                                                        |
+| Notifications   | Capture and dispatch each hold Q events: 2Q plus at most 64 in handoff and one active. Values may be retained until delivery/drop.                                                                              |
 | Policy          | Intrusive resident nodes and a capped sketch sized by entry estimates, not weight bytes or historical keys.                                                                                                     |
 | Expiration      | Constant wheel buckets and one link set per timed node; bounded pending work. One optional prompt timer per cache, no per-entry timer.                                                                          |
 | Statistics      | At most 64 × `CacheCounterKind.Count` long slots; fixed-size snapshot allocation on demand, no historical thread/key registry.                                                                                  |
@@ -21,7 +21,8 @@ Let N be the size bound or the resident-count limit for a weighted cache, W the 
 
 ## Publication overshoot
 
-[Independent writers](adr/0019-independent-key-writes.md) use 16 stable
+[Independent writers](adr/0019-independent-key-writes.md), including
+[timed, weighted and observed caches](adr/0020-latest-state-policy.md), use 16 stable
 key stripes. A stripe's journal is allocated on its first failed attempt
 at inline maintenance. With initial size N, the total budget B is the
 largest power of two at most N / 32, clamped to [256, 2048]. The budget
@@ -44,8 +45,7 @@ The [coordinated path](adr/0013-bounded-write-maintenance.md) shares
 one monitor across commit, the FIFO and cooperative drain. B defaults
 to 256 with at most one additional publisher between commit and enqueue.
 Eligible short tails below `max(1,B/4)` can defer a maintenance request.
-Capacity pressure, configured time or weight policy, listeners and
-injected scheduling can require an earlier handoff. Both paths have a
+Capacity pressure, timers and injected scheduling can require an earlier handoff. Both paths have a
 non-sliding 1 ms timer target, subject to clock resolution and scheduling.
 
 A single insertion into a full size cache can consume one batch of up to

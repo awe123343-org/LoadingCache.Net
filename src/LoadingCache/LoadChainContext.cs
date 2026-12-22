@@ -2,18 +2,36 @@ namespace LoadingCache;
 
 internal static class LoadChainContext
 {
-    private static readonly AsyncLocal<Node?> CurrentContext = new();
+    // A loader can wait for its own key from any thread that it starts work on.
+    private static readonly AsyncLocal<Node?> Flow = new();
 
-    internal static Node? Current
+    internal static Node? Current => Flow.Value;
+
+    internal static Scope Enter(Node node)
     {
-        get => CurrentContext.Value;
-        set => CurrentContext.Value = value;
+        var outer = ExecutionContext.Capture();
+        var parent = Flow.Value;
+        Flow.Value = node;
+        return new Scope(outer, ExecutionContext.Capture(), parent);
+    }
+
+    // Reinstating the outer context allocates nothing. If the loader changed the
+    // context, or flow is suppressed, clear only this value and keep the rest.
+    internal readonly struct Scope(ExecutionContext? outer, ExecutionContext? entered, Node? parent)
+        : IDisposable
+    {
+        public void Dispose()
+        {
+            if (outer is not null && ReferenceEquals(ExecutionContext.Capture(), entered))
+                ExecutionContext.Restore(outer);
+            else
+                Flow.Value = parent;
+        }
     }
 
     internal static bool Contains<TKey, TValue>(CacheEngine<TKey, TValue> owner, TKey key)
         where TKey : notnull
-        where TValue : notnull =>
-        CurrentContext.Value is { } parent && Contains(owner, key, parent);
+        where TValue : notnull => Current is { } parent && Contains(owner, key, parent);
 
     internal static bool Contains<TKey, TValue>(
         CacheEngine<TKey, TValue> owner,

@@ -1,6 +1,6 @@
 # Feature and combination matrix
 
-Version 0.5.0 is experimental. The API can change and there
+Version 0.6.0 is experimental. The API can change and there
 is no SLA. [Release readiness](release-readiness.md) records evidence for
 each source revision and the remaining gates.
 

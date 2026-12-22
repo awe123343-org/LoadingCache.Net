@@ -20,7 +20,7 @@ internal sealed class WindowTinyLfuPolicy<T>
     private const int AdmitHashDosThreshold = 6;
     private const int QueueTransferThreshold = 1_000;
 
-    private readonly long _ownerId = PolicyOwnerIds.Next();
+    private readonly uint _ownerId = PolicyOwnerIds.Next();
     private readonly PolicyDeque<T> _window;
     private readonly PolicyDeque<T> _probation;
     private readonly PolicyDeque<T> _protected;
@@ -31,7 +31,6 @@ internal sealed class WindowTinyLfuPolicy<T>
     private readonly int _jitterSeed;
     private Random? _jitter;
     private PolicyNode<T>? _candidateHead;
-    private PolicyNode<T>? _candidateTail;
     private int? _maximumCount;
     private long _hitsInSample;
     private long _windowHits;
@@ -219,8 +218,8 @@ internal sealed class WindowTinyLfuPolicy<T>
                 _window.MoveLast(node);
                 break;
             case PolicyQueue.Probation:
-                _probation.Remove(node);
                 ClearCandidate(node);
+                _probation.Remove(node);
                 _protected.AddLast(node);
                 int budget = QueueTransferThreshold;
                 DemoteProtectedToMaximum(ref budget);
@@ -301,8 +300,8 @@ internal sealed class WindowTinyLfuPolicy<T>
         }
 
         PolicyQueue queue = node.Queue;
-        RemoveFromQueue(node);
         ClearCandidate(node);
+        RemoveFromQueue(node);
         WeightedSize -= oldWeight;
         node.SetWeight(weight);
 
@@ -397,10 +396,15 @@ internal sealed class WindowTinyLfuPolicy<T>
         CanAdmitUnit
         && (!_adaptive || (Adjustment == 0 && _hitsInSample + MissesInSample + 1 < SampleLimit()));
 
-    internal bool AdaptationDue =>
-        _adaptive
-        && _sketch.IsInitialized
-        && (Adjustment != 0 || _hitsInSample + MissesInSample >= SampleLimit());
+    // A shrinking window can leave more candidates than one budget clears.
+    // Until they are gone every admission takes the general path.
+    internal bool MaintenanceDue =>
+        _candidateHead is not null
+        || (
+            _adaptive
+            && _sketch.IsInitialized
+            && (Adjustment != 0 || _hitsInSample + MissesInSample >= SampleLimit())
+        );
 
     internal bool CanAdmitUnit =>
         _unitWeight
@@ -859,57 +863,28 @@ internal sealed class WindowTinyLfuPolicy<T>
 
     private void AddProbationCandidate(PolicyNode<T> node)
     {
-        // A candidate joins probation ineligible. Link it into the eligible
-        // order only if it survives the admission comparison in this queue.
+        // A candidate joins the tail of probation ineligible for eviction
+        // until it is compared. Its place there also orders candidates.
         node.IsCandidate = true;
         _probation.AddLast(node);
-        node.SelectionPrevious = _candidateTail;
-        node.SelectionNext = null;
-        if (_candidateTail is null)
-        {
-            _candidateHead = node;
-        }
-        else
-        {
-            _candidateTail.SelectionNext = node;
-        }
-
-        _candidateTail = node;
+        _candidateHead ??= node;
+        _probation.Candidates++;
     }
 
+    // The caller still has the node linked, so its successors lead to the
+    // next candidate in arrival order.
     private void ClearCandidate(PolicyNode<T> node)
     {
         if (!node.IsCandidate)
-        {
             return;
-        }
-
-        PolicyNode<T>? previous = node.SelectionPrevious;
-        PolicyNode<T>? next = node.SelectionNext;
-        if (previous is null)
-        {
-            _candidateHead = next;
-        }
-        else
-        {
-            previous.SelectionNext = next;
-        }
-
-        if (next is null)
-        {
-            _candidateTail = previous;
-        }
-        else
-        {
-            next.SelectionPrevious = previous;
-        }
-
         node.IsCandidate = false;
-        node.SelectionPrevious = null;
-        node.SelectionNext = null;
-        if (node.Queue == PolicyQueue.Probation)
+        if (--_probation.Candidates == 0)
+            _candidateHead = null;
+        else if (ReferenceEquals(_candidateHead, node))
         {
-            _probation.MakeEligible(node);
+            do node = node.Next!;
+            while (!node.IsCandidate);
+            _candidateHead = node;
         }
     }
 
@@ -934,8 +909,8 @@ internal sealed class WindowTinyLfuPolicy<T>
 
     private void RetireNode(PolicyNode<T> node)
     {
-        RemoveFromQueue(node);
         ClearCandidate(node);
+        RemoveFromQueue(node);
         WeightedSize -= node.Weight;
         node.Retire();
     }
@@ -1084,8 +1059,8 @@ internal sealed class WindowTinyLfuPolicy<T>
 
             if (fromProbation)
             {
-                _probation.Remove(node);
                 ClearCandidate(node);
+                _probation.Remove(node);
             }
             else
             {
@@ -1151,17 +1126,17 @@ internal sealed class WindowTinyLfuPolicy<T>
     {
         private readonly PolicyQueue _queue;
 
-        // A size-bound cache has no zero-weight nodes. The primary order
-        // already indexes positive nodes. Only probation can hold candidates,
-        // so only its independent eligibility order needs separate links.
+        // A size-bound cache has no zero-weight nodes, so the primary order
+        // already indexes positive nodes. Candidates join the tail of probation
+        // in batches and are normally resolved before the next one. Victims are
+        // found by skipping them from the head.
         private readonly bool _unitWeight;
-        private readonly bool _needsEligibility;
+        internal int Candidates;
 
         internal PolicyDeque(PolicyQueue queue, bool unitWeight)
         {
             _queue = queue;
             _unitWeight = unitWeight;
-            _needsEligibility = !unitWeight || queue == PolicyQueue.Probation;
         }
 
         internal PolicyNode<TValue>? Head { get; private set; }
@@ -1176,14 +1151,6 @@ internal sealed class WindowTinyLfuPolicy<T>
 
         private PolicyNode<TValue>? PositiveTail { get; set; }
 
-        private PolicyNode<TValue>? EligibleHead { get; set; }
-
-        private PolicyNode<TValue>? EligibleTail { get; set; }
-
-        private PolicyNode<TValue>? EligiblePositiveHead { get; set; }
-
-        private PolicyNode<TValue>? EligiblePositiveTail { get; set; }
-
         internal void CopyOrdered(List<PolicyNode<TValue>> destination, int limit, bool newestFirst)
         {
             PolicyNode<TValue>? node = newestFirst ? Tail : Head;
@@ -1194,9 +1161,10 @@ internal sealed class WindowTinyLfuPolicy<T>
             }
         }
 
-        internal void AssertInvariants(long ownerId, HashSet<PolicyNode<TValue>> seen)
+        internal void AssertInvariants(uint ownerId, HashSet<PolicyNode<TValue>> seen)
         {
             int count = 0;
+            int candidates = 0;
             long weightedSize = 0;
             PolicyNode<TValue>? previous = null;
             for (PolicyNode<TValue>? node = Head; node is not null; node = node.Next)
@@ -1214,11 +1182,17 @@ internal sealed class WindowTinyLfuPolicy<T>
                 }
 
                 count++;
+                candidates += node.IsCandidate ? 1 : 0;
                 weightedSize = checked(weightedSize + node.Weight);
                 previous = node;
             }
 
-            if (!ReferenceEquals(Tail, previous) || count != Count || weightedSize != WeightedSize)
+            if (
+                !ReferenceEquals(Tail, previous)
+                || count != Count
+                || candidates != Candidates
+                || weightedSize != WeightedSize
+            )
             {
                 throw new InvalidOperationException("Policy deque accounting is inconsistent.");
             }
@@ -1246,27 +1220,8 @@ internal sealed class WindowTinyLfuPolicy<T>
             Tail = node;
             Count++;
             WeightedSize = checked(WeightedSize + node.Weight);
-            if (_unitWeight)
-            {
-                if (_needsEligibility && !node.IsCandidate)
-                    AddEligibleLast(node);
-                return;
-            }
-            if (node.Weight > 0)
-            {
-                AddPositiveLast(node);
-            }
-
-            if (node.IsCandidate)
-            {
-                return;
-            }
-
-            AddEligibleLast(node);
             if (!_unitWeight && node.Weight > 0)
-            {
-                AddEligiblePositiveLast(node);
-            }
+                AddPositiveLast(node);
         }
 
         internal void Remove(PolicyNode<TValue> node)
@@ -1294,15 +1249,6 @@ internal sealed class WindowTinyLfuPolicy<T>
             else
             {
                 next.Previous = previous;
-            }
-
-            if (_needsEligibility && !node.IsCandidate)
-            {
-                RemoveEligible(node);
-                if (!_unitWeight && node.Weight > 0)
-                {
-                    RemoveEligiblePositive(node);
-                }
             }
 
             if (!_unitWeight && node.Weight > 0)
@@ -1345,28 +1291,11 @@ internal sealed class WindowTinyLfuPolicy<T>
             node.Next = null;
             Tail!.Next = node;
             Tail = node;
-            if (!_needsEligibility)
-                return;
             if (!_unitWeight && node.Weight > 0)
             {
                 RemovePositive(node);
                 AddPositiveLast(node);
             }
-
-            if (node.IsCandidate)
-            {
-                return;
-            }
-
-            RemoveEligible(node);
-            AddEligibleLast(node);
-            if (_unitWeight || node.Weight == 0)
-            {
-                return;
-            }
-
-            RemoveEligiblePositive(node);
-            AddEligiblePositiveLast(node);
         }
 
         internal PolicyNode<TValue>? RemoveFirst()
@@ -1427,56 +1356,28 @@ internal sealed class WindowTinyLfuPolicy<T>
         {
             if (_unitWeight)
                 return FirstEligible(ref budget);
-            if (EligiblePositiveHead is null || budget <= 0)
-            {
+            if (Candidates == Count)
                 return null;
-            }
-
-            if (excluded is null || !excluded.Contains(EligiblePositiveHead))
+            for (var node = PositiveHead; node is not null && budget > 0; node = node.PositiveNext)
             {
-                return EligiblePositiveHead;
-            }
-
-            for (
-                PolicyNode<TValue>? node = EligiblePositiveHead.EligiblePositiveNext;
-                node is not null;
-                node = node.EligiblePositiveNext
-            )
-            {
-                if (!excluded.Contains(node))
-                {
+                if (!node.IsCandidate && excluded?.Contains(node) != true)
                     return node;
-                }
-
                 budget--;
-                if (budget <= 0)
-                {
-                    return null;
-                }
             }
-
             return null;
         }
 
         internal PolicyNode<TValue>? FirstEligible(ref int budget)
         {
-            if (budget <= 0)
+            if (Candidates == Count)
                 return null;
-            return _needsEligibility ? EligibleHead : Head;
-        }
-
-        internal void MakeEligible(PolicyNode<TValue> node)
-        {
-            if (node.IsCandidate || node.Queue != _queue)
+            for (var node = Head; node is not null && budget > 0; node = node.Next)
             {
-                return;
+                if (!node.IsCandidate)
+                    return node;
+                budget--;
             }
-
-            AddEligibleLast(node);
-            if (!_unitWeight && node.Weight > 0)
-            {
-                AddEligiblePositiveLast(node);
-            }
+            return null;
         }
 
         private void AddPositiveLast(PolicyNode<TValue> node)
@@ -1519,90 +1420,6 @@ internal sealed class WindowTinyLfuPolicy<T>
 
             node.PositivePrevious = null;
             node.PositiveNext = null;
-        }
-
-        private void AddEligibleLast(PolicyNode<TValue> node)
-        {
-            node.SelectionPrevious = EligibleTail;
-            node.SelectionNext = null;
-            if (EligibleTail is null)
-            {
-                EligibleHead = node;
-            }
-            else
-            {
-                EligibleTail.SelectionNext = node;
-            }
-
-            EligibleTail = node;
-        }
-
-        private void RemoveEligible(PolicyNode<TValue> node)
-        {
-            PolicyNode<TValue>? previous = node.SelectionPrevious;
-            PolicyNode<TValue>? next = node.SelectionNext;
-            if (previous is null)
-            {
-                EligibleHead = next;
-            }
-            else
-            {
-                previous.SelectionNext = next;
-            }
-
-            if (next is null)
-            {
-                EligibleTail = previous;
-            }
-            else
-            {
-                next.SelectionPrevious = previous;
-            }
-
-            node.SelectionPrevious = null;
-            node.SelectionNext = null;
-        }
-
-        private void AddEligiblePositiveLast(PolicyNode<TValue> node)
-        {
-            node.EligiblePositivePrevious = EligiblePositiveTail;
-            node.EligiblePositiveNext = null;
-            if (EligiblePositiveTail is null)
-            {
-                EligiblePositiveHead = node;
-            }
-            else
-            {
-                EligiblePositiveTail.EligiblePositiveNext = node;
-            }
-
-            EligiblePositiveTail = node;
-        }
-
-        private void RemoveEligiblePositive(PolicyNode<TValue> node)
-        {
-            PolicyNode<TValue>? previous = node.EligiblePositivePrevious;
-            PolicyNode<TValue>? next = node.EligiblePositiveNext;
-            if (previous is null)
-            {
-                EligiblePositiveHead = next;
-            }
-            else
-            {
-                previous.EligiblePositiveNext = next;
-            }
-
-            if (next is null)
-            {
-                EligiblePositiveTail = previous;
-            }
-            else
-            {
-                next.EligiblePositivePrevious = previous;
-            }
-
-            node.EligiblePositivePrevious = null;
-            node.EligiblePositiveNext = null;
         }
     }
 }

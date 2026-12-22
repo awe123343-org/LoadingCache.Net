@@ -19,6 +19,7 @@ public sealed class BulkSnapshotTests
         using var engine = new CacheEngine<string, string>(
             new CacheEngineOptions<string, string>
             {
+                SupportsBulkLoading = true,
                 MaximumSize = 16,
                 MaxPendingLoadKeys = 10,
                 MaximumBulkKeys = 10,
@@ -101,6 +102,7 @@ public sealed class BulkSnapshotTests
             using var engine = new CacheEngine<int, int>(
                 new CacheEngineOptions<int, int>
                 {
+                    SupportsBulkLoading = true,
                     MaximumSize = 8,
                     MaxPendingLoadKeys = 3,
                     MaximumBulkKeys = 3,
@@ -160,6 +162,7 @@ public sealed class BulkSnapshotTests
         using var engine = new CacheEngine<int, object>(
             new CacheEngineOptions<int, object>
             {
+                SupportsBulkLoading = true,
                 MaximumSize = 8,
                 MaximumBulkKeys = 4,
                 MaxPendingLoadKeys = 4,
@@ -193,6 +196,7 @@ public sealed class BulkSnapshotTests
         using var engine = new CacheEngine<int, int>(
             new CacheEngineOptions<int, int>
             {
+                SupportsBulkLoading = true,
                 MaximumSize = count,
                 MaximumBulkKeys = count * 2,
                 Comparer = comparer,

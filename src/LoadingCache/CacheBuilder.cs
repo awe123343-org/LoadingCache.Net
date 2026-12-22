@@ -267,7 +267,8 @@ public sealed class CacheBuilder<TKey, TValue>
     /// <summary>Registers a reliable callback for policy-driven removals.</summary>
     /// <remarks>
     /// The callback runs synchronously after the cache has detached the entry and released its
-    /// internal locks, but before the operation that caused the eviction returns. Callback
+    /// internal locks, on the thread whose maintenance pass evicted the entry. Under contention
+    /// that can be a different thread from the one that inserted the new entry. Callback
     /// exceptions are observed in cache statistics and do not corrupt cache state. This callback
     /// is a diagnostic notification, not a value-disposal guarantee.
     /// </remarks>

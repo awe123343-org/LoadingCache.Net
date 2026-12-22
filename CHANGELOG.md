@@ -1,5 +1,47 @@
 # Changelog
 
+## 0.6.0 — experimental
+
+The public API is unchanged. This version is about speed, and it changes
+four contracts listed below.
+
+- Extend independent key writes to fixed and per-entry expiry, refresh after
+  write, weights, listeners, load timeouts and custom time providers.
+  These caches previously shared one writer.
+- Fix a deadlock when an eviction listener waited for another thread to load
+  the key whose load was running it. That lookup now throws
+  `LoadingCacheReentrancyException`.
+- Hand removal notifications to their listener in chunks. A cache with only an
+  eviction listener no longer schedules thread-pool work for other removals.
+- Reduce the cost of inserting into a full cache. Evict in batches, install
+  and start a private synchronous load under one lock, and shrink each entry.
+  A fresh synchronous load now allocates 239 bytes instead of 271, and a fresh
+  `Put` 127 instead of 159.
+- Return a load permit before waking the callers of that load. A caller that
+  sees its result can start the next load without a spurious rejection.
+- Keep an evicted entry from re-entering the policy when a refresh of it was
+  still queued.
+- Skip empty timer buckets when time advances. Expiry scenarios take 20–27% less
+  time than before this change.
+- Return an expired entry to the policy if a longer duration revives it and its
+  refresh then fails or times out. It could otherwise stay readable but never be evicted.
+
+Changed contracts:
+
+- Weighted and timed caches can briefly exceed their maximum by the bounded
+  journal while writes are in progress. `CleanUp` still settles them.
+- Removal notifications for evicted entries can arrive in a batch after the
+  write that caused them.
+- An eviction listener runs on the thread that performs the eviction, as in
+  Caffeine. Under contention that need not be the thread that inserted the
+  new entry. It still runs outside every cache lock.
+- The timer that finishes idle policy work uses the system clock even when
+  the cache has a custom `TimeProvider`. Expiry still uses yours.
+
+See [the decision](docs/adr/0020-latest-state-policy.md),
+[measurements and remaining gaps](docs/benchmarks/parity-20261221/README.md)
+and [release readiness](docs/release-readiness.md).
+
 ## 0.5.0 — experimental
 
 This version breaks source and binary compatibility. Recompile

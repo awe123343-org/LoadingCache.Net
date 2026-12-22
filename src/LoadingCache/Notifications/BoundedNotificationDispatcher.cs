@@ -58,26 +58,29 @@ internal sealed class BoundedNotificationDispatcher<TNotification> : IDisposable
     /// <see langword="true" /> when the item was admitted to the bounded FIFO; otherwise it was
     /// dropped because the dispatcher is disposed, full, or unable to schedule its drain.
     /// </returns>
-    internal bool TryEnqueue(TNotification notification)
+    internal bool TryEnqueue(TNotification notification) =>
+        Enqueue(new ReadOnlySpan<TNotification>(in notification)) == 1;
+
+    /// <summary>Admits a prefix of the given notifications and drops the rest.</summary>
+    /// <returns>The number admitted.</returns>
+    internal int Enqueue(ReadOnlySpan<TNotification> notifications)
     {
         bool shouldSchedule = false;
+        int admitted;
         lock (_gate)
         {
             if (_disposed)
             {
-                _droppedShutdown = SaturatingIncrement(_droppedShutdown);
-                return false;
+                _droppedShutdown = SaturatingAdd(_droppedShutdown, notifications.Length);
+                return 0;
             }
 
-            if (_queue.Count >= _capacity)
-            {
-                _droppedFull = SaturatingIncrement(_droppedFull);
-                return false;
-            }
-
-            _queue.Enqueue(notification);
-            _enqueued = SaturatingIncrement(_enqueued);
-            if (!_drainScheduled)
+            admitted = Math.Min(notifications.Length, _capacity - _queue.Count);
+            _droppedFull = SaturatingAdd(_droppedFull, notifications.Length - admitted);
+            foreach (TNotification notification in notifications[..admitted])
+                _queue.Enqueue(notification);
+            _enqueued = SaturatingAdd(_enqueued, admitted);
+            if (admitted != 0 && !_drainScheduled)
             {
                 _drainScheduled = true;
                 shouldSchedule = true;
@@ -86,11 +89,11 @@ internal sealed class BoundedNotificationDispatcher<TNotification> : IDisposable
 
         if (!shouldSchedule || TryScheduleWithoutContextCapture())
         {
-            return true;
+            return admitted;
         }
 
         RejectScheduledBatch();
-        return false;
+        return 0;
     }
 
     /// <summary>
@@ -183,6 +186,10 @@ internal sealed class BoundedNotificationDispatcher<TNotification> : IDisposable
             ownsActiveDrain = true;
         }
 
+        // Each lock both settles the previous handler call and takes the next
+        // event, so a drain meets its producer once per event.
+        bool settling = false;
+        bool failed = false;
         try
         {
             while (true)
@@ -192,6 +199,14 @@ internal sealed class BoundedNotificationDispatcher<TNotification> : IDisposable
                 bool shouldReturn = false;
                 lock (_gate)
                 {
+                    if (settling)
+                    {
+                        _handlerRunning = false;
+                        if (failed)
+                            _handlerFailures = SaturatingIncrement(_handlerFailures);
+                        else
+                            _delivered = SaturatingIncrement(_delivered);
+                    }
                     if (_disposed)
                     {
                         _drainScheduled = false;
@@ -222,27 +237,15 @@ internal sealed class BoundedNotificationDispatcher<TNotification> : IDisposable
                     return;
                 }
 
+                settling = true;
                 try
                 {
                     _handler(notification);
-                    lock (_gate)
-                    {
-                        _delivered = SaturatingIncrement(_delivered);
-                    }
+                    failed = false;
                 }
                 catch (Exception)
                 {
-                    lock (_gate)
-                    {
-                        _handlerFailures = SaturatingIncrement(_handlerFailures);
-                    }
-                }
-                finally
-                {
-                    lock (_gate)
-                    {
-                        _handlerRunning = false;
-                    }
+                    failed = true;
                 }
             }
         }

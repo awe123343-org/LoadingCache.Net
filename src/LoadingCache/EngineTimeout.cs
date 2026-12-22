@@ -50,7 +50,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
         }
 
         bool dispose = false;
-        lock (_gate)
+        using (EnterFlight(flight))
         {
             if (
                 _disposed != 0
@@ -81,7 +81,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
         bool removeExpired = false;
         using SynchronousEvictionScope evictionScope = BeginSynchronousEvictionScope();
 
-        lock (_gate)
+        using (EnterFlight(flight, 1))
         {
             if (
                 _disposed != 0
@@ -139,6 +139,10 @@ internal sealed partial class CacheEngine<TKey, TValue>
                 {
                     RemoveExpiredEntryLocked(refreshEntry);
                 }
+                else
+                {
+                    ReattachPolicyLocked(refreshEntry);
+                }
             }
             else if (!flight.IsRefresh)
             {
@@ -174,7 +178,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
         }
         finally
         {
-            lock (_gate)
+            using (EnterFlight(flight))
             {
                 deadline.NotificationPending = false;
             }
@@ -215,7 +219,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
         finally
         {
             cancellation.Dispose();
-            lock (_gate)
+            using (EnterFlight(deadline.Flight))
             {
                 deadline.CancellationPending = false;
             }
