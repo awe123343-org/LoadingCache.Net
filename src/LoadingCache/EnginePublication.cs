@@ -90,14 +90,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
                 out replacementPolicyToken
             );
             if (!replacedResidentValue)
-            {
                 PublishNewEntryLocked(key, hash, value, weight, variableDuration, existing);
-
-                if (!HasKeyStripes && _useConcurrentResidentWrites && _deferWriteMaintenance)
-                {
-                    _policy.AssistSingleWriteLocked(forceWriteMaintenance);
-                }
-            }
         }
 
         if (replacedResidentValue)
@@ -231,7 +224,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
             !_requiresReadTime
             && !_weakKeys
             && !_weakValues
-            && _listenerDispatcher is null
+            && !_observesRemovals
             && _onValueRetired is null
             && _testHooks?.BeforeEntryMutationCommit is null
             && ReservationCountLocked == 0
@@ -332,12 +325,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
     {
         _testHooks?.BeforeEntryPublicationCommit?.Invoke(entry.Sync);
         PublishPolicyWriteLocked(entry, entry.ResidentWeight);
-        if (_expirationWheel is not null)
-        {
-            ulong normalizedNow = GetExpirationNowLocked();
-            AdvanceExpirationLocked(normalizedNow);
-            ScheduleExpirationNodeLocked(entry, normalizedNow);
-        }
+        ScheduleDeadlineLocked(entry);
         Volatile.Write(ref entry.PublicationPending, false);
     }
 
@@ -500,7 +488,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
             var notification = NotifyRemovalLocked(entry, cause, collected);
             if (entry.PolicyDetached)
             {
-                entry.PolicyDetached = false;
+                Volatile.Write(ref entry.PolicyDetached, false);
             }
             else
             {
@@ -589,8 +577,9 @@ internal sealed partial class CacheEngine<TKey, TValue>
             return null;
         }
 
-        RemovePolicyWriteLocked(entry);
+        // Replay reads the latest state, so change it before recording it.
         _entries.SetPolicyDetached(entry, true);
+        RemovePolicyWriteLocked(entry);
         return null;
     }
 
@@ -603,12 +592,65 @@ internal sealed partial class CacheEngine<TKey, TValue>
 
         if (HasKeyStripes)
         {
-            _testHooks?.BeforeVictimRetirement?.Invoke(entry.StrongKey);
-            lock (ForHash(entry.Hash))
-                RetireVictim(entry);
+            var stripe = ForHash(entry.Hash);
+            entry.MarkEvicted();
+            if (_batchVictims)
+            {
+                entry.Next = stripe.Victims;
+                stripe.Victims = entry;
+                return;
+            }
+            stripe.Victims = entry;
+            RetireVictims(stripe);
         }
         else
             RetireVictim(entry);
+    }
+
+    // The policy owner already unlinked these exact entries. The batch is
+    // no larger than the changes it replayed, so directory occupancy keeps
+    // the bound given by the journals.
+    private void RetireVictims(KeyStripe stripe)
+    {
+        var victims = stripe.Victims;
+        stripe.Victims = null;
+        if (_testHooks?.BeforeVictimRetirement is { } beforeRetirement)
+            for (var entry = victims; entry is not null; entry = (Entry?)entry.Next)
+                beforeRetirement(entry.StrongKey);
+        int retired = 0;
+        lock (stripe)
+        {
+            while (victims is not null)
+            {
+                var entry = victims;
+                victims = (Entry?)entry.Next;
+                entry.Next = null;
+                if (_weigher is not null || _observesRemovals)
+                    RetireVictim(entry);
+                else if (TryRetireVictimLocked(entry))
+                    retired++;
+            }
+        }
+        if (retired != 0)
+            RecordVictims(retired);
+    }
+
+    // Under entry ownership revoke the current mapping and any refresh. A
+    // caller may have removed or replaced this victim since its selection.
+    private bool TryRetireVictimLocked(Entry entry)
+    {
+        lock (entry.Sync)
+        {
+            _testHooks?.BeforeEntryMutationCommit?.Invoke(entry.Sync);
+            return TryRetireMappingLocked(entry);
+        }
+    }
+
+    private void RecordVictims(int count)
+    {
+        RecordCounter(CacheCounterKind.SizeRemovals, count);
+        RecordCounter(CacheCounterKind.Evictions, count);
+        RecordCounter(CacheCounterKind.EvictedWeight, count);
     }
 
     private void RetireVictim(Entry entry)

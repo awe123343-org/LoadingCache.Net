@@ -6,17 +6,20 @@ The shared engine backs four personalities. Physical file boundaries do not crea
 
 The entry directory owns membership. Reference identity distinguishes two installations of the same key. Clear advances the epoch. Value and deadline revisions fence operations that captured older data on an otherwise current entry. Completion checks disposal, epoch, the exact mapping and its flight under key ownership. Conditional removal splices that identity out by its stored hash. No second key lookup can remove a successor. Deques, TimerWheel and buffered events are derived metadata.
 
-[ADR 0019](adr/0019-independent-key-writes.md) defines two ownership rules.
+[ADR 0019](adr/0019-independent-key-writes.md) and
+[ADR 0020](adr/0020-latest-state-policy.md) define two ownership rules.
 
-- Untimed, strong, unowned size caches with the default clock and scheduler,
-  no bulk loader, deadline or listeners use 16 independent key stripes.
+- Strong, unowned caches use 16 independent key stripes. Expiry,
+  refresh, weights, listeners, load timeouts and custom time
+  providers are included. A journal slot names an entry and the policy owner
+  applies that entry's latest state.
   Each stripe owns its buckets, loads and mutation history from the first
   operation. Its publication path may offer a change to the policy without
   waiting. Each stripe that encounters a busy policy starts a bounded
   journal. Capacity, frequency history and admission are global.
 - The coordinated configuration uses the engine gate for both key and
   policy ownership. It carries the extra invariants of real bulk groups,
-  deadlines, weights, references, expiry, listeners and ownership callbacks.
+  weak references, prompt expiration and ownership callbacks.
   In both configurations the engine gate is the policy monitor.
 
 A reader acquires the current array, then its bucket and any collision links. A bucket contains null, one entry, or a chain ending in an entry. The writer replaces an entry at its original position with a single release store. Unlinking and then prepending would let a reader already past the head miss both versions. A link always retains a non-null suffix. Growth builds independent links before swapping the array. Clear publishes an empty array. Readers can finish traversing an earlier array without coordination or reuse hazards. See [ADR 0018](adr/0018-entry-ownership.md).
@@ -75,14 +78,14 @@ Weak-key entries store a weak handle and a stable identity hash in the same dire
 | Bulk promise completion                                   | Separate short group gate, never nested with engine gate; bounded internal TCS/monitor signalling only.                                  |
 | Policy/deques/sketch/write buffer                         | Policy monitor for replay and victim selection. Stripe producers publish tails. Coordinated writers share the policy monitor.            |
 | Wheel and normalised time                                 | Engine gate, at most 128 node visits per pass.                                                                                           |
-| Entry expiration-node reference                           | Engine gate for both fixed and variable expiry; due processing validates node reference and exact map identity.                          |
+| Entry expiration-node reference                           | Engine gate for both fixed and variable expiry; due processing takes the key owner, then validates the node and exact map identity.      |
 | Expiration timer arm/dispose                              | Expiration-timer gate → engine gate; mutation releases engine before requesting a timer. Stop timers outside engine mutation.            |
 | Timer running/re-arm                                      | Interlocked/Volatile ownership flags, one cache timer.                                                                                   |
 | Runtime TTL/TTI duration                                  | Volatile reads/writes; setters coordinate and re-arm.                                                                                    |
 | Variable read expiry                                      | Callback outside locks, then engine → entry validation of identity/revision.                                                             |
 | Owned values                                              | Engine → entry → ownership gate. Never ownership → engine while nested.                                                                  |
 | Notifications                                             | Capture under engine → notification gate; release all gates before dispatch.                                                             |
-| Loader chain                                              | AsyncLocal with finally restoration; detects logical-chain cycles only.                                                                  |
+| Loader chain                                              | AsyncLocal for every loader, restored in finally.                                                                                        |
 | Statistics                                                | Bounded striped counters and weak snapshots. Exact reservations take exclusive access. Running gauges sum stripe counts.                 |
 
 Exclusive operations lock the engine gate and then each stripe in index

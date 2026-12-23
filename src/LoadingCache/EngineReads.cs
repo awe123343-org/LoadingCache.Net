@@ -171,6 +171,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
         bool preserveForRefresh = false;
         bool valueCollected = false;
         long observedPublicationRevision = 0;
+        object? coordination = null;
         bool coordinationTaken = false;
         try
         {
@@ -178,7 +179,8 @@ internal sealed partial class CacheEngine<TKey, TValue>
             // coordination. Its ordinary fresh hit never enters either lock.
             if (_useFixedResidentReads && !_hasAutomaticRefresh)
             {
-                Monitor.Enter(_gate, ref coordinationTaken);
+                coordination = KeyOwner(entry.Hash);
+                Monitor.Enter(coordination, ref coordinationTaken);
                 if (
                     !_entries.TryGetValue(key, out Entry? currentEntry)
                     || !Volatile.Read(ref currentEntry.IsReady)
@@ -244,7 +246,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
         {
             if (coordinationTaken)
             {
-                Monitor.Exit(_gate);
+                Monitor.Exit(coordination!);
             }
         }
 
@@ -264,7 +266,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
             // into a surrounding loader's scope and defer delivery until that loader returns.
             using SynchronousEvictionScope evictionScope = BeginSynchronousEvictionScope();
             RemovalNotification<TKey, TValue>? evictionNotification = null;
-            lock (_gate)
+            using (EnterKey(entry.Hash, 1))
             {
                 lock (entry.Sync)
                 {
@@ -337,13 +339,9 @@ internal sealed partial class CacheEngine<TKey, TValue>
 
         bool changed = false;
         bool reschedule = false;
-        lock (_gate)
+        using (EnterKey(entry.Hash, 1))
         {
-            if (
-                _disposed == 0
-                && _entries.TryGetValue(key, out Entry? current)
-                && ReferenceEquals(current, entry)
-            )
+            if (_disposed == 0 && _entries.IsCurrent(entry))
             {
                 lock (entry.Sync)
                 {
@@ -362,6 +360,17 @@ internal sealed partial class CacheEngine<TKey, TValue>
                         }
                         else
                         {
+                            // The wheel visits an extended entry at its old
+                            // deadline and follows it from there. Only an
+                            // earlier one needs a change of its own.
+                            reschedule =
+                                !HasKeyStripes
+                                || nextDuration
+                                    < GetRemainingDuration(
+                                        entry,
+                                        commitTimestamp,
+                                        ExpirationKind.Variable
+                                    );
                             // Use the completion timestamp so a slow callback
                             // cannot extend a value from an old read instant.
                             timed.VariableTimestamp = commitTimestamp;
@@ -370,10 +379,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
                             if (nextDuration <= TimeSpan.Zero)
                             {
                                 RemoveExpiredEntryLocked(entry);
-                            }
-                            else
-                            {
-                                reschedule = true;
+                                reschedule = false;
                             }
                         }
 
@@ -381,12 +387,8 @@ internal sealed partial class CacheEngine<TKey, TValue>
                     }
                 }
 
-                if (reschedule && _expirationWheel is not null)
-                {
-                    ulong normalizedNow = GetExpirationNowLocked();
-                    AdvanceExpirationLocked(normalizedNow);
-                    ScheduleExpirationNodeLocked(entry, normalizedNow);
-                }
+                if (reschedule)
+                    RescheduleEntryLocked(entry);
             }
         }
 

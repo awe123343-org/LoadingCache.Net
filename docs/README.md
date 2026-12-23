@@ -4,10 +4,12 @@ Start with the [project README](../README.md) for installation and an example. T
 
 ## Using the cache
 
-See the [0.5 migration guide](migration-0.5.md) for breaking changes and
+See the [changelog](../CHANGELOG.md) for 0.6 contract changes, the
+[0.5 migration guide](migration-0.5.md) for API changes and
 [ADR 0018](adr/0018-entry-ownership.md) for the API decisions.
 [ADR 0019](adr/0019-independent-key-writes.md) explains key ownership,
-policy maintenance and the remaining coordinated configurations.
+and [ADR 0020](adr/0020-latest-state-policy.md) policy maintenance and the
+remaining coordinated configurations.
 
 | Topic                                                | Guide                                                                                |
 | ---------------------------------------------------- | ------------------------------------------------------------------------------------ |
@@ -20,6 +22,7 @@ policy maintenance and the remaining coordinated configurations.
 
 ## Results and qualification
 
+- [0.6 comparison with Caffeine](benchmarks/parity-20261221/README.md), [qualification](benchmarks/parity-20261221/qualification.md) and [work left for 0.7.0](benchmarks/parity-20261221/next.md)
 - [0.5 concurrent writes and qualification](benchmarks/redesign-20261219/parallel.md)
 - [Earlier performance and memory controls](benchmarks/redesign-20261219/final.md)
 - [Intermediate engine measurements](benchmarks/scaling-20261219/README.md)

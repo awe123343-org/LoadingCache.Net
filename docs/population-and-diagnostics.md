@@ -20,7 +20,7 @@ A lookup captures one strong local reference for the operation. Resident policy/
 
 ## Listeners, statistics and Metrics
 
-Eviction listeners receive automatic removal causes outside all locks before the owning synchronous step or normal successful load completion returns. Slow callbacks delay that step; exceptions are observed without rollback. Other operations' shutdown does not wait for them. Removal listeners asynchronously observe all actual value-version removals through bounded queues, with measured drops/rejections/shutdown losses. No global ordering across concurrent operations or exactly-once delivery is promised.
+Eviction listeners receive automatic removal causes outside all locks, on the thread whose maintenance pass evicted the entry. Without contention that is the writer, before its operation returns. Under contention it can be another writer, a cleanup or the maintenance timer, as in Caffeine. Slow callbacks delay that operation; exceptions are observed without rollback. Other operations' shutdown does not wait for them. Removal listeners asynchronously observe all actual value-version removals through bounded queues, with measured drops/rejections/shutdown losses. No global ordering across concurrent operations or exactly-once delivery is promised.
 
 Capture and dispatch queues each default to 1,024 entries; total payload retention is twice the configured capacity plus constant handoff/active events. Collected events may have no surviving key/value. `NotificationStatistics` remains readable after disposal. Listener events are not safe value-disposal signals; use [OwnedCache leases](native-policies-and-ownership.md).
 

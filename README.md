@@ -11,8 +11,9 @@ single-flight loading, expiration and refresh. The core uses only the BCL.
 One managed package targets `net8.0` and can be used by .NET 8, .NET 10 and .NET 11
 applications. DI integration is an optional separate package.
 
-**0.5.0 · Experimental.** This version breaks source and binary compatibility.
-[Migrate your code](https://github.com/awe123343-org/LoadingCache.Net/blob/v0.5.0/docs/migration-0.5.md) and rebuild consumers.
+**0.6.0 · Experimental.** The API matches 0.5. A few timing
+contracts changed. [Read the changelog](https://github.com/awe123343-org/LoadingCache.Net/blob/v0.6.0/CHANGELOG.md) before upgrading. From 0.2 or
+earlier, [migrate your code](https://github.com/awe123343-org/LoadingCache.Net/blob/v0.6.0/docs/migration-0.5.md) and rebuild consumers.
 The full 1.0 release gates remain open. LoadingCache is an independent
 .NET implementation inspired by Caffeine.
 
@@ -22,14 +23,14 @@ The full 1.0 release gates remain open. LoadingCache is an independent
 
 ## Quick start
 
-Install the [core package](https://www.nuget.org/packages/LoadingCache.Net/0.5.0).
+Install the [core package](https://www.nuget.org/packages/LoadingCache.Net/0.6.0).
 
 ```sh
-dotnet add package LoadingCache.Net --version 0.5.0
+dotnet add package LoadingCache.Net --version 0.6.0
 ```
 
-For [DI integration](https://github.com/awe123343-org/LoadingCache.Net/blob/v0.5.0/docs/dependency-injection.md),
-install [LoadingCache.Net.Extensions.DependencyInjection](https://www.nuget.org/packages/LoadingCache.Net.Extensions.DependencyInjection/0.5.0)
+For [DI integration](https://github.com/awe123343-org/LoadingCache.Net/blob/v0.6.0/docs/dependency-injection.md),
+install [LoadingCache.Net.Extensions.DependencyInjection](https://www.nuget.org/packages/LoadingCache.Net.Extensions.DependencyInjection/0.6.0)
 at the same version.
 
 ```csharp
@@ -110,7 +111,8 @@ combinations and verification gaps.
   timeout, invalidation or clear. Unconfigured loader concurrency has no fixed
   cache-owned resource bound; resident capacity is not a process memory limit.
 - **Callbacks have different delivery contracts.** Eviction listeners run
-  synchronously outside cache locks and can delay the triggering step. Removal
+  synchronously outside cache locks, on the thread that performs the eviction,
+  and can delay its operation. Removal
   listeners use a bounded asynchronous queue and can drop notifications under
   pressure or shutdown. Neither is a value-disposal protocol.
 - **Values belong to their callers too.** Regular caches do not dispose cached
@@ -131,12 +133,13 @@ eviction is a separate policy, not an OOM guarantee. See
 
 ## Benchmarks and release status
 
-Strong, size-bounded caches with default scheduling and no time policy,
-listeners, bulk loader or ownership callbacks can update independent keys
-concurrently. One policy decides which entries to evict across all keys.
-See [the design and its limits](docs/adr/0019-independent-key-writes.md),
-[0.5 measurements](docs/benchmarks/redesign-20261219/parallel.md) and
-[benchmark methodology](docs/benchmark-methodology.md) for comparisons
+Caches with strong references update independent keys concurrently, with
+expiry, refresh, weights and listeners included. Bulk loaders, weak
+references, owned values and prompt expiration still share one writer. One policy decides
+which entries to evict across all keys.
+See [the design and its limits](docs/adr/0020-latest-state-policy.md),
+[0.6 measurements](docs/benchmarks/parity-20261221/README.md), including
+where Caffeine is still faster, and [benchmark methodology](docs/benchmark-methodology.md) for comparisons
 with Caffeine, Guava and MemoryCache.
 [Release status](docs/release-readiness.md) tracks validation coverage, known
 limitations and the remaining 1.0 requirements.

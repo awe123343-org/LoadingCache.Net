@@ -549,7 +549,7 @@ public sealed class PolicyDequeRegressionTests
     [Test]
     [Arguments(false)]
     [Arguments(true)]
-    public void ClearedProbationCandidateKeepsEligibilityOrderIndependentOfPrimary(bool countBound)
+    public void ClearedProbationCandidateBecomesTheVictimInPrimaryOrder(bool countBound)
     {
         WindowTinyLfuPolicy<int> policy = new(
             2,
@@ -571,13 +571,13 @@ public sealed class PolicyDequeRegressionTests
         policy.Maintain(1).Should().BeEmpty();
         policy.Snapshot(hottest: false, limit: 3).Should().Equal(cleared, first);
         cleared.IsCandidate.Should().BeFalse();
-        first.SelectionNext.Should().BeSameAs(cleared);
-        first.EligiblePositiveNext.Should().BeSameAs(cleared);
+        cleared.Next.Should().BeSameAs(first);
         AssertRepresentation(policy);
+        // The unread candidate precedes the entry demoted after its hit.
         policy.AddDeferred(incoming).Should().BeEmpty();
-        policy.Maintain().Should().Equal(first);
-        policy.Snapshot(hottest: false, limit: 3).Should().Equal(cleared, incoming);
-        AssertRetired(first);
+        policy.Maintain().Should().Equal(cleared);
+        policy.Snapshot(hottest: false, limit: 3).Should().Equal(first, incoming);
+        AssertRetired(cleared);
         AssertRepresentation(policy);
     }
 
@@ -694,19 +694,10 @@ public sealed class PolicyDequeRegressionTests
 
             node.PositivePrevious?.PositiveNext.Should().BeSameAs(node);
             node.PositiveNext?.PositivePrevious.Should().BeSameAs(node);
-            node.SelectionPrevious?.SelectionNext.Should().BeSameAs(node);
-            node.SelectionNext?.SelectionPrevious.Should().BeSameAs(node);
-            node.EligiblePositivePrevious?.EligiblePositiveNext.Should().BeSameAs(node);
-            node.EligiblePositiveNext?.EligiblePositivePrevious.Should().BeSameAs(node);
             if (node.Queue == PolicyQueue.Probation)
             {
                 continue;
             }
-
-            node.SelectionPrevious.Should().BeSameAs(node.Previous);
-            node.SelectionNext.Should().BeSameAs(node.Next);
-            node.EligiblePositivePrevious.Should().BeSameAs(node.PositivePrevious);
-            node.EligiblePositiveNext.Should().BeSameAs(node.PositiveNext);
         }
     }
 
@@ -715,14 +706,10 @@ public sealed class PolicyDequeRegressionTests
     {
         node.IsAlive.Should().BeFalse();
         node.IsCandidate.Should().BeFalse();
-        node.Queue.Should().Be(PolicyQueue.None);
+        node.Queue.Should().Be(PolicyQueue.Retired);
         node.Previous.Should().BeNull();
         node.Next.Should().BeNull();
-        node.SelectionPrevious.Should().BeNull();
-        node.SelectionNext.Should().BeNull();
         node.PositivePrevious.Should().BeNull();
         node.PositiveNext.Should().BeNull();
-        node.EligiblePositivePrevious.Should().BeNull();
-        node.EligiblePositiveNext.Should().BeNull();
     }
 }

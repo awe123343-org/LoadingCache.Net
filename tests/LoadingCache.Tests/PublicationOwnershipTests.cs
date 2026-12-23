@@ -147,7 +147,7 @@ public sealed class PublicationOwnershipTests
     public async Task BulkOwnedAndPrefetchedPublicationsRemainOwned(bool asynchronous)
     {
         var probe = new PublicationProbe();
-        CacheEngine<int, string> engine = CreateEngine(probe);
+        CacheEngine<int, string> engine = CreateEngine(probe, bulk: true);
         if (asynchronous)
         {
             await using var cache = new AsyncLoadingCache<int, string>(
@@ -204,7 +204,7 @@ public sealed class PublicationOwnershipTests
     )
     {
         var probe = new PublicationProbe(failBeforeReady, failFinalization: !failBeforeReady);
-        CacheEngine<int, string> engine = CreateEngine(probe);
+        CacheEngine<int, string> engine = CreateEngine(probe, bulk: true);
         if (asynchronous)
         {
             await using var cache = new AsyncLoadingCache<int, string>(
@@ -346,11 +346,15 @@ public sealed class PublicationOwnershipTests
 
     private static Dictionary<int, string> BulkValues() => new() { [1] = "one", [2] = "two" };
 
-    private static CacheEngine<int, string> CreateEngine(PublicationProbe probe) =>
+    private static CacheEngine<int, string> CreateEngine(
+        PublicationProbe probe,
+        bool bulk = false
+    ) =>
         new(
             new CacheEngineOptions<int, string>
             {
                 MaximumSize = 8,
+                SupportsBulkLoading = bulk,
                 MaxConcurrentLoads = 2,
                 MaxPendingLoadKeys = 2,
                 MaximumBulkKeys = 2,

@@ -21,7 +21,7 @@ internal sealed record CacheEngineOptions<TKey, TValue>
 
     // Direct/internal engines remain conservative unless their facade rules out
     // bulk loading or in-place refresh of a timed entry.
-    internal bool SupportsBulkLoading { get; init; } = true;
+    internal bool SupportsBulkLoading { get; init; }
     internal bool SupportsRefresh { get; init; } = true;
     internal bool WeakKeys { get; set; }
     internal bool WeakValues { get; set; }

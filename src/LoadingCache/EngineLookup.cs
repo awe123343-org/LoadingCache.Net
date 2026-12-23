@@ -217,7 +217,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
         )
             throw new CacheLoadRejectedException();
         if (installed is not null)
-            return RunInstalledLoad(installed, factory);
+            return RunPrivateLoad(installed, factory);
         if (flight is null)
         {
             if (read.RefreshEligible && reloadFactory is not null)
@@ -232,7 +232,8 @@ internal sealed partial class CacheEngine<TKey, TValue>
 
     // Both personalities recheck and reserve under the same key owner.
     // Return a ready snapshot, an exact flight to help start, or
-    // the new synchronous installer's entry. Only a new load can be rejected.
+    // the entry of a private load already started for this caller. Only a
+    // new load can be rejected.
     private bool TryResolveMiss(
         TKey key,
         uint hash,
@@ -250,7 +251,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
         bool created = false;
         bool hit = false;
         RemovalNotification<TKey, TValue>? pendingEviction = null;
-        using (EnterKey(hash))
+        using (EnterKey(hash, 1))
         {
             ThrowIfDisposedLocked();
             if (_entries.TryGetValue(key, hash, out Entry? current))
@@ -284,13 +285,19 @@ internal sealed partial class CacheEngine<TKey, TValue>
                 {
                     try
                     {
-                        if (syncFactory is not null && _deferSyncFlight)
+                        // A private load is already started. Listeners run before
+                        // its loader and may load this key, so leave them a
+                        // flight that they can start.
+                        if (
+                            syncFactory is not null
+                            && _deferSyncFlight
+                            && !evictionScope.HasPending
+                        )
                         {
                             installed = CreateEntry(key);
                             installed.InitializePolicyHash(hash);
-                            installed.InstalledFactory = syncFactory;
                             _entries.Insert(installed);
-                            ForHash(hash).Reserved++;
+                            StartPrivateLoadLocked(installed);
                         }
                         else
                         {
@@ -335,7 +342,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
         if (created && _testHooks?.AfterFlightInstalled is { } afterInstall)
         {
             evictionScope.Dispatch();
-            InvokeInstallationHook(flight, afterInstall, installed);
+            InvokeInstallationHook(flight!, afterInstall);
         }
         return flight is not null || installed is not null;
     }

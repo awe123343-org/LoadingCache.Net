@@ -4,6 +4,8 @@ Implemented for the experimental 0.5.0 line, 20 December 2026. Supersedes
 the single structural writer in [ADR 0018](0018-entry-ownership.md) and
 the transport choice in [ADR 0013](0013-bounded-write-maintenance.md) for
 eligible caches. No API option or additional user-visible cache type.
+[ADR 0020](0020-latest-state-policy.md) extends this design to timed, weighted
+and observed caches and supersedes the eligibility rule below.
 
 ## What needs ordering?
 

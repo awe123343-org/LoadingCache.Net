@@ -176,7 +176,6 @@ internal sealed partial class CacheEngine<TKey, TValue>
         // A completed strong task can itself serve as an immutable resident snapshot.
         // Replacements clear it before changing the value and publish any new task last.
         internal volatile Task<TValue>? SharedTask;
-        internal bool Retired;
         internal bool PolicyDetached;
 
         // Set before publishing a new mapping or its initial ready flag.
@@ -207,16 +206,10 @@ internal sealed partial class CacheEngine<TKey, TValue>
         internal long PublicationRevision;
         internal bool HasInitialPublication => IsReady && PublicationRevision == 1;
 
-        // Under key ownership a cold sync installation holds its factory,
-        // then this entry while its caller executes. A join promotes either
-        // state to a Flight. Other loads and refreshes start out shared.
+        // Under key ownership a cold sync load holds this entry while its
+        // caller executes. A join promotes it to a Flight. Other loads and
+        // refreshes start out shared.
         private object? _load;
-
-        internal Func<TKey, TValue>? InstalledFactory
-        {
-            get => _load as Func<TKey, TValue>;
-            set => _load = value;
-        }
 
         internal void StartPrivateLoad() => _load = this;
 

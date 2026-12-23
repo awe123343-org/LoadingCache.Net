@@ -15,6 +15,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
     private void CommitPolicyChange(Entry token, bool retired)
     {
         KeyStripe stripe = ForHash(token.Hash);
+        _testHooks?.BeforePolicyChange?.Invoke();
         if (!stripe.Buffered)
         {
             if (Monitor.TryEnter(_gate))
@@ -22,9 +23,16 @@ internal sealed partial class CacheEngine<TKey, TValue>
                 try
                 {
                     if (retired)
-                        _policy.Reconcile(token, true);
+                        ReconcileLocked(token, true);
                     else
-                        _policy.PublishUnit(token);
+                    {
+                        _policy.BeginPublication(token);
+                        AdvanceExpirationForChangesLocked();
+                        // Advancing can expire this entry when a change
+                        // shortened a deadline that the wheel already passed.
+                        ReconcileLocked(token);
+                        _policy.FinishChanges();
+                    }
                 }
                 finally
                 {
@@ -35,6 +43,29 @@ internal sealed partial class CacheEngine<TKey, TValue>
             stripe.Changes = new Entry?[_stripeCapacity];
         }
         stripe.Record(token);
+        _testHooks?.AfterPolicyChangeRecorded?.Invoke();
+    }
+
+    // A change names an entry, never a transition. Follow its latest state, so
+    // that a repeated or overtaken change does nothing.
+    private void ReconcileLocked(Entry entry)
+    {
+        // Removal sets Retired, then clears PolicyDetached. Read them in the
+        // other order, or a removed entry could look live between the two.
+        bool detached = Volatile.Read(ref entry.PolicyDetached);
+        _testHooks?.BetweenPolicyStateReads?.Invoke();
+        ReconcileLocked(entry, detached || Volatile.Read(ref entry.Retired) || entry.IsEvicted);
+    }
+
+    private void ReconcileLocked(Entry entry, bool retired)
+    {
+        _policy.Reconcile(entry, retired);
+        if (_expirationWheel is null)
+            return;
+        if (retired)
+            RetireExpirationNodeLocked(entry);
+        else
+            ScheduleExpirationNodeLocked(entry, _expirationNow);
     }
 
     private void PublishPolicyWriteLocked(Entry token, long weight)
@@ -42,6 +73,11 @@ internal sealed partial class CacheEngine<TKey, TValue>
         if (HasKeyStripes)
         {
             CommitPolicyChange(token, false);
+            // An oversized value is never retained until a batch fills up. Read
+            // the maximum after recording: a lower one set meanwhile either
+            // shows here or settles this change itself.
+            if (weight > _policy.Maximum)
+                ForHash(token.Hash).Urgent = true;
             return;
         }
         _policy.OnPublishLocked(token, weight);
@@ -61,7 +97,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
             // The policy owner can retire a victim or a pressure
             // candidate directly. Other removals follow the key order.
             if (Monitor.IsEntered(_gate))
-                _policy.Reconcile(token, true);
+                ReconcileLocked(token, true);
             else
                 CommitPolicyChange(token, true);
             return;
@@ -178,6 +214,13 @@ internal sealed partial class CacheEngine<TKey, TValue>
                 if (engine.HasKeyStripes)
                     engine.DrainChanges();
                 engine._policy.SetMaximum(maximum, weighted);
+                if (engine.HasKeyStripes)
+                {
+                    // Pairs with the fence in Record. A writer that missed the
+                    // new maximum has already recorded its change.
+                    Interlocked.MemoryBarrier();
+                    engine.DrainChanges();
+                }
             }
 
             evictionScope.Dispatch();

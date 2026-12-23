@@ -31,6 +31,7 @@ public sealed class BulkPublicationRevisionTests
         var engine = new CacheEngine<int, string>(
             new CacheEngineOptions<int, string>
             {
+                SupportsBulkLoading = true,
                 MaximumSize = 8,
                 MaxConcurrentLoads = 1,
                 MaxPendingLoadKeys = 2,
@@ -80,6 +81,7 @@ public sealed class BulkPublicationRevisionTests
         var engine = new CacheEngine<int, string>(
             new CacheEngineOptions<int, string>
             {
+                SupportsBulkLoading = true,
                 MaximumSize = 8,
                 MaxConcurrentLoads = 2,
                 MaxPendingLoadKeys = 4,

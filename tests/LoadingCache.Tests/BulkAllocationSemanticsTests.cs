@@ -240,7 +240,7 @@ public sealed class BulkAllocationSemanticsTests
         var ambient = new LoadChainContext.SingleNode<int>(engine.LoadChainIdentity, 99, previous);
         int loaderCalls = 0;
 
-        LoadChainContext.Current = ambient;
+        LoadChainContext.Scope scope = LoadChainContext.Enter(ambient);
         try
         {
             // Keep this capture: the assertion invokes the load synchronously before engine cleanup.
@@ -260,7 +260,7 @@ public sealed class BulkAllocationSemanticsTests
         }
         finally
         {
-            LoadChainContext.Current = previous;
+            scope.Dispose();
         }
         return;
 
@@ -517,6 +517,7 @@ public sealed class BulkAllocationSemanticsTests
         await using var engine = new CacheEngine<int, string>(
             new CacheEngineOptions<int, string>
             {
+                SupportsBulkLoading = true,
                 MaximumSize = 8,
                 MaxPendingLoadKeys = 2,
                 MaximumBulkKeys = 2,
@@ -647,6 +648,7 @@ public sealed class BulkAllocationSemanticsTests
         new(
             new CacheEngineOptions<TKey, TValue>
             {
+                SupportsBulkLoading = true,
                 MaximumSize = 128,
                 MaxConcurrentLoads = 4,
                 MaxPendingLoadKeys = bulkLimit,

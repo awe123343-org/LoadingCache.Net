@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 
 namespace LoadingCache;
 
@@ -27,6 +28,9 @@ internal sealed partial class CacheEngine<TKey, TValue>
     private readonly KeyStripe[] _stripes;
     private readonly int _stripeCapacity;
     private volatile bool _assisting;
+
+    // Written and read by the policy owner only.
+    private bool _batchVictims;
     private bool HasKeyStripes => _stripes.Length > 1;
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -34,6 +38,8 @@ internal sealed partial class CacheEngine<TKey, TValue>
 
     private static int StripeIndex(uint hash, int length) =>
         (int)(Spread(hash) & (uint)(length - 1));
+
+    private object KeyOwner(uint hash) => HasKeyStripes ? ForHash(hash) : _gate;
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private KeyStripe ForHash(uint hash) => _stripes[StripeIndex(hash, _stripes.Length)];
@@ -51,20 +57,31 @@ internal sealed partial class CacheEngine<TKey, TValue>
         internal int Ready;
         internal object? MissingObservation;
 
+        // Set and consumed under one key ownership. The writer that recorded
+        // the change may not return before the policy has applied it.
+        internal bool Urgent;
+
         // One producer (the key owner) and one consumer (policy). At
         // most half a ring is granted to either side. [Head, Cut) is
         // being applied and [Cut, Tail) is ready for the next pass.
         // Monotone cursors can wrap. Their differences stay bounded.
         internal Entry?[] Changes = [];
         internal bool Buffered => Changes.Length != 0;
-        internal int Head = cursor;
-        internal int Cut = cursor;
         internal int Tail = cursor;
         internal long Offered;
-        internal long Applied;
         internal long Full;
         internal long Discarded;
 
+        // Written by the policy owner while the key owner works on the
+        // fields above, so keep the two sides on different cache lines.
+        private PolicyCursors _policy = new() { Head = cursor, Cut = cursor };
+        internal ref int Head => ref _policy.Head;
+        internal ref int Cut => ref _policy.Cut;
+        internal ref long Applied => ref _policy.Applied;
+
+        // The policy owner links the victims of one batch through their
+        // retired policy nodes, then takes this key lock once for them all.
+        internal Entry? Victims;
         internal int Pending => unchecked(Volatile.Read(ref Tail) - Volatile.Read(ref Cut));
         internal int Backlog => unchecked(Volatile.Read(ref Tail) - Head);
 
@@ -97,6 +114,17 @@ internal sealed partial class CacheEngine<TKey, TValue>
             // before reading Tail, so it either sees this entry or the
             // producer can start the next deadline.
             Interlocked.Exchange(ref Tail, unchecked(tail + 1));
+        }
+
+        // The policy owner has applied a prefix of its captured batch.
+        internal void Release(int count)
+        {
+            int from = Head & (Changes.Length - 1);
+            int first = Math.Min(count, Changes.Length - from);
+            Array.Clear(Changes, from, first);
+            Array.Clear(Changes, 0, count - first);
+            Applied = SaturatingAdd(Applied, count);
+            Head = unchecked(Head + count);
         }
 
         internal void Clear()
@@ -138,10 +166,15 @@ internal sealed partial class CacheEngine<TKey, TValue>
     {
         bool changed = stripe.Tail != tail;
         bool grow = stripe.Count > stripe.Budget;
+        bool urgent = stripe.Urgent;
+        stripe.Urgent = false;
+        int end = stripe.Tail;
         Monitor.Exit(stripe);
         if (grow)
             CheckCapacity(stripe);
-        if (changed)
+        if (urgent)
+            SettleChanges(stripe, end);
+        else if (changed)
             AfterChange(stripe);
     }
 
@@ -195,8 +228,18 @@ internal sealed partial class CacheEngine<TKey, TValue>
     {
         using (EnterExclusive())
         {
-            if (stripe.Count > stripe.Budget)
+            if (stripe.Count <= stripe.Budget)
+                return;
+            try
+            {
                 _entries.CheckCapacity();
+            }
+            catch (OutOfMemoryException)
+            {
+                // The change is already committed and may own a running
+                // load. Longer chains stay correct. The next insertion
+                // in this stripe retries the growth.
+            }
         }
     }
 
@@ -256,6 +299,18 @@ internal sealed partial class CacheEngine<TKey, TValue>
         DeferPolicyWriteMaintenance();
     }
 
+    // An empty queue does not prove that a change was applied. Another owner
+    // may have captured it and still be replaying, so wait for the gate and
+    // compare positions. An interrupted pass can leave more than one batch.
+    private void SettleChanges(KeyStripe stripe, int end)
+    {
+        lock (_gate)
+        {
+            while (_disposed == 0 && unchecked(end - stripe.Head) > 0)
+                DrainChanges();
+        }
+    }
+
     // Capture at most one batch per stripe, even under unending writes.
     // Changes for a key stay ordered. Admission is global and can pick
     // a victim from any stripe. No capacity is partitioned by hash.
@@ -268,20 +323,60 @@ internal sealed partial class CacheEngine<TKey, TValue>
         if (!work)
             return;
         _policy.BeginChanges();
-        foreach (var stripe in _stripes)
+        // Producers keep updating their stripe while this batch replays.
+        // Touch it once to release the batch and once to retire victims.
+        _batchVictims = true;
+        try
         {
-            int end = stripe.Cut;
-            while (stripe.Head != end)
+            AdvanceExpirationForChangesLocked();
+            foreach (var stripe in _stripes)
+                Replay(stripe);
+            _policy.FinishChanges();
+        }
+        finally
+        {
+            _batchVictims = false;
+            foreach (var stripe in _stripes)
+                if (stripe.Victims is not null)
+                    RetireVictims(stripe);
+        }
+    }
+
+    private void Replay(KeyStripe stripe)
+    {
+        var changes = stripe.Changes;
+        int start = stripe.Head;
+        int count = unchecked(stripe.Cut - start);
+        if (count == 0)
+            return;
+        int applied = 0;
+        try
+        {
+            while (applied < count)
             {
-                int index = stripe.Head & (stripe.Changes.Length - 1);
-                var entry = stripe.Changes[index]!;
-                _policy.Reconcile(entry, Volatile.Read(ref entry.Retired));
-                stripe.Changes[index] = null;
-                if (stripe.Applied < long.MaxValue)
-                    stripe.Applied++;
-                stripe.Head = unchecked(stripe.Head + 1);
+                var entry = changes[unchecked(start + applied) & (changes.Length - 1)]!;
+                ReconcileLocked(entry);
+                applied++;
             }
         }
-        _policy.FinishChanges();
+        finally
+        {
+            stripe.Release(applied);
+        }
     }
+}
+
+// A generic type cannot declare an explicit layout. The tail also keeps
+// one stripe apart from the next on the heap.
+[StructLayout(LayoutKind.Explicit, Size = 256)]
+internal struct PolicyCursors
+{
+    [FieldOffset(128)]
+    internal long Applied;
+
+    [FieldOffset(136)]
+    internal int Head;
+
+    [FieldOffset(140)]
+    internal int Cut;
 }

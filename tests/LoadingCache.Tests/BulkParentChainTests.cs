@@ -389,6 +389,7 @@ public sealed class BulkParentChainTests
         new(
             new CacheEngineOptions<TKey, TValue>
             {
+                SupportsBulkLoading = true,
                 MaximumSize = 8192,
                 MaxConcurrentLoads = 4,
                 MaxPendingLoadKeys = 8192,

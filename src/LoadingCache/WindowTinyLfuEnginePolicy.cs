@@ -52,9 +52,6 @@ internal sealed class WindowTinyLfuEnginePolicy : IDisposable
     private bool _evictionPending;
     private List<PolicyNode<PolicyEntry>>? _writeVictims;
     private int _bulkCursor;
-    private int _previousWriter;
-    private int _sameWriterCount;
-    private bool _previousPressure;
 
     // Keep the ordinary hit down to the same single mode check as cold start.
     private const int Buffered = 0;
@@ -140,7 +137,6 @@ internal sealed class WindowTinyLfuEnginePolicy : IDisposable
 
         lock (_policyGate)
         {
-            _sameWriterCount = 0;
             ResetReadBurstLocked();
             FlushRecentLocked();
             FlushWritesLocked();
@@ -324,13 +320,11 @@ internal sealed class WindowTinyLfuEnginePolicy : IDisposable
 
     internal long WindowMaximum => _policy.WindowMaximum;
 
-    internal void PublishUnit(PolicyEntry token)
+    internal void BeginPublication(PolicyEntry token)
     {
         BeginChanges();
-        if (_readMode == Recent)
+        if (_readMode == Recent && token.Node is null)
             Volatile.Write(ref token.Observed, -1);
-        Reconcile(token, false);
-        FinishChanges();
     }
 
     internal void BeginChanges()
@@ -349,7 +343,7 @@ internal sealed class WindowTinyLfuEnginePolicy : IDisposable
     internal void FinishChanges()
     {
         Debug.Assert(Monitor.IsEntered(_policyGate));
-        if (!_policy.AdaptationDue)
+        if (!_policy.MaintenanceDue)
             return;
         FlushRecentLocked();
         Process(_policy.Maintain());
@@ -357,16 +351,16 @@ internal sealed class WindowTinyLfuEnginePolicy : IDisposable
 
     private void EnableRecentIfEligible()
     {
-        if (_readMode == Buffered && _policy.WindowMaximum >= 2 * RecentCapacity)
+        if (_unitWeight && _readMode == Buffered && _policy.WindowMaximum >= 2 * RecentCapacity)
         {
             _recent ??= new PolicyEntry?[RecentCapacity];
             Volatile.Write(ref _readMode, Recent);
         }
     }
 
-    // Only untimed unit entries use the concurrent handoff. An identity
-    // can be published once and then retired, never made live again. A
-    // retired publish cancels even if its removal is still in transit.
+    // Follow the latest state of one identity. A retired publish cancels even
+    // if its removal is still in transit. A refresh can change the weight, or
+    // admit an entry again that expired while it was loading.
     internal void Reconcile(PolicyEntry token, bool retired)
     {
         Debug.Assert(Monitor.IsEntered(_policyGate));
@@ -379,25 +373,29 @@ internal sealed class WindowTinyLfuEnginePolicy : IDisposable
             }
             return;
         }
-        if (token.Node is not null)
+        long weight = _unitWeight ? 1 : token.LatestWeight;
+        if (token.Node is { } current)
+        {
+            if (current.Weight != weight)
+                Process(_policy.UpdateWeight(current, weight));
             return;
+        }
         if (_readMode == Recent)
         {
             ReplayRecentLocked(_nextRecent);
             if (_policy.WindowHead?.Value.Observed is < 0)
                 FlushRecentLocked();
         }
-        token.Node = token;
+        var node = NewNode(token, weight);
+        token.Node = node;
         if (_policy.CanAdmitUnit)
-            ProcessVictim(_policy.AdmitOne(token));
-        else if (_policy.CanFill(1))
-        {
-            _policy.FillOne(token);
-            EnableReadRecordingIfInitializedLocked();
-        }
+            ProcessVictim(_policy.AdmitOne(node));
         else
         {
-            Process(_policy.Add(token));
+            if (_policy.CanFill(1))
+                _policy.FillOne(node);
+            else
+                Process(_policy.Add(node));
             EnableReadRecordingIfInitializedLocked();
         }
 
@@ -416,7 +414,7 @@ internal sealed class WindowTinyLfuEnginePolicy : IDisposable
                 return;
             int hits = ~Interlocked.Exchange(ref token.Observed, 0);
             if (hits > 0)
-                _policy.RecordAccess(token, hits);
+                _policy.RecordAccess(node, hits);
         }
     }
 
@@ -608,48 +606,7 @@ internal sealed class WindowTinyLfuEnginePolicy : IDisposable
     /// </summary>
     public bool HasPendingWrites => _pendingWrites.Queued != 0;
 
-    // A stream of additions from one thread can keep starting a worker
-    // competing for the gate this writer already owns. Help only after
-    // releasing the entry monitor. Preserve read-before-write ordering.
-    internal void AssistSingleWriteLocked(bool forceWriteMaintenance)
-    {
-        Debug.Assert(Monitor.IsEntered(_policyGate));
-        if (_pendingWrites.Queued == 0)
-            return;
-        bool pressure = _writeCapacityPressure != 0;
-        int writer = Environment.CurrentManagedThreadId;
-        if (forceWriteMaintenance || _previousWriter != writer || _previousPressure != pressure)
-        {
-            _previousPressure = pressure;
-            _previousWriter = writer;
-            _sameWriterCount = 0;
-            return;
-        }
-        // Batch across multiple writers. Assist only after at least one full
-        // drain budget from the same writer under the same capacity conditions.
-        if (_sameWriterCount < MaximumWriteDrainPerPass)
-        {
-            _sameWriterCount++;
-            return;
-        }
-        // Respect the normal start threshold during a fill. At capacity
-        // only a single, isolated admission is eligible for assistance.
-        int batch = pressure ? 1 : _writeMaintenanceThreshold;
-        if (
-            _pendingWrites.Queued != batch
-            || batch > MaximumWriteDrainPerPass
-            || _evictionPending
-            || _readDrainRequested
-            || Volatile.Read(ref _writeMaintenanceSignal) != 0
-            || Volatile.Read(ref _maintenanceSignal) != 0
-        )
-            return;
-
-        if (!TryReplayBeforeAdmissionLocked(out _))
-            return;
-        DrainWritesLocked(batch);
-        Process(_policy.Maintain());
-    }
+    internal bool WriteMaintenanceRequested => Volatile.Read(ref _writeMaintenanceSignal) != 0;
 
     private void AdvanceObservationWindowLocked(int step)
     {
@@ -1047,15 +1004,7 @@ internal sealed class WindowTinyLfuEnginePolicy : IDisposable
             return;
         }
 
-        if (token.OwnerId == 0)
-        {
-            token.SetWeight(write.Weight);
-            node = token;
-        }
-        else
-        {
-            node = new PolicyNode<PolicyEntry>.Standalone(token, write.Weight, token.Hash);
-        }
+        node = NewNode(token, write.Weight);
         token.Node = node;
         IReadOnlyList<PolicyNode<PolicyEntry>> added;
         try
@@ -1072,16 +1021,17 @@ internal sealed class WindowTinyLfuEnginePolicy : IDisposable
         }
     }
 
-    private int DrainAccessesLocked(int budget)
+    // An entry is its own first node. A retired node cannot be admitted again.
+    private static PolicyNode<PolicyEntry> NewNode(PolicyEntry token, long weight)
     {
-        int reads = _pendingAccesses.DrainTo(_accessConsumer, budget);
-        if (reads != 0 && (_pendingWrites.Queued == 0 || reads == MaximumReadDrainPerPass))
-        {
-            // A read-only or full read batch ends the pressure streak.
-            _sameWriterCount = 0;
-        }
-        return reads;
+        if (token.OwnerId != 0)
+            return new PolicyNode<PolicyEntry>.Standalone(token, weight, token.Hash);
+        token.SetWeight(weight);
+        return token;
     }
+
+    private int DrainAccessesLocked(int budget) =>
+        _pendingAccesses.DrainTo(_accessConsumer, budget);
 
     private bool UpdateMaintenanceSignalLocked()
     {
@@ -1134,7 +1084,6 @@ internal sealed class WindowTinyLfuEnginePolicy : IDisposable
     {
         _recent = null;
         _nextRecent = 0;
-        _sameWriterCount = 0;
         WindowTinyLfuPolicy<PolicyEntry> replacement = CreatePolicy();
         while (_policy.RetireFirst() is { } node)
         {

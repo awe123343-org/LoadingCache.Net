@@ -13,12 +13,12 @@ independent of the release input.
 ```sh
 run="artifacts/package/$(date +%Y%m%d-%H%M%S)"
 uv run --no-project python tools/pack-release.py --local-validation \
-  --version 0.5.0 --output "$run"
+  --version 0.6.0 --output "$run"
 uv run --no-project python tools/package-consumers.py \
   --feed "$run/packages" --output "$run-consumers" \
   --core-id LoadingCache.LocalValidation \
   --di-id LoadingCache.Extensions.DependencyInjection.LocalValidation \
-  --version 0.5.0
+  --version 0.6.0
 ```
 
 Check both package and symbol archives. A local pass still leaves remote

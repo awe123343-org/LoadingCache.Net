@@ -25,6 +25,7 @@ public sealed class WriteMaintenanceBackstopTests
             clock,
             hooks: new LoadingCacheTestHooks
             {
+                WritePacingClock = clock,
                 BeforeEntryPublicationCommit = _ =>
                 {
                     if (Interlocked.Increment(ref publications) == 1)
@@ -379,6 +380,7 @@ public sealed class WriteMaintenanceBackstopTests
             clock,
             hooks: new LoadingCacheTestHooks
             {
+                WritePacingClock = clock,
                 AfterPolicyMaintenance = () =>
                 {
                     if (Interlocked.Increment(ref passes) == 1)
@@ -451,6 +453,7 @@ public sealed class WriteMaintenanceBackstopTests
         using var engine = new CacheEngine<int, string>(
             new CacheEngineOptions<int, string>
             {
+                SupportsBulkLoading = true,
                 MaximumSize = mode == "weighted" ? null : 1_024,
                 MaximumWeight = mode == "weighted" ? 1_024 : null,
                 MaximumResidentCount = mode == "weighted" ? 1_024 : null,
@@ -479,6 +482,19 @@ public sealed class WriteMaintenanceBackstopTests
             .Timers.SelectMany(timer => timer.Delays)
             .Should()
             .NotContain(TimeSpan.FromMilliseconds(1));
+
+        // The same writer now services its own writes. Nothing is left for
+        // a worker that would contend with it, and the bound still holds.
+        // An exclusive pass proves that no earlier request is outstanding.
+        cache.CleanUp();
+        long requests = engine.GetMaintenanceStatistics().Requests;
+        for (int key = 2; key < 2_050; key++)
+        {
+            cache.Put(key, "value");
+            engine.GetPolicyWriteBufferStatistics().Queued.Should().Be(0);
+            engine.EstimatedCount.Should().BeLessThanOrEqualTo(1_024);
+        }
+        engine.GetMaintenanceStatistics().Requests.Should().Be(requests);
         engine.AssertInvariants();
     }
 
@@ -628,7 +644,12 @@ public sealed class WriteMaintenanceBackstopTests
     {
         var clock = new TrackingClock();
         using var engine = new CacheEngine<int, object>(
-            new CacheEngineOptions<int, object> { MaximumSize = 1_024, TimeProvider = clock }
+            new CacheEngineOptions<int, object>
+            {
+                SupportsBulkLoading = true,
+                MaximumSize = 1_024,
+                TestHooks = new LoadingCacheTestHooks { WritePacingClock = clock },
+            }
         );
         using var cache = new Cache<int, object>(engine);
         WeakReference retired = PutAndClear(cache);
@@ -677,10 +698,13 @@ public sealed class WriteMaintenanceBackstopTests
             {
                 MaximumSize = maximum,
                 MaxConcurrentLoads = 1,
-                SupportsBulkLoading = false,
+                // Key stripes own their deferral. Bulk loading still shares one FIFO.
+                SupportsBulkLoading = true,
+                MaxPendingLoadKeys = 1,
+                MaximumBulkKeys = 1,
                 TimeProvider = clock,
                 MaintenanceScheduler = scheduler,
-                TestHooks = hooks,
+                TestHooks = hooks ?? new LoadingCacheTestHooks { WritePacingClock = clock },
                 MaintenanceWriteBufferCapacity = capacity,
             }
         );
@@ -709,7 +733,12 @@ public sealed class WriteMaintenanceBackstopTests
         try
         {
             var engine = new CacheEngine<int, object>(
-                new CacheEngineOptions<int, object> { MaximumSize = 1_024, TimeProvider = clock }
+                new CacheEngineOptions<int, object>
+                {
+                    SupportsBulkLoading = true,
+                    MaximumSize = 1_024,
+                    TestHooks = new LoadingCacheTestHooks { WritePacingClock = clock },
+                }
             );
             var cache = new Cache<int, object>(engine);
             object value = new();

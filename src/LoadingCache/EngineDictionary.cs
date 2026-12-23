@@ -135,7 +135,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
         ThrowIfDisposed();
         using SynchronousEvictionScope evictionScope = BeginSynchronousEvictionScope();
         uint hash = _entries.Hash(key);
-        using (EnterKey(hash))
+        using (EnterKey(hash, 1))
         {
             ThrowIfDisposedLocked();
             if (!IsVacantLocked(key, hash))
@@ -144,7 +144,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
 
         long weight = ComputeWeight(key, value);
         TimeSpan duration = ComputeCreateDuration(key, value);
-        using (EnterKey(hash, 1))
+        using (EnterKey(hash, 2))
         {
             ThrowIfDisposedLocked();
             if (!IsVacantLocked(key, hash))

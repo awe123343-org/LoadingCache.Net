@@ -40,6 +40,9 @@ internal sealed partial class CacheEngine<TKey, TValue> : IDisposable
     private readonly bool _useFixedWriteSnapshots;
     private readonly bool _hasAutomaticRefresh;
     private readonly bool _deferWriteMaintenance;
+
+    // Every write of these configurations is due for maintenance at once.
+    private readonly bool _assistImmediateWrites;
     private readonly bool _recordStatistics;
     private readonly bool _enableExpirationScheduler;
     private readonly ITimer? _expirationTimer;
@@ -48,6 +51,9 @@ internal sealed partial class CacheEngine<TKey, TValue> : IDisposable
     private TimerWheel<Entry>? _expirationWheel;
     private long _expirationOriginTimestamp;
     private ulong _expirationNow;
+
+    // The clock sample behind _expirationNow. One policy pass uses it throughout.
+    private long _expirationTimestamp;
     private bool _expirationClockInitialized;
     private int _expirationTimerRunning;
     private int _expirationTimerRearmRequested;
@@ -284,25 +290,36 @@ internal sealed partial class CacheEngine<TKey, TValue> : IDisposable
                     RemovalListener: null,
                     EvictionListener: null,
                 };
+        _assistImmediateWrites = !_deferWriteMaintenance && options.MaintenanceScheduler is null;
+        // The rest runs a lease or a timer with every change, or changes
+        // identity without one, so its callers would only wait later.
+        bool independent =
+            options is
+            {
+                SupportsBulkLoading: false,
+                WeakKeys: false,
+                WeakValues: false,
+                OnValueRetired: null,
+                EnableExpirationScheduler: false,
+                MaintenanceScheduler: null,
+            };
+        // A private load has no pause between installation and start.
         _deferSyncFlight =
-            _useConcurrentResidentWrites
-            && _deferWriteMaintenance
-            && _loadTimeoutTicks < 0
-            && _weigher is null
-            && ReferenceEquals(_timeProvider, TimeProvider.System);
+            independent && _loadTimeoutTicks < 0 && _testHooks?.AfterFlightInstalled is null;
         // A replacement can publish a removal and an insertion under
         // the same key lock. Tiny or irregular internal buffers keep
         // their configured FIFO instead of rounding up their bound.
         int bufferCapacity = options.MaintenanceWriteBufferCapacity ?? DefaultWriteCapacity;
-        bool independent =
-            _deferSyncFlight
-            && bufferCapacity >= 4 * StripeCount
+        independent &=
+            bufferCapacity >= 4 * StripeCount
             && System.Numerics.BitOperations.IsPow2(bufferCapacity);
         int stripes = independent ? StripeCount : 1;
         _stripeCapacity = independent
             ? (
                 options.MaintenanceWriteBufferCapacity
-                ?? ConcurrentWriteCapacity(options.MaximumSize!.Value)
+                ?? ConcurrentWriteCapacity(
+                    options.MaximumSize ?? options.MaximumResidentCount!.Value
+                )
             ) / stripes
             : 0;
         _singleLoadLimit = independent
@@ -353,6 +370,7 @@ internal sealed partial class CacheEngine<TKey, TValue> : IDisposable
         {
             _expirationOriginTimestamp = _timeProvider.GetTimestamp();
             _oldestDictionaryWrite = _oldestDictionaryAccess = _expirationOriginTimestamp;
+            _expirationTimestamp = _expirationOriginTimestamp;
             _expirationClockInitialized = true;
             _expirationWheel = new TimerWheel<Entry>();
             if (_enableExpirationScheduler)
@@ -523,7 +541,6 @@ internal sealed partial class CacheEngine<TKey, TValue> : IDisposable
     {
         using (EnterExclusive())
         {
-            AssertExpirationInvariantsLocked();
             _policy.AssertInvariants();
             WriteBufferStatistics writes = ChangesSnapshot();
             if (
@@ -539,12 +556,12 @@ internal sealed partial class CacheEngine<TKey, TValue> : IDisposable
             )
                 throw new InvalidOperationException("Unaccounted policy write.");
             bool quiescent = writes.Queued == 0;
+            AssertExpirationInvariantsLocked(quiescent);
             int mappedResidents = 0;
             int reserved = 0;
             int privateRunning = _stripes.Sum(static stripe => stripe.Executing);
             int privateLoads = _stripes.Sum(static stripe => stripe.Reserved);
             int running = privateRunning;
-            int waiting = 0;
             int executing = 0;
             foreach (Entry entry in _entries.Snapshot())
             {
@@ -571,19 +588,13 @@ internal sealed partial class CacheEngine<TKey, TValue> : IDisposable
                                 "A quiescent resident mapping has no live policy node."
                             );
                     }
-                    if (
-                        entry.Flight is { IsRefresh: false }
-                        || entry.InstalledFactory is not null
-                        || entry.IsPrivateLoadRunning
-                    )
+                    if (entry.Flight is { IsRefresh: false } || entry.IsPrivateLoadRunning)
                     {
                         throw new InvalidOperationException(
                             "A resident entry retained a flight ownership record."
                         );
                     }
                 }
-                else if (entry.InstalledFactory is not null)
-                    waiting++;
                 else if (entry.IsPrivateLoadRunning)
                     executing++;
                 else if (
@@ -628,7 +639,7 @@ internal sealed partial class CacheEngine<TKey, TValue> : IDisposable
             int pending = PendingLoadKeyCountLocked();
             if (
                 running != RunningLoadCount
-                || waiting > privateLoads - privateRunning
+                || privateLoads != privateRunning
                 || executing > privateRunning
                 || ReservationCountLocked > _maxConcurrentLoads
                 || (_singleLoadLimit != int.MaxValue && _claimedLoads != ReservationCountLocked)

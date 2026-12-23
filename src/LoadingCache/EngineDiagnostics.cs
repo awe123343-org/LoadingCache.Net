@@ -11,20 +11,25 @@ internal sealed partial class CacheEngine<TKey, TValue>
 {
     private StripedCacheCounters? _counters;
     private EngineMetrics? _metrics;
-    private BoundedNotificationDispatcher<ListenerEvent>? _listenerDispatcher;
+    private BoundedNotificationDispatcher<RemovalNotification<TKey, TValue>>? _listenerDispatcher;
     private Action<RemovalNotification<TKey, TValue>>? _removalListener;
     private Action<RemovalNotification<TKey, TValue>>? _evictionListener;
     private readonly object _notificationGate = new();
-    private readonly Queue<ListenerEvent> _pendingNotifications = [];
+    private readonly Queue<RemovalNotification<TKey, TValue>> _pendingNotifications = [];
+    private const int NotificationChunk = 64;
     private int _notificationFlushScheduled;
     private int _notificationsDisposed;
     private int _notificationCapacity;
+    private bool _observesRemovals;
     private long _pendingDroppedFull;
     private long _pendingDroppedSchedule;
     private long _pendingDroppedShutdown;
 
     [ThreadStatic]
     private static EvictionScope? _currentEvictionScope;
+
+    [ThreadStatic]
+    private static EvictionScope? _spareEvictionScope;
 
     private void InitializeDiagnostics(CacheEngineOptions<TKey, TValue> options)
     {
@@ -46,11 +51,13 @@ internal sealed partial class CacheEngine<TKey, TValue>
             }
 
             _notificationCapacity = options.NotificationCapacity;
-            _listenerDispatcher = new BoundedNotificationDispatcher<ListenerEvent>(
-                options.NotificationCapacity,
-                DispatchListenerEvent,
-                options.NotificationScheduler
-            );
+            _observesRemovals = true;
+            if (_removalListener is not null)
+            {
+                _listenerDispatcher = new BoundedNotificationDispatcher<
+                    RemovalNotification<TKey, TValue>
+                >(options.NotificationCapacity, DispatchRemoval, options.NotificationScheduler);
+            }
         }
 
         if (options.EnableMetrics)
@@ -339,7 +346,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
             return false;
         }
 
-        if (_listenerDispatcher is null)
+        if (!_observesRemovals)
         {
             return false;
         }
@@ -355,32 +362,22 @@ internal sealed partial class CacheEngine<TKey, TValue>
             entry.ResidentWeight
         );
 
+        // The removal listener has an independent bounded delivery path.
+        // Reliable eviction delivery must not depend on its queue.
+        QueueRemovalLocked(notification);
         if (eviction && _evictionListener is not null)
         {
             EvictionScope? scope = _currentEvictionScope;
             if (scope is not null && ReferenceEquals(scope.Owner, this))
             {
-                // The removal listener has an independent bounded delivery path.
-                // Reliable eviction delivery must not depend on its queue.
-                if (_removalListener is not null)
-                {
-                    QueueListenerEventLocked(new ListenerEvent(notification, IsEviction: false));
-                }
-
                 scope.Add(notification);
                 return false;
             }
 
             synchronousEviction = notification;
-            if (_removalListener is not null)
-            {
-                QueueListenerEventLocked(new ListenerEvent(notification, IsEviction: false));
-            }
-
             return true;
         }
 
-        QueueListenerEventLocked(new ListenerEvent(notification, eviction));
         return false;
     }
 
@@ -398,17 +395,9 @@ internal sealed partial class CacheEngine<TKey, TValue>
 
         try
         {
-            if (ExecutionContext.IsFlowSuppressed())
-            {
-                listener(notification);
-            }
-            else
-            {
-                using (ExecutionContext.SuppressFlow())
-                {
-                    listener(notification);
-                }
-            }
+            // Let the context flow. Work that the listener waits for must see
+            // the loads it runs under, or it could join one of them.
+            listener(notification);
         }
         catch
         {
@@ -419,27 +408,42 @@ internal sealed partial class CacheEngine<TKey, TValue>
     private SynchronousEvictionScope BeginSynchronousEvictionScope(bool completePolicyWrites = true)
     {
         // Key stripes schedule their own writes at key release. Only the
-        // coordinated configuration has listeners or a separate write FIFO.
-        if (HasKeyStripes)
-            return default;
+        // coordinated configuration has a separate write FIFO.
+        completePolicyWrites &= !HasKeyStripes;
         if (_evictionListener is null)
         {
             return new SynchronousEvictionScope(completePolicyWrites ? this : null, null);
         }
 
-        EvictionScope? previous = _currentEvictionScope;
-        var scope = new EvictionScope(this, previous);
+        // Most operations capture nothing. Keep one released scope per thread
+        // instead of allocating for each of them.
+        EvictionScope scope = _spareEvictionScope ?? new EvictionScope();
+        _spareEvictionScope = null;
+        scope.Owner = this;
+        scope.Parent = _currentEvictionScope;
         _currentEvictionScope = scope;
         return new SynchronousEvictionScope(completePolicyWrites ? this : null, scope);
     }
 
-    private sealed class EvictionScope(CacheEngine<TKey, TValue> owner, EvictionScope? parent)
+    private sealed class EvictionScope
     {
+        private const int MaxRetainedNotifications = 256;
         private List<RemovalNotification<TKey, TValue>>? _notifications;
 
-        internal CacheEngine<TKey, TValue> Owner { get; } = owner;
+        internal CacheEngine<TKey, TValue>? Owner { get; set; }
 
-        internal EvictionScope? Parent { get; } = parent;
+        internal EvictionScope? Parent { get; set; }
+
+        // A callback can run other operations of this cache, which then use
+        // scopes of their own. This one must not keep the cache alive.
+        internal void Release()
+        {
+            Owner = null;
+            Parent = null;
+            _spareEvictionScope = this;
+        }
+
+        internal bool HasPending => _notifications is { Count: > 0 };
 
         internal void Add(RemovalNotification<TKey, TValue> notification) =>
             (_notifications ??= []).Add(notification);
@@ -455,9 +459,18 @@ internal sealed partial class CacheEngine<TKey, TValue>
             if (_notifications is { Count: > 0 } notifications)
             {
                 _notifications = null;
-                foreach (RemovalNotification<TKey, TValue> notification in notifications)
+                try
                 {
-                    Owner.DispatchSynchronousEviction(notification);
+                    foreach (RemovalNotification<TKey, TValue> notification in notifications)
+                    {
+                        Owner!.DispatchSynchronousEviction(notification);
+                    }
+                }
+                finally
+                {
+                    notifications.Clear();
+                    if (notifications.Capacity <= MaxRetainedNotifications)
+                        _notifications ??= notifications;
                 }
             }
 
@@ -473,6 +486,8 @@ internal sealed partial class CacheEngine<TKey, TValue>
         EvictionScope? scope
     ) : IDisposable
     {
+        internal bool HasPending => scope is not null && scope.HasPending;
+
         internal void Dispatch(bool force = false)
         {
             mutationOwner?.CompletePolicyWriteBoundary(force);
@@ -496,6 +511,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
             // detached before invoking user code, so callback re-entry cannot append to a batch
             // that is currently being drained.
             scope.Dispatch();
+            scope.Release();
         }
     }
 
@@ -530,11 +546,13 @@ internal sealed partial class CacheEngine<TKey, TValue>
             RemovalCause.Replaced,
             weight
         );
-        QueueListenerEventLocked(new ListenerEvent(notification, IsEviction: false));
+        QueueRemovalLocked(notification);
     }
 
-    private void QueueListenerEventLocked(ListenerEvent listenerEvent)
+    private void QueueRemovalLocked(RemovalNotification<TKey, TValue> notification)
     {
+        if (_listenerDispatcher is null)
+            return;
         bool schedule = false;
         lock (_notificationGate)
         {
@@ -552,7 +570,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
                 return;
             }
 
-            _pendingNotifications.Enqueue(listenerEvent);
+            _pendingNotifications.Enqueue(notification);
             if (_notificationFlushScheduled == 0)
             {
                 _notificationFlushScheduled = 1;
@@ -614,26 +632,29 @@ internal sealed partial class CacheEngine<TKey, TValue>
         }
     }
 
+    // Moves events in chunks, so that a busy writer meets this thread at the
+    // gate once per chunk. Custom schedulers still run outside every cache lock.
     private void FlushNotificationHandoff()
     {
+        var chunk = new RemovalNotification<TKey, TValue>[NotificationChunk];
         while (true)
         {
-            ListenerEvent listenerEvent;
+            int count = 0;
             lock (_notificationGate)
             {
-                if (_pendingNotifications.Count == 0)
+                while (count < chunk.Length && _pendingNotifications.TryDequeue(out var next))
+                    chunk[count++] = next;
+                if (count == 0)
                 {
                     _notificationFlushScheduled = 0;
                     return;
                 }
-
-                listenerEvent = _pendingNotifications.Dequeue();
             }
 
             if (Volatile.Read(ref _notificationsDisposed) != 0)
             {
-                RecordCounter(CacheCounterKind.ListenerDrops);
-                AddPendingDrop(ref _pendingDroppedShutdown);
+                RecordCounter(CacheCounterKind.ListenerDrops, count);
+                AddPendingDrop(ref _pendingDroppedShutdown, count);
                 continue;
             }
 
@@ -642,39 +663,21 @@ internal sealed partial class CacheEngine<TKey, TValue>
             // with their individual causes by the notification snapshot;
             // recording a second engine-side drop here would double-count the
             // same event.
-            _ = _listenerDispatcher!.TryEnqueue(listenerEvent);
+            _listenerDispatcher!.Enqueue(chunk.AsSpan(0, count));
+            Array.Clear(chunk, 0, count);
         }
     }
 
-    private void DispatchListenerEvent(ListenerEvent listenerEvent)
+    private void DispatchRemoval(RemovalNotification<TKey, TValue> notification)
     {
-        Exception? firstFailure = null;
-        if (listenerEvent.IsEviction)
-        {
-            try
-            {
-                _evictionListener?.Invoke(listenerEvent.Notification);
-            }
-            catch (Exception exception)
-            {
-                RecordCounter(CacheCounterKind.ListenerFailures);
-                firstFailure = exception;
-            }
-        }
-
         try
         {
-            _removalListener?.Invoke(listenerEvent.Notification);
+            _removalListener!(notification);
         }
-        catch (Exception exception)
+        catch
         {
             RecordCounter(CacheCounterKind.ListenerFailures);
-            firstFailure ??= exception;
-        }
-
-        if (firstFailure is not null)
-        {
-            throw firstFailure;
+            throw;
         }
     }
 
@@ -711,11 +714,6 @@ internal sealed partial class CacheEngine<TKey, TValue>
 
         _metrics?.Dispose();
     }
-
-    private readonly record struct ListenerEvent(
-        RemovalNotification<TKey, TValue> Notification,
-        bool IsEviction
-    );
 
     private sealed class EngineMetrics : IDisposable
     {

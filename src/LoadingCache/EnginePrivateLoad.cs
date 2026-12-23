@@ -8,39 +8,41 @@ internal sealed partial class CacheEngine<TKey, TValue>
     where TValue : notnull
 {
     // A synchronous caller already owns its stack and the exact placeholder.
-    // Until another caller can observe its result, it needs no wait object.
-    // Revocation can detach the entry, so both counts outlive membership.
+    // It installs and starts under one key lock, so no caller can observe a
+    // private load that still needs a helper. Until another caller can
+    // observe its result, it needs no wait object. Revocation can detach
+    // the entry, so both counts outlive membership.
     private readonly bool _deferSyncFlight;
 
-    private Flight JoinPendingLocked(Entry entry) => entry.Flight ?? ShareInstallationLocked(entry);
+    private Flight JoinPendingLocked(Entry entry) => entry.Flight ?? SharePrivateLoadLocked(entry);
 
-    private SyncFlight ShareInstallationLocked(Entry entry)
+    private void StartPrivateLoadLocked(Entry entry)
+    {
+        entry.StartPrivateLoad();
+        var stripe = ForHash(entry.Hash);
+        stripe.Reserved++;
+        stripe.Running++;
+        stripe.Executing++;
+    }
+
+    // Transfer the running permit. No waiter may start the loader again.
+    private SyncFlight SharePrivateLoadLocked(Entry entry)
     {
         if (entry.Flight is SyncFlight existing)
             return existing;
 
-        var factory = entry.InstalledFactory;
-        var shared = new SyncFlight(entry.StrongKey, entry.Epoch, factory) { Mapping = entry };
-        if (factory is null)
+        Debug.Assert(entry.IsPrivateLoadRunning);
+        var shared = new SyncFlight(entry.StrongKey, entry.Epoch, null)
         {
-            Debug.Assert(entry.IsPrivateLoadRunning);
-            // Transfer the running permit. No waiter may start the loader again.
-            shared.Executing = true;
-            shared.Started = shared.StartRequested = 1;
-            ForHash(entry.Hash).Executing--;
-        }
-        else if (!entry.Retired && entry.Epoch == _epoch)
-        {
-            // A helper can finish and a refresh can start before the installer
-            // resumes. Keep the old placeholder as the installer's receipt.
-            var live = CreateLoadingEntry(entry.StrongKey, shared);
-            live.InitializePolicyHash(entry.Hash);
-            if (!_entries.TryExchangeExact(entry, live))
-                throw new InvalidOperationException("Lost the installed load.");
-            Volatile.Write(ref entry.Retired, true);
-        }
+            Mapping = entry,
+            Executing = true,
+            Started = 1,
+            StartRequested = 1,
+        };
         entry.Flight = shared;
-        ForHash(entry.Hash).Reserved--;
+        var stripe = ForHash(entry.Hash);
+        stripe.Executing--;
+        stripe.Reserved--;
         RegisterFlightLocked(shared);
         // Shutdown may already have taken its snapshot of the shared registry.
         if (_disposed != 0)
@@ -48,31 +50,13 @@ internal sealed partial class CacheEngine<TKey, TValue>
         return shared;
     }
 
-    private TValue RunInstalledLoad(Entry entry, Func<TKey, TValue> factory)
+    private TValue RunPrivateLoad(Entry entry, Func<TKey, TValue> factory)
     {
-        SyncFlight? shared;
-        using (EnterKey(entry.Hash))
-        {
-            shared = entry.Flight as SyncFlight;
-            if (shared is null && _disposed != 0)
-                shared = ShareInstallationLocked(entry);
-            if (shared is null)
-            {
-                entry.StartPrivateLoad();
-                var stripe = ForHash(entry.Hash);
-                stripe.Running++;
-                stripe.Executing++;
-            }
-        }
-
-        if (shared is not null)
-        {
-            StartSyncFlight(shared);
-            return shared.Wait();
-        }
-
         long start = 0;
         TValue value;
+        long weight;
+        long timestamp;
+        TimeSpan duration;
         try
         {
             if (_counters is not null)
@@ -83,22 +67,36 @@ internal sealed partial class CacheEngine<TKey, TValue>
             value = InvokeSyncFactory(factory, entry.StrongKey);
             if (value is null)
                 throw new InvalidOperationException("The loading delegate returned a null value.");
+            weight = ComputeWeight(entry.StrongKey, value);
+            duration = ComputeCreateDuration(entry.StrongKey, value);
+            timestamp = GetPublicationTimestamp();
         }
         catch (Exception error)
         {
+            SyncFlight shared;
             using (EnterKey(entry.Hash))
                 shared = ShareRunningLocked(entry, start);
             CompleteFailure(shared, error, error is OperationCanceledException);
             return shared.Wait();
         }
 
-        return CompletePrivateLoad(entry, value, start);
+        return CompletePrivateLoad(entry, value, weight, timestamp, duration, start);
     }
 
-    private TValue CompletePrivateLoad(Entry entry, TValue value, long start)
+    private TValue CompletePrivateLoad(
+        Entry entry,
+        TValue value,
+        long weight,
+        long timestamp,
+        TimeSpan duration,
+        long start
+    )
     {
         SyncFlight? shared = null;
         bool force = false;
+        using SynchronousEvictionScope evictionScope = BeginSynchronousEvictionScope(
+            completePolicyWrites: false
+        );
         using (EnterPublication(entry.Hash, out force))
         {
             // All removals retire this identity. A helper may have taken
@@ -122,8 +120,8 @@ internal sealed partial class CacheEngine<TKey, TValue>
                 try
                 {
                     entry.PublicationPending = true;
-                    entry.SetPublication(value, false, 1, 0, TimeSpan.MaxValue);
-                    PublishReadyLocked(entry, value, 0);
+                    entry.SetPublication(value, false, weight, timestamp, duration);
+                    PublishReadyLocked(entry, value, timestamp);
                 }
                 catch
                 {
@@ -145,7 +143,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
 
         if (shared is not null)
         {
-            CompleteSuccess(shared, value);
+            CompleteSuccess(shared, value, (weight, duration));
             return shared.Wait();
         }
 
@@ -188,7 +186,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
 
     private SyncFlight ShareRunningLocked(Entry entry, long timestamp)
     {
-        var flight = ShareInstallationLocked(entry);
+        var flight = SharePrivateLoadLocked(entry);
         if (_counters is not null)
         {
             flight.LoadStartTimestamp = timestamp;

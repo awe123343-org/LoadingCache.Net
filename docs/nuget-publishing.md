@@ -5,11 +5,11 @@ One managed core package contains `lib/net8.0/LoadingCache.dll` for .NET 8, .NET
 ## Release triggers and versions
 
 The root `VERSION` file selects the official base version for both packages.
-For 0.5.0 it advances from 0.2.0. Review [release readiness](release-readiness.md)
+For 0.6.0 it advances from 0.5.0. Review [release readiness](release-readiness.md)
 before merging a version change into `main`.
 
 - Push a changed `VERSION` to `main` to publish that official version. It must increase over the previous value and must not precede existing official version tags. Adding the file starts the first release.
-- Run [NuGet release](https://github.com/awe123343-org/LoadingCache.Net/actions/workflows/publish-nuget.yml) manually on `main` to publish the next patch with `-alpha.<run_number>.<run_attempt>`. With a base of `0.5.0` the workflow selects `0.5.1-alpha.<run>.<attempt>` automatically.
+- Run [NuGet release](https://github.com/awe123343-org/LoadingCache.Net/actions/workflows/publish-nuget.yml) manually on `main` to publish the next patch with `-alpha.<run_number>.<run_attempt>`. With a base of `0.6.0` the workflow selects `0.6.1-alpha.<run>.<attempt>` automatically.
 - Manual dispatch defaults to `alpha`; the explicit `official` choice retries publication of the current VERSION after inspection of any partial uploads. An existing reserved tag is accepted only for the same source SHA and only when no draft or published GitHub Release exists.
 - Other pushes run correctness CI without publishing. PRs, other branches, tags and forks cannot publish.
 

@@ -9,7 +9,7 @@
       >$(LoadingCacheDependencyInjectionPackageId)</PackageId>
     <Version Condition="'$(Version)' == '' and '$(PackageVersion)' != ''"
       >$(PackageVersion)</Version>
-    <Version Condition="'$(Version)' == ''">0.5.0</Version>
+    <Version Condition="'$(Version)' == ''">0.6.0</Version>
     <PackageVersion Condition="'$(PackageVersion)' == ''">$(Version)</PackageVersion>
     <Authors Condition="'$(Authors)' == ''">UNCONFIRMED-PACKAGE-AUTHOR</Authors>
     <PackageLicenseExpression>Apache-2.0</PackageLicenseExpression>

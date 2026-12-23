@@ -359,6 +359,7 @@ public sealed class FeatureCombinationStabilityTests
                 new CacheEngineOptions<Key, Payload>
                 {
                     MaximumSize = Maximum,
+                    SupportsBulkLoading = true,
                     MaxConcurrentLoads = LoadLimit,
                     MaxPendingLoadKeys = 16,
                     MaximumBulkKeys = 4,
