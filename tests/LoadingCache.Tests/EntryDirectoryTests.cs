@@ -91,24 +91,27 @@ public sealed class EntryDirectoryTests
         for (int i = next + 1; i <= 16; i++)
             engine.Put(i, i * 10);
         engine.CleanUp();
-        // A maintenance owner can dispatch a batch after another pass
-        // has started. Match every version, independent of callback order.
         await delivered.Task.WaitAsync(Watchdog, cancellationToken);
         evictions.Should().HaveCount(15);
         engine.GetStatistics().Evictions.Should().Be(evictions.Count);
+
+        // All keys collide, so admission jitter can reject the last write.
+        // Account for every published version exactly once, in any callback order.
+        var resident = engine.DictionarySnapshot().Should().ContainSingle().Which;
+        engine.TryGet(resident.Key, out int last).Should().BeTrue();
+        last.Should().Be(resident.Value);
         evictions
             .Should()
             .BeEquivalentTo(
                 Enumerable
-                    .Range(1, 15)
+                    .Range(1, 16)
                     .Select(i =>
                         i == 4 && operation == "put"
                             ? new RemovalNotification<int, int>(1, 100, RemovalCause.Size, 1)
                             : new RemovalNotification<int, int>(i, i * 10, RemovalCause.Size, 1)
                     )
+                    .Where(e => e.Key != resident.Key || e.Value != resident.Value)
             );
-        engine.TryGet(16, out var last).Should().BeTrue();
-        last.Should().Be(160);
         engine.AssertInvariants();
     }
 
