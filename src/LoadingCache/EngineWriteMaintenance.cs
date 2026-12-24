@@ -171,10 +171,9 @@ internal sealed partial class CacheEngine<TKey, TValue>
         bool defer;
         lock (_gate)
         {
-            if (HasKeyStripes && _disposed == 0)
-                DrainChanges();
+            bool replayedWrites = HasKeyStripes && _disposed == 0 && DrainChanges();
             defer = _disposed == 0 && _policy.ShouldPaceReadsLocked();
-            moreWork = !defer && _disposed == 0 && _policy.CleanUp();
+            moreWork = !defer && _disposed == 0 && _policy.CleanUp(replayedWrites);
         }
 
         if (defer)

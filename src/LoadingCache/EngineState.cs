@@ -33,6 +33,10 @@ internal sealed partial class CacheEngine<TKey, TValue>
 
         internal bool IsRefresh;
 
+        // A refresh is the only flight that can coexist with a resident
+        // task. The task still identifies the old value until publication.
+        internal volatile Task<TValue>? ResidentTask;
+
         // The key owner protects this reference. A cold load has one placeholder,
         // a refresh owns a resident, and a bulk group holds its own array.
         internal Entry? Mapping;
@@ -81,9 +85,8 @@ internal sealed partial class CacheEngine<TKey, TValue>
         internal readonly bool Updating = updating;
     }
 
-    // Only untimed strong mappings can start here. A shared flight
-    // gets a permanent entry from the outset. A private caller can still
-    // hand off its identity before a waiter joins.
+    // A shared flight gets a permanent entry from the outset. A private
+    // caller can still hand off its identity before a waiter joins.
     private readonly int _spareCapacity;
 
     private Entry RentEntry(TKey key, uint hash)
@@ -93,7 +96,11 @@ internal sealed partial class CacheEngine<TKey, TValue>
 
         KeyStripe stripe = ForHash(hash);
         if (stripe.Spare is not { } entry)
-            return new Entry(key, _epoch) { Generation = 1 };
+        {
+            var fresh = CreateEntry(key);
+            fresh.Generation = 1;
+            return fresh;
+        }
 
         stripe.Spare = (Entry?)entry.Next;
         stripe.SpareCount--;
@@ -290,6 +297,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
         // The private entry is its own monitor, saving one lock object per entry. Its field
         // hash avoids inflating that monitor when identity-based bookkeeping hashes it.
         internal object Sync => this;
+        internal Entry? HashNext;
 
         // Called once before publishing a ready mapping or a ready flag.
         internal void InitializePolicyHash(uint hash) => Hash = hash;
@@ -319,7 +327,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
             // The CAS invalidates snapshots before either payload is cleared.
             // No user references may survive in a spare, even for a quiet cache.
             System.Diagnostics.Debug.Assert(
-                Retired && IsEvicted && SharedTask is null && _load is null
+                Retired && IsEvicted && HashNext is null && _load is null
             );
             Atomic<TKey>.Write(ref _strongKey, default!);
             Atomic<TValue>.Write(ref _strongValue, default!);
@@ -333,7 +341,9 @@ internal sealed partial class CacheEngine<TKey, TValue>
             && Retired
             && !IsAlive
             && IsEvicted
-            && SharedTask is null
+            && HashNext is null
+            && this is not TimedEntry { PublishedWrite: not null }
+            && this is not TimedEntry { TimerNode.IsScheduled: true }
             && _load is null
             && (typeof(TKey).IsValueType || _strongKey is null)
             && (typeof(TValue).IsValueType || _strongValue is null);
@@ -354,9 +364,6 @@ internal sealed partial class CacheEngine<TKey, TValue>
         private protected virtual ReferenceKey<TKey>? WeakKey => null;
         internal readonly long Epoch = epoch;
 
-        // A completed strong task can itself serve as an immutable resident snapshot.
-        // Replacements clear it before changing the value and publish any new task last.
-        internal volatile Task<TValue>? SharedTask;
         internal bool PolicyDetached;
 
         // Set before publishing a new mapping or its initial ready flag.
@@ -384,10 +391,28 @@ internal sealed partial class CacheEngine<TKey, TValue>
         internal long PublicationRevision;
         internal bool HasInitialPublication => IsReady && PublicationRevision == 1;
 
-        // Under key ownership a cold sync load holds this entry while its
-        // caller executes. A join promotes it to a Flight. Other loads and
-        // refreshes start out shared.
+        // Cold: self for a private load, Flight after a join or a shared start.
+        // Ready: null, a task for the current value, or a refresh carrying it.
         private object? _load;
+
+        internal Task<TValue>? SharedTask
+        {
+            get
+            {
+                var state = Volatile.Read(ref _load);
+                return state is Flight { IsRefresh: true } refresh
+                    ? refresh.ResidentTask
+                    : state as Task<TValue>;
+            }
+            set
+            {
+                System.Diagnostics.Debug.Assert(Monitor.IsEntered(Sync));
+                if (_load is Flight { IsRefresh: true } refresh)
+                    refresh.ResidentTask = value;
+                else
+                    Volatile.Write(ref _load, value);
+            }
+        }
 
         internal void StartPrivateLoad() => _load = this;
 
@@ -414,20 +439,41 @@ internal sealed partial class CacheEngine<TKey, TValue>
         }
 
         // A task reader that missed the ready write can still acquire
-        // the original flight. Observing its release to null instead
-        // publishes the complete ready snapshot to that reader.
+        // the original flight. Observing its release to null or replacement
+        // by a resident task publishes the complete ready snapshot.
         internal Flight? ReadPendingFlight() => Volatile.Read(ref _load) as Flight;
 
-        internal void PublishReady()
+        internal void PublishReady(Action? afterReady)
         {
+            object? pending = _load;
             MarkReady();
-            Volatile.Write(ref _load, null);
+            afterReady?.Invoke();
+            // A bulk fill can publish without taking the entry monitor.
+            // Preserve a task a reader just installed for this key. The
+            // outgoing flight can belong to a whole group of other keys.
+            Interlocked.CompareExchange(ref _load, null, pending);
         }
 
         internal Flight? RefreshFlight
         {
             get => Flight is { IsRefresh: true } refresh ? refresh : null;
-            set => Flight = value;
+            set
+            {
+                System.Diagnostics.Debug.Assert(Monitor.IsEntered(Sync));
+                if (value is not null)
+                {
+                    System.Diagnostics.Debug.Assert(value.IsRefresh && Flight is null);
+                    value.ResidentTask = _load as Task<TValue>;
+                    Volatile.Write(ref _load, value);
+                }
+                else if (_load is Flight { IsRefresh: true } current)
+                {
+                    // A reader following the old pointer either finds the
+                    // same task or falls back to the entry monitor.
+                    Volatile.Write<object?>(ref _load, current.ResidentTask);
+                    current.ResidentTask = null;
+                }
+            }
         }
 
         // Dictionary transforms also compare PublicationRevision, so untimed

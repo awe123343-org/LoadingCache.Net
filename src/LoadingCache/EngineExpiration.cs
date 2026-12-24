@@ -541,11 +541,21 @@ internal sealed partial class CacheEngine<TKey, TValue>
     // The changes behind this pass are already visible to readers. A custom
     // clock that throws must not keep them from the policy, so follow them at
     // the last sample. The next pass advances the wheel.
-    private void AdvanceExpirationForChangesLocked()
+    private void AdvanceExpirationForChangesLocked(Entry? publication = null)
     {
+        if (_expirationWheel is null)
+            return;
         try
         {
-            AdvanceExpirationLocked();
+            // An inline publication already sampled the system clock.
+            // Another owner may have advanced further since that sample.
+            long? sample =
+                publication is TimedEntry { PublicationPending: true } timed
+                && ReferenceEquals(_timeProvider, TimeProvider.System)
+                && timed.WriteTimestamp >= _expirationTimestamp
+                    ? timed.WriteTimestamp
+                    : null;
+            AdvanceExpirationLocked(GetExpirationNowLocked(sample));
         }
         catch (Exception)
         {
@@ -656,7 +666,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
         return ClampTimerDueTime(duration);
     }
 
-    private ulong GetExpirationNowLocked()
+    private ulong GetExpirationNowLocked(long? sample = null)
     {
         if (!_expirationClockInitialized)
         {
@@ -669,7 +679,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
 
         // The provider reference is readonly; its thread-safe clock/timer API is used in both lock contexts.
         // ReSharper disable once InconsistentlySynchronizedField
-        _expirationTimestamp = _timeProvider.GetTimestamp();
+        _expirationTimestamp = sample ?? _timeProvider.GetTimestamp();
         TimeSpan elapsed = _timeProvider.GetElapsedTime(
             _expirationOriginTimestamp,
             _expirationTimestamp
@@ -738,6 +748,16 @@ internal sealed partial class CacheEngine<TKey, TValue>
             return;
         }
 
+        ScheduleDeadlineLocked(wheel, entry, now, remaining);
+    }
+
+    private void ScheduleDeadlineLocked(
+        TimerWheel<Entry> wheel,
+        Entry entry,
+        ulong now,
+        TimeSpan remaining
+    )
+    {
         if (remaining == TimeSpan.MaxValue)
         {
             RetireExpirationNodeLocked(entry);
@@ -792,6 +812,11 @@ internal sealed partial class CacheEngine<TKey, TValue>
         {
             return;
         }
+
+        // Only a linked node belongs exclusively to the wheel. An advance
+        // can still hold a detached due node, which must retire for good.
+        if (entry.Generation > 0 && entry.IsEvicted && wheel.Deschedule(node))
+            return;
 
         timed.TimerNode = null;
         if (!node.IsRetired)

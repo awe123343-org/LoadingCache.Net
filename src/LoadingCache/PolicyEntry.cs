@@ -26,10 +26,16 @@ internal class PolicyEntry(uint hash = 0) : PolicyNode<PolicyEntry>(1, hash)
     // A reusable identity has a positive generation while visible and a
     // negative one while parked. Both encode below the FIFO range.
     // Only a permanent identity can be in a protected observation slot.
-    // Reserve the last observation ids for those slots. Even a delayed
-    // reader of the last recyclable generation cannot match one.
+    // A protected slot spans four generation ids. The two extra count
+    // bits absorb repeated hits between batches. Even the last recyclable
+    // generation is strictly below the first protected id.
     internal const int ProtectedCapacity = 8192;
-    internal const int MaxGeneration = (int.MaxValue >> 4) - ProtectedCapacity;
+    internal const int RecentBits = 4;
+    private const int ProtectedBits = 6;
+    internal const int ProtectedHitMask = (1 << ProtectedBits) - 1;
+    private const int ProtectedBase = (int.MaxValue >> ProtectedBits) + 1 - ProtectedCapacity;
+    private const int FirstProtected = ProtectedBase << ProtectedBits;
+    internal const int MaxGeneration = (FirstProtected >> RecentBits) - 1;
     private const int GenerationBase = -MaxGeneration - 1;
 
     internal int Generation
@@ -70,22 +76,26 @@ internal class PolicyEntry(uint hash = 0) : PolicyNode<PolicyEntry>(1, hash)
     }
 
     // Positive stamps track locality. Negative stamps complement an
-    // observation id and four bits of hits. Recent admissions use their
-    // generation. Protected mappings use their slot in the owner's FIFO.
+    // observation id and hit count. Recent admissions use their generation.
+    // Protected mappings use their slot in the owner's FIFO.
     internal int Observed;
 
-    internal void BeginObserving() => Volatile.Write(ref Observed, ~(Math.Abs(Generation) << 4));
+    internal void BeginObserving() =>
+        Volatile.Write(ref Observed, ~(Math.Abs(Generation) << RecentBits));
 
     internal void ObserveProtected(int slot)
     {
         System.Diagnostics.Debug.Assert(Generation == 0 && (uint)slot < ProtectedCapacity);
-        Volatile.Write(ref Observed, ~((MaxGeneration + 1 + slot) << 4));
+        Volatile.Write(ref Observed, ~((ProtectedBase + slot) << ProtectedBits));
     }
 
     // Negative for all locality stamps and recent admissions.
-    internal static int ProtectedSlot(int observed) => (~observed >> 4) - (MaxGeneration + 1);
+    internal static int ProtectedSlot(int observed) => (~observed >> ProtectedBits) - ProtectedBase;
 
-    internal static int Hits(int observed) => ~observed & 15;
+    internal static int HitMask(int observed) =>
+        observed <= ~FirstProtected ? ProtectedHitMask : (1 << RecentBits) - 1;
+
+    internal static int Hits(int observed) => ~observed & HitMask(observed);
 
     // The key owner retires a mapping once. Replay reads this beside the
     // links it updates, without visiting the value half of a new entry.

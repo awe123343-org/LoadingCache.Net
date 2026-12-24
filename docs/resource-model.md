@@ -22,8 +22,8 @@ Let N be the size bound or the resident-count limit for a weighted cache, W the 
 ## Publication overshoot
 
 [Independent writers](adr/0019-independent-key-writes.md), including
-[timed, weighted and observed caches](adr/0020-latest-state-policy.md), use 16 stable
-key stripes. A stripe's journal is allocated on its first failed attempt
+[timed, weighted and observed caches](adr/0020-latest-state-policy.md), use a fixed
+number of key stripes D. A stripe's journal is allocated on its first failed attempt
 at inline maintenance. With initial size N, the total budget B is the
 largest power of two at most N / 32, clamped to [256, 2048]. The budget
 is fixed at construction. Examples are 256 slots for 1,024 entries and
@@ -31,7 +31,10 @@ is fixed at construction. Examples are 256 slots for 1,024 entries and
 stripe. Internal overrides that support two in-flight batches of at least
 two changes each can specify a smaller power of two.
 
-Each journal has B / 16 slots. At most half hold captured work and half
+For P logical processors, D is
+`max(16, min(B/32, 64, 4 * ceilPowerOfTwo(P)))`. On a ten-core machine
+D is 16 at N = 1,024 and 64 at N = 65,536. This divides the same B
+among more writers. Each journal has B / D slots. At most half hold captured work and half
 hold new work including a publisher's reserved space. A publisher checks
 one or two available slots under its key lock before changing membership.
 A stripe with no journal has at most one such publisher and no queued
@@ -69,13 +72,14 @@ occupied span of the optional protected-read FIFO. These observations
 are estimates. Cleanup releases counted references. Clear and disposal
 discard the pending events and arrays.
 
-A large inline size policy can also index up to 8,192 already pinned
+A large size policy can also index up to 8,192 already pinned
 protected mappings when the protected budget reaches 32,768. The FIFO
 is allocated on demand and holds at most 64 KiB of references on a
 64-bit runtime. The slot and hit count share the existing observation
-word. Replaying one additional slot every four admissions bounds the
-delay even in a scan. A full FIFO settles one slot per new occupant.
-Journal and adaptation passes can each settle up to 256 more slots.
+word. A protected slot holds up to 63 hits. Replaying the oldest slot
+every four admissions bounds the delay even during a scan. An active
+mapping can return at the tail. A full FIFO settles one slot per new
+occupant. Adaptation and read maintenance can settle up to 256 more slots.
 Explicit cleanup, order snapshots and resizing can settle the entire
 fixed FIFO. No hard deadline depends on this work.
 
@@ -93,17 +97,17 @@ prefix before changing the policy maximum. Concurrent admissions may
 remain pending after it returns. User code can also introduce new work.
 Only quiescent cleanup establishes the final capacity bound.
 
-The directory starts with 16 slots for independent writers and 17 for
+The directory starts with D slots for independent writers and 17 for
 coordinated writers. Growth targets about 75% occupancy. Independent
 writers share one flat table. They spend local budgets derived from free
-space and request an exclusive size check when a budget runs out. Each occupied bucket holds an entry or a chain with one extra link per collision. Growth temporarily keeps both arrays, with independent links. Readers can hold a retired array until they finish. The live directory can retain its high-water capacity until Clear. Its occupancy includes pending keys. A resident limit by itself cannot bound that capacity when pending work is unbounded. With well-distributed hashes lookup is expected O(1). An all-colliding lookup or removal can traverse every mapping. Traversal costs O(directory capacity + mappings), even on a sparse cache.
+space and request an exclusive size check when a budget runs out. Each entry carries one bucket link and shares one field between cold load state, a resident task and an active refresh. Growth temporarily keeps both bucket arrays and a scratch array sized to the busiest stripe's mapping count. Readers can hold a retired array until they finish. The live directory can retain its high-water capacity until Clear. Its occupancy includes pending keys. A resident limit by itself cannot bound that capacity when pending work is unbounded. With well-distributed hashes lookup is expected O(1). An all-colliding lookup or removal can traverse every mapping. Traversal costs O(directory capacity + mappings), even on a sparse cache.
 
 Clear switches to an empty directory. A reader can keep the previous
 directory alive while retirement visits its buckets. This avoids copying
 an array of all entries and re-searching each collision chain. Cleanup
 still has to unlink the policy and finish any per-entry retirement work.
 
-Each key owner counts ready mappings excluding detached refreshes. Strong `EstimatedCount` sums at most 16 volatile reads. Strong dictionary count uses the same counts under exclusive ownership when no hard expiry is configured. With fixed expiry, two timestamps per engine support a [conservative freshness check](concurrency.md#authority-and-states). A successful check takes O(1) time. Near a deadline an eligible check traverses the directory with constant iterator storage. Other timed or weak cases can require a full snapshot and individual checks. The strong untimed atomic snapshot uses one output array sized to the resident count plus constant iterator state, including when additional pending owners are present.
+Each key owner counts ready mappings excluding detached refreshes. Strong `EstimatedCount` sums at most 64 atomic counts. Weak counts traverse the directory while holding the engine gate. Strong dictionary count uses the same counts under exclusive ownership when no hard expiry is configured. With fixed expiry, two timestamps per engine support a [conservative freshness check](concurrency.md#authority-and-states). A successful check takes O(1) time. Near a deadline an eligible check traverses the directory with constant iterator storage. Other timed or weak cases can require a full snapshot and individual checks. The strong untimed atomic snapshot uses one output array sized to the resident count plus constant iterator state, including when additional pending owners are present.
 
 ## Read transport and snapshots
 
@@ -122,10 +126,11 @@ Sustained read-only pressure can allocate one additional reusable, weak-owner, o
 Each entry embeds its policy identity and a 32-bit observation stamp. The producer's numeric sampling and stripe state is shared across buffers on its thread. A change in locality can grow the table to at most four stripes by this mechanism. Contention can still grow it up to S. A producer finding the write FIFO full can replay up to 256 published reads before processing one bounded write batch.
 
 On Workstation GC, each eligible stripe can retain up to
-`min(B/16, floor(N/128))` empty entries after eviction. The initial count
+`min(B/D, floor(N/(8*D)))` empty entries after eviction. The initial count
 limit sets this budget. It stays zero below 128 entries and the aggregate
 is at most one eighth of N. These entries carry no key, value, task
-or flight. Clear and disposal drop the lists. The generation shares the
+or flight. A fixed-expiry spare may carry its unscheduled timer node.
+Clear and disposal drop the lists. The generation shares the
 word used for pending writes in the coordinated FIFO. A task, deferred
 trim, shared flight or ordinary read ring can force permanent identity.
 See [ADR 0021](adr/0021-admission-and-entry-lifetime.md).
@@ -144,7 +149,7 @@ A hard-expiry cache owns one TimerWheel; each pass visits at most 128 due nodes 
 
 Timer buckets live in a single struct array. Each level holds one 64-bit mask for occupied slots and one for queued work. Finding the nearest occupied slot scans levels, including wraparound at each level's own width. An advance with no due nodes shares the empty result array. Each nonempty result owns its list.
 
-Only entries with time-dependent behaviour carry timing state. A scheduled entry holds its current `IdentityTimerNode` directly. Retirement clears that reference and unlinks the node. Clear and disposal retire the remaining bucket nodes and discard wheel continuations. Retaining an old entry or node cannot retain its former neighbours through timer links. The [earlier per-insert measurements](https://github.com/awe123343-org/LoadingCache.Net/blob/v0.6.0/docs/benchmarks/entry-owned-expiration-20261001/README.md) predate the split between timed and untimed entries.
+Only entries with time-dependent behaviour carry timing state. A scheduled entry holds its current `IdentityTimerNode` directly. Retirement unlinks the node. A capacity victim eligible for reuse can keep a successfully descheduled node. A detached due node cannot follow a recycled entry. Clear and disposal retire the remaining bucket nodes and discard wheel continuations. Retaining an old entry or node cannot retain its former neighbours through timer links. The [earlier per-insert measurements](https://github.com/awe123343-org/LoadingCache.Net/blob/v0.6.0/docs/benchmarks/entry-owned-expiration-20261001/README.md) predate the split between timed and untimed entries.
 
 Memory pressure uses one timer and one concurrent sample, at most `maximumTrimCount` candidates, and no per-tick accumulating work queue. The source callback runs outside locks. Hot/cold policy snapshots visit O(limit) candidates; caller-requested dictionary snapshots visit O(slots) and their copies belong to callers.
 

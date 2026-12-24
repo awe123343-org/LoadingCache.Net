@@ -566,7 +566,10 @@ public sealed class ConcurrentMutationTests
         var gates = new Gates();
         const int writers = 8;
         const int length = 512;
+        const int residents = 64;
         using var cache = Create(gates, maximum: 8192, comparer: new Collisions());
+        for (int i = 0; i < residents; i++)
+            cache.Put(i, -i);
         using var barrier = new Barrier(writers);
         var tasks = Enumerable
             .Range(0, writers)
@@ -586,13 +589,19 @@ public sealed class ConcurrentMutationTests
                             cache.Invalidate(key).Should().BeTrue();
                             cache.DictionaryTryAdd(key, -key).Should().BeTrue();
                         }
+
+                        // Check the original suffix while other writers
+                        // split bins and unlink entries in front of it.
+                        int resident = key % residents;
+                        cache.TryGet(resident, out int value).Should().BeTrue();
+                        value.Should().Be(-resident);
                     }
                 })
             )
             .ToArray();
         await Task.WhenAll(tasks).WaitAsync(Watchdog);
         Check(cache);
-        cache.EstimatedCount.Should().Be(length * writers);
+        cache.EstimatedCount.Should().Be(length * writers + residents);
         for (int i = 100; i < 100 + writers * length; i++)
         {
             cache.TryGet(i, out int value).Should().BeTrue();

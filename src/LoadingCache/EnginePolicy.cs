@@ -27,10 +27,10 @@ internal sealed partial class CacheEngine<TKey, TValue>
                     else
                     {
                         _policy.BeginPublication(token);
-                        AdvanceExpirationForChangesLocked();
+                        AdvanceExpirationForChangesLocked(token);
                         // Advancing can expire this entry when a change
                         // shortened a deadline that the wheel already passed.
-                        ReconcileLocked(token);
+                        ReconcileLatestLocked(token, inline: true);
                         _policy.FinishChanges();
                     }
                 }
@@ -48,22 +48,37 @@ internal sealed partial class CacheEngine<TKey, TValue>
 
     // A change names an entry, never a transition. Follow its latest state, so
     // that a repeated or overtaken change does nothing.
-    private void ReconcileLocked(Entry entry)
+    private void ReconcileLatestLocked(Entry entry, bool inline = false)
     {
         // Removal sets Retired, then clears PolicyDetached. Read them in the
         // other order, or a removed entry could look live between the two.
         bool detached = Volatile.Read(ref entry.PolicyDetached);
         _testHooks?.BetweenPolicyStateReads?.Invoke();
-        ReconcileLocked(entry, detached || Volatile.Read(ref entry.Retired) || entry.IsEvicted);
+        ReconcileLocked(
+            entry,
+            detached || Volatile.Read(ref entry.Retired) || entry.IsEvicted,
+            inline
+        );
     }
 
-    private void ReconcileLocked(Entry entry, bool retired)
+    private void ReconcileLocked(Entry entry, bool retired, bool inline = false)
     {
         _policy.Reconcile(entry, retired);
         if (_expirationWheel is null)
             return;
         if (retired)
             RetireExpirationNodeLocked(entry);
+        else if (inline && entry.PublicationPending && !entry.Retired && _useFixedResidentReads)
+        {
+            // Both owners still hold this initial, strong publication.
+            // A concurrent access can only move its deadline later.
+            ScheduleDeadlineLocked(
+                _expirationWheel,
+                entry,
+                _expirationNow,
+                GetEntryExpirationDuration(entry)
+            );
+        }
         else
             ScheduleExpirationNodeLocked(entry, _expirationNow);
     }

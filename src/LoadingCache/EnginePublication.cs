@@ -221,27 +221,23 @@ internal sealed partial class CacheEngine<TKey, TValue>
             && ReservationCountLocked == 0
             && count == _entries.ResidentCount;
         var detached = _entries.DetachAll();
-        if (count != 0)
-        {
-            if (aggregateRemovals)
-                RecordCounter(CacheCounterKind.ClearedRemovals, count);
-        }
+        if (count != 0 && aggregateRemovals)
+            RecordCounter(CacheCounterKind.ClearedRemovals, count);
 
-        // An entry-only writer may have validated the old epoch. Finish
-        // the ownership handoff even when a single counter delta suffices.
-        if (!aggregateRemovals || _useConcurrentResidentWrites)
+        // Always break the old hash links. An entry-only writer may have
+        // validated the old epoch and still needs the ownership handoff.
+        foreach (Entry entry in detached)
         {
-            foreach (Entry entry in detached)
+            if (aggregateRemovals && !_useConcurrentResidentWrites)
+                continue;
+            lock (entry.Sync)
             {
-                lock (entry.Sync)
+                _testHooks?.BeforeEntryMutationCommit?.Invoke(entry.Sync);
+                RetireDetachedEntryLocked(entry);
+                if (!aggregateRemovals && entry.IsReady)
                 {
-                    _testHooks?.BeforeEntryMutationCommit?.Invoke(entry.Sync);
-                    RetireDetachedEntryLocked(entry);
-                    if (!aggregateRemovals && entry.IsReady)
-                    {
-                        entry.PolicyDetached = false;
-                        NotifyRemovalLocked(entry, RemovalCause.Cleared, collected: false);
-                    }
+                    entry.PolicyDetached = false;
+                    NotifyRemovalLocked(entry, RemovalCause.Cleared, collected: false);
                 }
             }
         }

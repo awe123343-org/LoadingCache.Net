@@ -851,7 +851,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
             // its first complete snapshot. Bulk-capable replacements take the
             // engine gate, and this group has no mutable time metadata.
             entry.SetPublication(value, false, 1, timestamp, duration);
-            _entries.PublishReady(entry);
+            _entries.PublishReady(entry, _testHooks?.AfterBulkReady);
             fill.FillOneLocked(entry);
             return;
         }
@@ -859,9 +859,6 @@ internal sealed partial class CacheEngine<TKey, TValue>
         {
             entry.PublicationPending = true;
             entry.SetPublication(value, _weakValues, weight, timestamp, duration);
-            // Clear the owner's leader task before publication. The first
-            // resident task lookup creates a stable task for this key's value.
-            entry.SharedTask = null;
             PublishReadyLocked(entry, value, timestamp);
         }
     }

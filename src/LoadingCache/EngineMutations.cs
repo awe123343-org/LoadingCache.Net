@@ -11,9 +11,18 @@ internal sealed partial class CacheEngine<TKey, TValue>
     // The directory and load registries are partitioned by key. Capacity
     // is global. Eviction takes only the selected victim's stripe in
     // addition to any key already held by an inline admission.
-    private const int StripeCount = 16;
+    private const int MinimumStripeCount = 16;
     private const int DefaultWriteCapacity = 256;
     private const int MaxConcurrentWriteCapacity = 2048;
+
+    // More independent key owners reduce contention during replay. Divide
+    // the existing journal budget, keeping at least 16 changes per half
+    // when widening. Small caches and narrow machines stay at the floor.
+    private static int KeyStripeCount(int capacity, int processorStripes) =>
+        Math.Max(
+            MinimumStripeCount,
+            Math.Min(Math.Min(capacity, MaxConcurrentWriteCapacity) / 32, processorStripes)
+        );
 
     // At most 1/32 of the configured maximum above the small-cache
     // floor. The allocation is lazy, bounded, and fixed across resizes.
@@ -55,6 +64,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
         internal int Budget;
         internal int Count;
         internal int Ready;
+        internal long Unlinks;
         internal object? MissingObservation;
 
         // Set and consumed under one key ownership. The writer that recorded
@@ -236,7 +246,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
                 return;
             try
             {
-                _entries.CheckCapacity();
+                _entries.CheckCapacity(_testHooks?.BeforeDirectorySwap);
             }
             catch (OutOfMemoryException)
             {
@@ -318,14 +328,14 @@ internal sealed partial class CacheEngine<TKey, TValue>
     // Capture at most one batch per stripe, even under unending writes.
     // Changes for a key stay ordered. Admission is global and can pick
     // a victim from any stripe. No capacity is partitioned by hash.
-    private void DrainChanges()
+    private bool DrainChanges()
     {
         Debug.Assert(Monitor.IsEntered(_gate));
         bool work = false;
         foreach (var stripe in _stripes)
             work |= stripe.Capture();
         if (!work)
-            return;
+            return false;
         _policy.BeginChanges();
         // Producers keep updating their stripe while this batch replays.
         // Touch it once to release the batch and once to retire victims.
@@ -344,6 +354,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
                 if (stripe.Victims is not null)
                     RetireVictims(stripe);
         }
+        return true;
     }
 
     private void Replay(KeyStripe stripe)
@@ -359,7 +370,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
             while (applied < count)
             {
                 var entry = changes[unchecked(start + applied) & (changes.Length - 1)]!;
-                ReconcileLocked(entry);
+                ReconcileLatestLocked(entry);
                 applied++;
             }
         }

@@ -9,7 +9,7 @@ The entry directory owns membership. A permanent mapping has reference identity.
 [ADR 0019](adr/0019-independent-key-writes.md) and
 [ADR 0020](adr/0020-latest-state-policy.md) define two ownership rules.
 
-- Strong, unowned caches use 16 independent key stripes. Expiry,
+- Eligible strong caches use 16 to 64 independent key stripes. Expiry,
   refresh, weights, listeners, load timeouts and custom time
   providers are included. A journal slot names an entry and the policy owner
   applies that entry's latest state.
@@ -22,9 +22,20 @@ The entry directory owns membership. A permanent mapping has reference identity.
   weak references, prompt expiration and ownership callbacks.
   In both configurations the engine gate is the policy monitor.
 
-A reader acquires the current array, then its bucket and any collision links. A bucket contains null, one entry, or a chain ending in an entry. The writer replaces an entry at its original position with a single release store. Unlinking and then prepending would let a reader already past the head miss both versions. A link always retains a non-null suffix. Growth builds independent links before swapping the array. Clear publishes an empty array. Readers can finish traversing an earlier array without coordination or reuse hazards. See [ADR 0018](adr/0018-entry-ownership.md).
+A bucket points to the first entry. Each entry links to the next. A writer
+replaces a mapping in place, advances its stripe's unlink counter and
+clears the old link before any reuse. A reader that needs the suffix
+samples the counter and reloads the head. It retries a miss if the counter
+or directory changed. A hit still has to pass normal identity validation.
 
-Admission, expiry detachment, readmission, removal and clear update each owner’s ready count. A sum of volatile observations can overlap map mutations. It says nothing about current time or weak referent liveness. For strong untimed atomic values, a dictionary copy freezes membership under exclusive ownership and acquires each value independently. Concurrent entry-only replacements can appear at different points in that copy.
+Growth holds all writers. It exposes a second table and moves each chain
+tail first. Before shortening any link, the grower makes its old suffix
+reachable in the new table. A reader checks both tables before accepting
+a collision miss during transfer. It never waits for the grower. Clear
+publishes an empty array and severs the detached links. See
+[ADR 0022](adr/0022-directory-and-read-replay.md).
+
+Admission, expiry detachment, readmission, removal and clear update each owner’s ready count. Sampling the per-owner counters can overlap map mutations. It says nothing about current time or weak referent liveness. For strong untimed atomic values, a dictionary copy freezes membership under exclusive ownership and acquires each value independently. Concurrent entry-only replacements can appear at different points in that copy.
 
 For fixed TTL and TTI the dictionary can prove that every mapping is fresh at
 one precise clock sample. This requires the system clock, strong keys and
@@ -62,7 +73,7 @@ stateDiagram-v2
     Retired --> Dead: work, cancellation and finalisation finish
 ```
 
-Pending cold loads consume no resident weight. Initial publication sets the value, any time and weight metadata, and the task view when applicable. The writer release-writes `IsReady`, then release-clears `Flight`. A directly ready entry is fully initialised before directory publication. Independent writers must also observe the end of `PublicationPending`.
+Pending cold loads consume no resident weight. Initial publication sets the value, any time and weight metadata, and the task view when applicable. The writer releases `IsReady`, then clears the pending state by compare-and-exchange. A task reader can already have installed a per-key task during a bulk fill. Only the outgoing state can be cleared. A refresh temporarily carries the resident task while it owns this field. A cold group flight never carries a resident task. A directly ready entry is fully initialised before directory publication. Independent writers must also observe the end of `PublicationPending`.
 
 A `TryGetTask` lookup reads the mapping once. If it sees an unready entry, it acquire-reads the pending flight. A live asynchronous flight supplies the pending task for this key. Seeing the cleared reference instead acquires the earlier ready publication. This closes the gap between the two states, including when one bulk owner is publishing several unrelated values. Removal and clear still fence later lookups through the authoritative map.
 
@@ -102,7 +113,7 @@ and retire individual victims without taking every stripe.
 
 User loaders, weighers, expiry/listener/disposal callbacks and cancellation callbacks execute outside internal locks. Comparers and timestamp providers are explicitly required to be fast, stable and non-reentrant.
 
-Each timed Entry holds its current identity timer node directly. Retiring a schedule clears that reference and permanently retires the node; a surviving refresh can later install a new node on the same Entry. A stale due node cannot clear a newer reference. Advance and due-batch processing stay inside the engine gate. Clear and disposal detach the entire directory, retire its entries and any remaining wheel links, then clear pending continuation work. Already-detached due nodes belong to the caller, so bucket teardown alone cannot retire them. Teardown may visit every node; the normal 128-node advance budget is unchanged.
+Each timed Entry holds its current identity timer node directly. An eligible capacity victim can keep a timer node only if the owner successfully removes it from the wheel. Detached due nodes retire permanently. A surviving refresh can install a new node on the same entry. A stale due node cannot clear a newer reference. Advance and due-batch processing stay inside the engine gate. Clear and disposal detach the entire directory, retire its entries and any remaining wheel links, then clear pending continuation work. Already-detached due nodes belong to the caller, so bucket teardown alone cannot retire them. Teardown may visit every node; the normal 128-node advance budget is unchanged.
 
 One terminal record supports synchronous monitor waits and a lazy shared Task created with `RunContinuationsAsynchronously`. Public ValueTasks are per-call containers. The synchronous path never blocks on an arbitrary user task. No lock contains await, `.Wait()` or `.Result`.
 
@@ -110,7 +121,7 @@ One terminal record supports synchronous monitor waits and a lazy shared Task cr
 
 Untimed, strong, unowned entries support an atomic read for references, CLR primitives and enums. Each writer uses the matching release store. The generic code checks the type before selecting an integer operation of the same width, preserving signed and floating-point bit patterns. Other mutable structs require the entry monitor. A completed successful shared task carries its own value. Readers can acquire that task directly on the atomic path. Writers clear the task before publishing a replacement value, and task creation takes the entry monitor. Quiet lookups omit policy and statistics effects. Untimed resident reads need no timestamp.
 
-[ADR 0021](adr/0021-admission-and-entry-lifetime.md) permits storage reuse after a striped eviction for selected size- and weight-bounded mappings. A reader samples the generation before comparing keys, copies the value and validates the generation. A reader retaining the mapping itself fixes its identity permanently or retries. Only one of retention and reservation for reuse can win. A delayed recent hit must match the same generation in the observation CAS. A ring offer retains the identity first. The stripe clears payloads before storing a spare. A negative generation stays invisible until the next directory insertion publishes a new positive generation. A detached bucket can therefore never expose a partially initialized mapping.
+[ADR 0021](adr/0021-admission-and-entry-lifetime.md) permits storage reuse after a striped eviction for selected size- and weight-bounded mappings. An atomic untimed reader samples the generation before comparing keys, copies the value and validates the generation. A reader of a reusable fixed-expiry entry retains its identity before even checking the deadline. A reader retaining the mapping itself fixes its identity permanently or retries. Only one of retention and reservation for reuse can win. A delayed recent hit must match the same generation in the observation CAS. A ring offer retains the identity first. The stripe clears payloads before storing a spare. A negative generation stays invisible until the next directory insertion publishes a new positive generation. A detached bucket can therefore never expose a partially initialized mapping.
 
 Fixed expiry on strong unowned entries supports lock-free hits for write deadlines and, on 64-bit processes, access deadlines. A reader must validate one publication after acquiring both its value and its deadlines.
 
@@ -307,16 +318,19 @@ path. The consumer accounts for the combined frequency and moves the node
 once. The observation order is approximate. Hard expiry and request counters
 remain independent of that order.
 
-An inline writer may also fold reads of already protected mappings
-in a [bounded FIFO](adr/0021-admission-and-entry-lifetime.md#repeated-reads-of-established-keys).
+Both inline and buffered writers can fold reads of protected mappings
+in a [bounded FIFO](adr/0022-directory-and-read-replay.md).
 An ordinary offer first pins the identity. The slot id and the generation
 of a recyclable entry occupy disjoint ranges of the same counter word.
 The policy owner assigns and withdraws slots. A reader can only increment
 the exact stamp it observed or offer an ordinary read. An exchange closes
 a count before replay. A racing hit therefore joins this count, retries
 through the ring, or belongs to a later observation of the same permanent
-identity. Only policy observations are lossy. Journal replay disables new
-slots. Explicit cleanup settles counted hits under the policy gate.
+identity. Only policy observations are lossy. Every four admissions the policy owner
+settles the oldest slot. It can renew an active protected mapping at the
+tail. A full FIFO gives the slot to the newcomer. A worker that just
+replayed writes leaves newly opened slots for subsequent hits. Explicit
+cleanup settles counted hits under the policy gate.
 
 Bulk hit recording offers a batch up to the first full stripe, charges each omitted observation as a full drop when recording is enabled, and requests one drain. Large batches rotate the starting point by the progress already made. Expiration touches and request counters are independent of the lossy read transport.
 

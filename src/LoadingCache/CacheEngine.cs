@@ -264,8 +264,8 @@ internal sealed partial class CacheEngine<TKey, TValue> : IDisposable
         _recordStatistics = options.RecordStatistics;
         _enableExpirationScheduler = options.EnableExpirationScheduler;
         _testHooks = options.TestHooks;
-        int maintenanceReadStripeCount = options.MaintenanceReadStripeCount
-            ?? DefaultMaintenanceReadStripeCount();
+        int processorStripes = ProcessorStripeCount();
+        int maintenanceReadStripeCount = options.MaintenanceReadStripeCount ?? processorStripes;
         int maintenanceReadStripeCapacity = options.MaintenanceReadStripeCapacity ?? 64;
         bool enableColdStart = CanUseColdStartPolicy(options);
         _deferWriteMaintenance =
@@ -299,15 +299,14 @@ internal sealed partial class CacheEngine<TKey, TValue> : IDisposable
         // A replacement can publish a removal and an insertion under
         // the same key lock. Tiny or irregular internal buffers keep
         // their configured FIFO instead of rounding up their bound.
-        int bufferCapacity = options.MaintenanceWriteBufferCapacity ?? DefaultWriteCapacity;
-        independent &=
-            bufferCapacity >= 4 * StripeCount
-            && System.Numerics.BitOperations.IsPow2(bufferCapacity);
-        int stripes = independent ? StripeCount : 1;
         int maximum = options.MaximumSize ?? options.MaximumResidentCount!.Value;
-        _stripeCapacity = independent
-            ? (options.MaintenanceWriteBufferCapacity ?? ConcurrentWriteCapacity(maximum)) / stripes
-            : 0;
+        int journalCapacity = options.MaintenanceWriteBufferCapacity
+            ?? ConcurrentWriteCapacity(maximum);
+        independent &=
+            journalCapacity >= 4 * MinimumStripeCount
+            && System.Numerics.BitOperations.IsPow2(journalCapacity);
+        int stripes = independent ? KeyStripeCount(journalCapacity, processorStripes) : 1;
+        _stripeCapacity = independent ? journalCapacity / stripes : 0;
         _singleLoadLimit = independent
             ? Math.Min(_maxConcurrentLoads, _bulkPendingKeyLimit)
             : int.MaxValue;
@@ -328,7 +327,13 @@ internal sealed partial class CacheEngine<TKey, TValue> : IDisposable
         // Workstation collects the surviving window frequently during churn.
         // Server GC amortizes allocation across heaps and measured faster with
         // fresh identities. Keep the process's own collector and settings.
-        if (independent && _useAtomicResidentReads && Atomic<TKey>.Supported)
+        bool fixedExpiry = _useFixedResidentReads && !_hasAutomaticRefresh;
+        if (
+            independent
+            && (_useAtomicResidentReads || fixedExpiry)
+            && Entry.SupportsAtomicStrongValue
+            && Atomic<TKey>.Supported
+        )
         {
             // The journal floor covers concurrent publishers even on a tiny
             // cache. Spare storage needs no floor. Budget at most N/8 in all.
@@ -348,7 +353,7 @@ internal sealed partial class CacheEngine<TKey, TValue> : IDisposable
             options.TestHooks?.BeforeMaintenanceSignalClear,
             maintenanceReadStripeCount,
             maintenanceReadStripeCapacity,
-            bufferCapacity,
+            options.MaintenanceWriteBufferCapacity ?? DefaultWriteCapacity,
             coordinationGate: _gate,
             enableColdStart: enableColdStart,
             unitWeight: options.MaximumWeight is null && _weigher is null,
@@ -445,7 +450,7 @@ internal sealed partial class CacheEngine<TKey, TValue> : IDisposable
                 RefreshAfterWrite: null,
             };
 
-    private static int DefaultMaintenanceReadStripeCount()
+    private static int ProcessorStripeCount()
     {
         int processorCount = Math.Max(1, Environment.ProcessorCount);
         int powerOfTwo = 1;
@@ -462,7 +467,13 @@ internal sealed partial class CacheEngine<TKey, TValue> : IDisposable
         get
         {
             ThrowIfDisposed();
-            return _entries.CountMaterialized(_weakValues);
+            if (!_weakKeys && !_weakValues)
+                return _entries.ResidentCount;
+
+            // Weak configurations already use this owner for all mutations.
+            // Do not count a live suffix twice while its buckets are moving.
+            lock (_gate)
+                return _entries.CountMaterialized();
         }
     }
 

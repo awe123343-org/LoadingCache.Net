@@ -24,8 +24,12 @@ internal sealed partial class CacheEngine<TKey, TValue>
         refreshEligible = false;
         while (_entries.TryPeek(key, hash, out var entry, out int generation))
         {
-            // Only atomic mappings can have a reusable identity.
             if (!_useAtomicResidentReads)
+            {
+                // A deadline check can touch the entry or schedule its
+                // removal. Keep the identity before reading any time state.
+                if (!entry.TryKeepIdentity(generation))
+                    continue;
                 return TryReadTimedOrLocked(
                     entry,
                     key,
@@ -33,6 +37,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
                     out readyEntry,
                     out refreshEligible
                 );
+            }
 
             bool ready = Volatile.Read(ref entry.IsReady);
             value = ready ? entry.ReadStrongValueAtomic() : default!;

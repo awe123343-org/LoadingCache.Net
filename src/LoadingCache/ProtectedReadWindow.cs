@@ -21,7 +21,12 @@ internal sealed class ProtectedReadWindow(WindowTinyLfuPolicy<PolicyEntry> polic
     internal void Observe(PolicyEntry token)
     {
         if (_span == Capacity)
-            Replay(1);
+            ConsumeFirst(renew: false);
+        Append(token);
+    }
+
+    private void Append(PolicyEntry token)
+    {
         int slot = (_head + _span++) & (Capacity - 1);
         _slots[slot] = token;
         token.ObserveProtected(slot);
@@ -34,7 +39,7 @@ internal sealed class ProtectedReadWindow(WindowTinyLfuPolicy<PolicyEntry> polic
         if (_span != 0 && ++_admissions == AdmissionsPerSlot)
         {
             _admissions = 0;
-            Replay(1);
+            ConsumeFirst(renew: true);
         }
     }
 
@@ -52,17 +57,28 @@ internal sealed class ProtectedReadWindow(WindowTinyLfuPolicy<PolicyEntry> polic
     {
         int count = Math.Min(budget, _span);
         for (int i = 0; i < count; i++)
-        {
-            int slot = (_head + i) & (Capacity - 1);
-            if (_slots[slot] is not { } token)
-                continue;
-            _slots[slot] = null;
-            int hits = PolicyEntry.Hits(Interlocked.Exchange(ref token.Observed, 0));
-            if (hits != 0 && token.Node is { IsAlive: true } node)
-                policy.RecordAccess(node, hits);
-        }
-        _head = (_head + count) & (Capacity - 1);
-        _span -= count;
+            ConsumeFirst(renew: false);
+    }
+
+    // A new admission can renew an active mapping after applying its
+    // hits. Pressure from other keys and explicit drains always free space.
+    private void ConsumeFirst(bool renew)
+    {
+        int slot = _head;
+        _head = (_head + 1) & (Capacity - 1);
+        _span--;
+        if (_slots[slot] is not { } token)
+            return;
+        _slots[slot] = null;
+        int hits = PolicyEntry.Hits(Interlocked.Exchange(ref token.Observed, 0));
+        if (
+            hits != 0
+            && token.Node is { IsAlive: true } node
+            && policy.RecordAccess(node, hits)
+            && renew
+            && node.Queue == PolicyQueue.Protected
+        )
+            Append(token);
     }
 
     internal int PendingHits

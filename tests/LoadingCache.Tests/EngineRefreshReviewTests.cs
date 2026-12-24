@@ -6,6 +6,62 @@ namespace LoadingCache.Tests;
 /// <summary>Adversarial checks for refresh ownership across expiration maintenance.</summary>
 public sealed class EngineRefreshReviewTests
 {
+    [Test]
+    [Arguments(true, false)]
+    [Arguments(false, false)]
+    [Arguments(true, true)]
+    [Arguments(false, true)]
+    public async Task RefreshKeepsTheResidentTaskUntilSuccessfulPublication(
+        bool materializeBeforeRefresh,
+        bool fail
+    )
+    {
+        var reload = new TaskCompletionSource<string>(
+            TaskCreationOptions.RunContinuationsAsynchronously
+        );
+        await using var cache = CacheBuilder
+            .Create<int, string>(4)
+            .BuildAsyncLoading((_, _) => reload.Task);
+        cache.Put(1, "old");
+        Task<string>? before = null;
+        if (materializeBeforeRefresh)
+            cache.TryGetTask(1, out before).Should().BeTrue();
+
+        var refresh = cache.RefreshAsync(1).AsTask();
+        Task<string>? during;
+        try
+        {
+            cache.TryGetTask(1, out during).Should().BeTrue();
+            during!.IsCompletedSuccessfully.Should().BeTrue();
+            (await during).Should().Be("old");
+            if (materializeBeforeRefresh)
+                during.Should().BeSameAs(before);
+            cache.TryGetTask(1, out var repeated).Should().BeTrue();
+            repeated.Should().BeSameAs(during);
+        }
+        finally
+        {
+            if (fail)
+                reload.SetException(new InvalidOperationException("reload"));
+            else
+                reload.SetResult("new");
+        }
+
+        if (fail)
+        {
+            Func<Task> wait = () => refresh;
+            await wait.Should().ThrowAsync<InvalidOperationException>().WithMessage("reload");
+        }
+        else
+            (await refresh).Should().Be("new");
+        cache.TryGetTask(1, out var after).Should().BeTrue();
+        if (fail)
+            after.Should().BeSameAs(during);
+        else
+            after.Should().NotBeSameAs(during);
+        (await after!).Should().Be(fail ? "old" : "new");
+    }
+
     /// <summary>A delayed read-expiry callback cannot revive an expired snapshot or lose its refresh.</summary>
     [Test]
     public async Task ReadExpiryCallbackCrossingHardDeadlinePreservesRefresh()
