@@ -1,7 +1,11 @@
 # Benchmark methodology
 
-Start with the [0.7 results](benchmarks/foundation-0.7/candidate.md).
-The [measurement protocol](benchmarks/foundation-0.7/method.md) identifies
+Start with the [0.8 candidate compared with 0.7.0 and Caffeine](benchmarks/churn-0.8/README.md).
+Its [regression checks](benchmarks/churn-0.8/checks.md) cover runtime,
+collector, cache lifetime, hit rate and retained memory.
+
+For the [0.7 results](benchmarks/foundation-0.7/candidate.md),
+the [measurement protocol](benchmarks/foundation-0.7/method.md) identifies
 the hardware, runtimes, builds, GC settings, warmups and commands.
 Use the [self-comparison](benchmarks/foundation-0.7/self.md) to judge
 regressions and [matched traces](benchmarks/foundation-0.7/policy.md)
