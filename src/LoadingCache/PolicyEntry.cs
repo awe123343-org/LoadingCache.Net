@@ -8,9 +8,84 @@ internal class PolicyEntry(uint hash = 0) : PolicyNode<PolicyEntry>(1, hash)
 {
     internal sealed override PolicyEntry Value => this;
 
-    // Zero is unseen. Positive stamps track read locality. A negative
-    // value is the bitwise complement of the hit count awaiting replay.
+    // Only the coordinated FIFO counts outstanding writes. Only striped
+    // entries can be reused. Keep these mutually exclusive claims in one
+    // word so permanent entries pay no extra space for reuse.
+    private int _claims;
+    internal int PendingPolicyWrites
+    {
+        get => Math.Max(0, _claims);
+        set
+        {
+            System.Diagnostics.Debug.Assert(_claims >= 0 && value >= 0);
+            _claims = value;
+        }
+    }
+
+    // A permanent identity has generation zero for every FIFO count.
+    // A reusable identity has a positive generation while visible and a
+    // negative one while parked. Both encode below the FIFO range.
+    // Only a permanent identity can be in a protected observation slot.
+    // Reserve the last observation ids for those slots. Even a delayed
+    // reader of the last recyclable generation cannot match one.
+    internal const int ProtectedCapacity = 8192;
+    internal const int MaxGeneration = (int.MaxValue >> 4) - ProtectedCapacity;
+    private const int GenerationBase = -MaxGeneration - 1;
+
+    internal int Generation
+    {
+        get
+        {
+            int claims = Volatile.Read(ref _claims);
+            return claims < 0 ? claims - GenerationBase : 0;
+        }
+        set
+        {
+            System.Diagnostics.Debug.Assert(value is > 0 and <= MaxGeneration && _claims <= 0);
+            Volatile.Write(ref _claims, GenerationBase + value);
+        }
+    }
+
+    internal bool TryKeepIdentity(int generation)
+    {
+        if (generation == 0)
+            return true;
+        int expected = GenerationBase + generation;
+        return Interlocked.CompareExchange(ref _claims, 0, expected) == expected;
+    }
+
+    private protected bool TryReserveNextGeneration(int generation)
+    {
+        int expected = GenerationBase + generation;
+        int parked = GenerationBase - generation - 1;
+        return Interlocked.CompareExchange(ref _claims, parked, expected) == expected;
+    }
+
+    // The key owner excludes retirement, so the only competing store is
+    // a reader retaining the same identity.
+    internal void KeepIdentityLocked()
+    {
+        if (_claims < 0)
+            Volatile.Write(ref _claims, 0);
+    }
+
+    // Positive stamps track locality. Negative stamps complement an
+    // observation id and four bits of hits. Recent admissions use their
+    // generation. Protected mappings use their slot in the owner's FIFO.
     internal int Observed;
+
+    internal void BeginObserving() => Volatile.Write(ref Observed, ~(Math.Abs(Generation) << 4));
+
+    internal void ObserveProtected(int slot)
+    {
+        System.Diagnostics.Debug.Assert(Generation == 0 && (uint)slot < ProtectedCapacity);
+        Volatile.Write(ref Observed, ~((MaxGeneration + 1 + slot) << 4));
+    }
+
+    // Negative for all locality stamps and recent admissions.
+    internal static int ProtectedSlot(int observed) => (~observed >> 4) - (MaxGeneration + 1);
+
+    internal static int Hits(int observed) => ~observed & 15;
 
     // The key owner retires a mapping once. Replay reads this beside the
     // links it updates, without visiting the value half of a new entry.
@@ -18,9 +93,7 @@ internal class PolicyEntry(uint hash = 0) : PolicyNode<PolicyEntry>(1, hash)
 
     internal long LatestWeight => PublishedWeight;
 
-    internal int PendingPolicyWrites { get; set; }
-
-    private Admission _admission;
+    private volatile Admission _admission;
 
     private enum Admission : byte
     {
@@ -30,7 +103,8 @@ internal class PolicyEntry(uint hash = 0) : PolicyNode<PolicyEntry>(1, hash)
     }
 
     // A selected victim is always retired, so a change that is still in
-    // transit must not admit it again. Only the policy owner uses this.
+    // transit must not admit it again. Only the policy owner changes
+    // this mark. A later timed put gives a selected victim a new identity.
     internal bool IsEvicted => _admission == Admission.Evicted;
 
     internal void MarkEvicted() => _admission = Admission.Evicted;

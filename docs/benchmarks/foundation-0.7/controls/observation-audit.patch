@@ -1,0 +1,50 @@
+--- a/src/LoadingCache/Policy/WindowTinyLfuPolicy.cs
++++ b/src/LoadingCache/Policy/WindowTinyLfuPolicy.cs
+@@ -209,6 +209,8 @@
+         else
+             _sketch.IncrementMany(node.Hash, hits);
+         _hitsInSample += hits;
++        ObservationAudit.Hits += hits;
++        ObservationAudit.Calls++;
+
+         switch (node.Queue)
+         {
+@@ -1472,3 +1474,12 @@
+         }
+     }
+ }
++
++/// <summary>Probe totals for one live policy and one shared hot set.</summary>
++public static class ObservationAudit
++{
++    /// <summary>Gets or sets the total hits applied to live entries.</summary>
++    public static long Hits { get; set; }
++    /// <summary>Gets or sets the count of policy updates.</summary>
++    public static long Calls { get; set; }
++}
+--- a/tools/LoadingCache.ScalingProbe/Program.cs
++++ b/tools/LoadingCache.ScalingProbe/Program.cs
+@@ -325,6 +325,8 @@
+             }
+             ready.Wait();
+             var before = readsPerAddition.HasValue ? cache.Statistics : default;
++            long hitsBefore = Policy.ObservationAudit.Hits;
++            long callsBefore = Policy.ObservationAudit.Calls;
+             long contentions = Monitor.LockContentionCount;
+             TimeSpan paused = GC.GetTotalPauseDuration();
+             long allocated = GC.GetTotalAllocatedBytes(precise: true);
+@@ -347,6 +349,14 @@
+                 var after = cache.Statistics;
+                 evictions = after.Evictions - before.Evictions;
+                 dropped = after.DroppedReadEvents - before.DroppedReadEvents;
++                long applied = Policy.ObservationAudit.Hits - hitsBefore;
++                long updates = Policy.ObservationAudit.Calls - callsBefore;
++                Console.Error.WriteLine($"Coverage,{totalHits},{dropped},{applied},{updates},{after.MaintenanceBacklog}");
++                Check(
++                    shared is not null && totalHits == lookups && applied + dropped == totalHits
++                        && updates <= applied && after.MaintenanceBacklog == 0,
++                    "Unaccounted policy hits."
++                );
+                 Check(
+                     after.Hits - before.Hits == totalHits
+                         && after.Misses - before.Misses == calls + totalMisses

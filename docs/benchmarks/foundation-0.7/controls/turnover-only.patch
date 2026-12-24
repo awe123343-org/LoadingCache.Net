@@ -1,0 +1,18 @@
+--- a/src/LoadingCache/Policy/WindowTinyLfuPolicy.cs
++++ b/src/LoadingCache/Policy/WindowTinyLfuPolicy.cs
+@@ -1025,13 +1025,5 @@
+         bool turnover = HasTurnover(MissesInSample);
+-
+-        // At one slot a tiny rate fluctuation can move thousands of entries.
+-        // Estimate the noise in the two hit rates using the current sample
+-        // length for both. Inside that band the window must earn the probe.
+-        bool flatAtFloor =
+-            WindowMaximum == 1
+-            && hitRateChange * hitRateChange * requestCount
+-                <= hitRate * (1 - hitRate) + _previousSampleHitRate * (1 - _previousSampleHitRate);
+-        if (turnover && (_windowHits == 0 || flatAtFloor))
++        if (turnover && _windowHits == 0)
+             amount = -Math.Abs(amount);
+-        if (Maximum > 512 && amount < 0)
++        else if (Maximum > 512 && amount < 0)
+         {

@@ -1,0 +1,141 @@
+--- a/tools/LoadingCache.ScalingProbe/Program.cs
++++ b/tools/LoadingCache.ScalingProbe/Program.cs
+@@ -241,6 +241,8 @@
+                 key.Calls++;
+                 return key;
+             });
++            long sizeSamples = 0, sizeSum = 0, peak = 0;
++            using var process = Process.GetCurrentProcess();
+             // The shared stream needs the same hot set at the start on both runtimes.
+             var shared = feature == "shared" ? new StreamKey[capacity / 8] : null;
+             int prefill = shared is null ? 2 * capacity : capacity;
+@@ -294,6 +296,13 @@
+                                 Check(ReferenceEquals(cache.Get(key), key), "Wrong stream value.");
+                             else
+                                 cache.Put(key, key);
++                            if (from == 0 && (index & 1023) == 0)
++                            {
++                                long count = cache.EstimatedCount;
++                                sizeSamples++;
++                                sizeSum += count;
++                                peak = Math.Max(peak, count);
++                            }
+                             sum += key.Id;
+                             if (reads == 0)
+                                 continue;
+@@ -325,6 +334,7 @@
+             }
+             ready.Wait();
+             var before = readsPerAddition.HasValue ? cache.Statistics : default;
++            TimeSpan cpuStart = process.TotalProcessorTime;
+             long contentions = Monitor.LockContentionCount;
+             TimeSpan paused = GC.GetTotalPauseDuration();
+             long allocated = GC.GetTotalAllocatedBytes(precise: true);
+@@ -334,6 +344,7 @@
+             long end = Stopwatch.GetTimestamp();
+             cache.CleanUp();
+             long drained = Stopwatch.GetTimestamp();
++            TimeSpan cpuUsed = process.TotalProcessorTime - cpuStart;
+             allocated = GC.GetTotalAllocatedBytes(precise: true) - allocated;
+             contentions = Monitor.LockContentionCount - contentions;
+             long checksum = tasks.Sum(static task => task.Result.Sum);
+@@ -359,6 +370,7 @@
+                     "Stream statistics or cleanup mismatch."
+                 );
+             }
++            Console.Error.WriteLine($"Audit,{cpuUsed.Ticks * 100L},{sizeSamples},{sizeSum},{peak},{totalHits - dropped}");
+             Check(checksum == (additions - 1L) * additions / 2, "Wrong stream checksum.");
+             long expectedWeight = feature == "weight" ? 2L * capacity : capacity;
+             Check(
+--- a/benchmarks/jvm/src/main/kotlin/baseline/ScalingProbe.kt
++++ b/benchmarks/jvm/src/main/kotlin/baseline/ScalingProbe.kt
+@@ -3,6 +3,7 @@
+ import com.github.benmanes.caffeine.cache.CacheLoader
+ import com.github.benmanes.caffeine.cache.Caffeine
+ import com.github.benmanes.caffeine.cache.LoadingCache
++import com.github.benmanes.caffeine.cache.ReadAudit
+ import com.google.common.cache.CacheBuilder
+ import com.google.common.cache.CacheLoader as GuavaLoader
+ import com.google.common.cache.LoadingCache as GuavaCache
+@@ -254,6 +255,10 @@
+         val feature: String?,
+     ) {
+         private val keys = Array(additions) { StreamKey(it) }
++        private var policyReads = { 0L }
++        private val cpu = java.lang.management.ManagementFactory.getPlatformMXBean(
++            com.sun.management.OperatingSystemMXBean::class.java,
++        )
+
+         fun sample(caffeine: Boolean, direct: Boolean, warmup: Boolean) {
+             if (caffeine) {
+@@ -279,6 +284,7 @@
+                         key.calls++
+                         key
+                     }
++                policyReads = { ReadAudit.replayed(cache) }
+                 measure(
+                     warmup,
+                     cache::get,
+@@ -332,10 +338,13 @@
+             crossinline present: (StreamKey) -> StreamKey?,
+             crossinline put: (StreamKey, StreamKey) -> Unit,
+             clean: () -> Unit,
+-            count: () -> Int,
++            crossinline count: () -> Int,
+             validate: (Long, Long, Long) -> Long,
+         ) {
+             val reads = readsPerAddition ?: 0
++            var sizeSum = 0L
++            var sizeSamples = 0
++            var peak = 0
+             // Give shared readers identical seed keys before eviction starts.
+             val shared = if (feature == "shared") Array(capacity / 8) { StreamKey(it.inv()) } else null
+             repeat(if (shared == null) 2 * capacity else capacity) {
+@@ -372,6 +381,12 @@
+                         for (index in from until to) {
+                             val key = keys[index]
+                             if (load) check(get(key) === key) else put(key, key)
++                            if (from == 0 && (index and 1023) == 0) {
++                                val size = count()
++                                sizeSum += size
++                                sizeSamples++
++                                peak = maxOf(peak, size)
++                            }
+                             sum += key.id
+                             if (reads == 0) continue
+                             // Same worker-local recent range and 32-bit sequence as ScalingProbe on .NET.
+@@ -398,12 +413,17 @@
+                 }
+             tasks.forEach { Thread(it).start() }
+             ready.await()
++            val replayStart = policyReads()
++            val cpuStart = cpu.processCpuTime
+             val begin = System.nanoTime()
+             start.countDown()
+             for (task in tasks) task.get()
+             val end = System.nanoTime()
+             clean()
+             val drained = System.nanoTime()
++            val cpuUsed = cpu.processCpuTime - cpuStart
++            val replayed = policyReads() - replayStart
++            System.err.println("Audit,$cpuUsed,$sizeSamples,$sizeSum,$peak,$replayed")
+             val residents = count()
+             val checksum = tasks.sumOf { it.get().sum }
+             val hits = tasks.sumOf { it.get().hits }
+--- /dev/null
++++ b/benchmarks/jvm/src/main/java/com/github/benmanes/caffeine/cache/ReadAudit.java
+@@ -0,0 +1,14 @@
++package com.github.benmanes.caffeine.cache;
++
++// Isolated diagnostic pinned to Caffeine 3.3.1.
++public final class ReadAudit {
++    private ReadAudit() {}
++
++    public static long replayed(Cache<?, ?> cache) {
++        var local = ((LocalManualCache<?, ?>) cache).cache();
++        var buffer = ((BoundedLocalCache<?, ?>) local).readBuffer;
++        long reads = buffer.reads();
++        if (reads != buffer.writes()) throw new AssertionError("Outstanding policy events");
++        return reads;
++    }
++}

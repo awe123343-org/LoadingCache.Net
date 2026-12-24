@@ -14,7 +14,7 @@ internal static class Program
 {
     private const string Usage =
         "Usage: nested keys warmups runs fanout warm|cold on|off OR "
-        + "stream-get|stream-put capacity warmups runs workers additions [readsPerAddition] OR "
+        + "stream-get|stream-put capacity warmups runs workers additions [readsPerAddition [ttl|tti|weight|eviction|shared]] OR "
         + "shift warmups runs processIndex OR "
         + "await-miss|task-miss cycles warmups runs on|off OR "
         + "count|observed residents warmups runs durationMs loadingcache|memorycache OR "
@@ -39,7 +39,7 @@ internal static class Program
             int fanout = Number(args[4], 1, 16);
             Nested(size, warmups, runs, fanout, args[5] == "cold", args[6] == "on", samples);
         }
-        else if (scenario is "stream-get" or "stream-put" && args.Length is 6 or 7)
+        else if (scenario is "stream-get" or "stream-put" && args.Length is 6 or 7 or 8)
         {
             int workers = Number(args[4], 1, 128);
             Stream(
@@ -49,7 +49,8 @@ internal static class Program
                 workers,
                 Number(args[5], workers, 1 << 24),
                 scenario == "stream-get",
-                args.Length == 7 ? Number(args[6], 0, 1024) : null,
+                args.Length >= 7 ? Number(args[6], 0, 1024) : null,
+                args.Length == 8 ? args[7] : null,
                 samples
             );
         }
@@ -194,18 +195,45 @@ internal static class Program
         int additions,
         bool load,
         int? readsPerAddition,
+        string? feature,
         List<Sample> samples
     )
     {
         int reads = readsPerAddition.GetValueOrDefault();
         int calls = load ? additions : 0;
         long lookups = (long)reads * additions;
+        if (feature == "shared" && (reads == 0 || capacity < 8 || !BitOperations.IsPow2(capacity)))
+            throw new ArgumentException(Usage);
         var keys = new StreamKey[additions];
         for (int i = 0; i < additions; i++)
             keys[i] = new(i);
         for (int round = 0; round < warmups + runs; round++)
         {
-            var builder = CacheBuilder.Create<StreamKey, StreamKey>(capacity);
+            long callbacks = 0;
+            var builder =
+                feature == "weight"
+                    ? CacheBuilder.CreateWeighted<StreamKey, StreamKey>(
+                        2L * capacity,
+                        2 * capacity,
+                        static (_, _) => 2
+                    )
+                    : CacheBuilder.Create<StreamKey, StreamKey>(capacity);
+            switch (feature)
+            {
+                case "ttl":
+                    builder.ExpireAfterWrite(TimeSpan.FromHours(1));
+                    break;
+                case "tti":
+                    builder.ExpireAfterAccess(TimeSpan.FromHours(1));
+                    break;
+                case "eviction":
+                    builder.EvictionListener(_ => Interlocked.Increment(ref callbacks));
+                    break;
+                case null or "weight" or "shared":
+                    break;
+                default:
+                    throw new ArgumentException(Usage);
+            }
             if (readsPerAddition.HasValue)
                 builder.RecordStatistics();
             using var cache = builder.BuildLoading(static key =>
@@ -213,13 +241,33 @@ internal static class Program
                 key.Calls++;
                 return key;
             });
-            // Match the segmented JVM control and exercise eviction before timing.
-            for (int i = 0; i < 2 * capacity; i++)
+            // The shared stream needs the same hot set at the start on both runtimes.
+            var shared = feature == "shared" ? new StreamKey[capacity / 8] : null;
+            int prefill = shared is null ? 2 * capacity : capacity;
+            for (int i = 0; i < prefill; i++)
             {
                 var key = new StreamKey(~i);
                 cache.Put(key, key);
+                if (shared is not null && i < shared.Length)
+                    shared[i] = key;
             }
             cache.CleanUp();
+            if (shared is not null)
+            {
+                for (int i = 0; i < shared.Length * 2; i++)
+                {
+                    var key = shared[i & (shared.Length - 1)];
+                    Check(
+                        cache.TryGet(key, out var hit) && ReferenceEquals(key, hit),
+                        "Cold seed."
+                    );
+                    // Fit both read buffers so the timed run starts with a hot set.
+                    if ((i & 15) == 15)
+                        cache.CleanUp();
+                }
+                cache.CleanUp();
+                Check(cache.Statistics.Hits == (long)shared.Length * 2, "Wrong seed hit count.");
+            }
             Check(cache.EstimatedCount == capacity, "Wrong starting resident count.");
             using var ready = new CountdownEvent(workers);
             using var start = new ManualResetEventSlim();
@@ -250,16 +298,18 @@ internal static class Program
                             if (reads == 0)
                                 continue;
 
-                            // Choose from this worker's most recent 1, 2, 4, ... 32 keys.
+                            // The default range grows with this worker's history, up to 32.
                             if (mask < 31 && index - from >= mask * 2 + 1)
                                 mask = mask * 2 + 1;
                             for (int j = 0; j < reads; j++)
                             {
                                 state = unchecked(state * 1664525 + 1013904223);
-                                var recent = keys[index - ((int)(state >> 20) & mask)];
-                                if (cache.TryGet(recent, out var value))
+                                var lookup = shared is null
+                                    ? keys[index - ((int)(state >> 20) & mask)]
+                                    : shared[(int)(state >> 8) & (shared.Length - 1)];
+                                if (cache.TryGet(lookup, out var value))
                                 {
-                                    Check(ReferenceEquals(value, recent), "Wrong lookup value.");
+                                    Check(ReferenceEquals(value, lookup), "Wrong lookup value.");
                                     hits++;
                                 }
                                 else
@@ -310,10 +360,14 @@ internal static class Program
                 );
             }
             Check(checksum == (additions - 1L) * additions / 2, "Wrong stream checksum.");
+            long expectedWeight = feature == "weight" ? 2L * capacity : capacity;
             Check(
-                cache.EstimatedCount == capacity && cache.Policy.Eviction!.WeightedSize == capacity,
-                "Wrong final resident count."
+                cache.EstimatedCount == capacity
+                    && cache.Policy.Eviction!.WeightedSize == expectedWeight,
+                "Wrong final resident count or weight."
             );
+            if (feature == "eviction")
+                Check(callbacks == capacity + additions, "Wrong eviction listener count.");
             foreach (var key in keys)
             {
                 Check(key.Calls == (load ? 1 : 0), "Wrong number of loads.");

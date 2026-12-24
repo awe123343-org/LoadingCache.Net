@@ -38,5 +38,5 @@ MemoryCache must invoke 100 factories. All callers must receive the correct valu
 This measures backend-work suppression, not latency or a universal speedup.
 
 All JSON includes warmups, samples, runtime/package/assembly/source identities,
-configuration, and validation outcomes. See the [comparison report](../../docs/benchmarks/parallel-resident-put-20260916/README.md)
+configuration, and validation outcomes. See the [comparison report](https://github.com/awe123343-org/LoadingCache.Net/blob/v0.6.0/docs/benchmarks/parallel-resident-put-20260916/README.md)
 for frozen inputs, exact commands, raw data, and limits.

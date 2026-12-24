@@ -1,35 +1,11 @@
-# Benchmark methodology and evidence
+# Benchmark methodology
 
-Measurements use Release builds without a debugger. BenchmarkDotNet, JMH and custom harness results are labelled separately. A Dry run proves that a harness executes; it does not establish a speedup or zero allocation. See [BenchmarkDotNet guidance](https://benchmarkdotnet.org/articles/guides/good-practices.html) and the separate [V1 acceptance budgets](v1-performance-gates.md).
-
-## Retained comparisons
-
-The [0.5 redesign](benchmarks/redesign-20261219/README.md) separates
-replacement, full-cache insertion and fresh-key loading from repeated
-invalidation. A nested fanout is the number of sequential child batches.
-The worker count in a parallel stream is the number of concurrent callers.
-Only the latter tests scaling across threads. Comparisons across the API
-break use the [same driver source with explicit changes to construction and
-population calls](benchmarks/redesign-20261219/reference.patch). Each side
-has its own assembly hash. Older control measurements keep their original
-timestamps and configurations.
-
-The [19 December 2026 scaling study](benchmarks/scaling-20261219/README.md)
-compares a frozen pre-change core with intermediate build D on the
-same host. It separates count sampling, nested batch loading, direct hits,
-changed writes and admission quality. See the [protocol](benchmarks/scaling-20261219/methodology.md)
-for the MemoryCache, Caffeine and Guava configurations and reproduction steps.
-The earlier measurements below refer to their original builds.
-
-| Evidence                                                                    | Scope and result                                                                                                                                                                                                                                |
-| --------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| [MemoryCache matrix](benchmarks/parallel-resident-put-20260916/README.md)   | 584 processes, 152 backend pairs, 2,920 measured samples. Of 100 main comparisons, LoadingCache was cheaper in both rounds in 68, dearer in 27 and mixed in five. Reads: 39/26/3; replacements: 29/1/2. Single-reader expiration remains a gap. |
-| [Caffeine matrix](benchmarks/latest-20260914/README.md)                     | Earlier fixed source: 41 scenarios, 26 resident-read configurations, 48 write/drain configurations and policy traces. Caffeine was cheaper in all read and write configurations; these are aggregate costs, not request percentiles.            |
-| [Guava resident reads](benchmarks/guava-read-20260913/README.md)            | 26 cases, 208 processes, 1,664 samples. Default segmented capacity and non-default concurrency-level-one results are separated. No inference about writes or loading.                                                                           |
-| [Policy simulation](simulator-results.md)                                   | Trace v2, 24 scenarios and 120 policy runs, including cases where adaptive W-TinyLFU loses to fixed W-TinyLFU.                                                                                                                                  |
-| [Service precision diagnostic](v1-service-precision-diagnostic-20260918.md) | Resident A/A controls cannot resolve the original 5% budget; that gate remains Inconclusive.                                                                                                                                                    |
-
-Statistics OFF is compared with OFF, ON with ON; the default is OFF. In the MemoryCache matrix, the OFF partition is 36/12/2 and ON is 32/15/3. These partition the same 100 comparisons and must not be added to the read/replacement totals. Each report binds its own source, binaries and commands. A new result must not silently replace a failed or unfavourable earlier one.
+Start with the [0.7 results](benchmarks/foundation-0.7/candidate.md).
+The [measurement protocol](benchmarks/foundation-0.7/method.md) identifies
+the hardware, runtimes, builds, GC settings, warmups and commands.
+Use the [self-comparison](benchmarks/foundation-0.7/self.md) to judge
+regressions and [matched traces](benchmarks/foundation-0.7/policy.md)
+to compare admission at equal capacity.
 
 ## Separate experiments
 
@@ -46,28 +22,25 @@ Aggregate wall time divided by completed operations is inverse throughput, not a
 
 Measure retained bytes separately from allocations: use isolated processes, fixed warm-up/quiescence, an empty-cache baseline and root/heap inspection. Record capacity, key/value types and active loaders. Weak-reference checks must isolate JIT lifetimes; one forced collection is insufficient evidence of bounded retention.
 
-## Rejected experiments and unresolved causes
+## Comparing results
 
-The development history contains unsuccessful candidates; they are not installed merely because a microbenchmark or disassembly looked better. Redundant snapshots and one-off coordinators have been removed from the checkout. The main results and their immutable evidence archives above remain. The following negative conclusions still constrain future work:
+- Run Release binaries without a debugger. Record source and binary identity,
+  runtime, architecture, CPU, GC, warmup, capacity, occupancy and worker count.
+  Keep statistics and expiry settings matched. A CI smoke run checks execution only.
+- Separate single-writer batches from simultaneous callers. Measure cleanup
+  and callback work, and count actual evictions and backend calls. Report
+  throughput, CPU, GC pauses, allocation and retained memory separately.
+- Report independent process medians and ranges. Compare identical controls
+  before attributing small changes to code. Use the [service profile](v1-service-profile.md)
+  for request tails and the [loading profile](v1-loading-admission-profile.md)
+  for misses, timeouts and recovery.
+- Apply the [release gates](v1-performance-gates.md). Keep inconclusive results
+  and failed runs with the build that produced them.
 
-| Candidate or diagnostic             | Recorded outcome                                                                                                                                                                                        |
-| ----------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Background idle retry               | 64-process A/B: 2 cheaper, 10 dearer, 4 mixed. Scheduling intentions fell 68–70%, but maintenance passes per read rose roughly 4.2–4.6 times. Reverted.                                                 |
-| Read-mode selector                  | 48 processes/336 samples: 3 cheaper, 2 dearer, 7 mixed; .NET 10 TTL/OFF increased 2.3% and 5.9%. Reverted.                                                                                              |
-| Byte read-mode bitmask              | Fewer selector instructions, but 2 cheaper, 3 dearer, 7 mixed; .NET 8 TTL/ON increased 2.9%/3.4% and .NET 10 hot/ON 2.1%/1.8%. Reverted.                                                                |
-| Bonus SPSC lane                     | 64 processes/448 samples: 0 cheaper, 13 dearer, 3 mixed. .NET 10 TTL/OFF increased 22.0%/19.5%; TTI/ON 27.6%/29.5%. Diagnostics were OFF because the old cursor probe omitted the lane. Reverted.       |
-| Owner helper and final inline hint  | Neither met the intended .NET 10 statistics-ON public-caller native-code gate. Diagnostic captures were excluded from timing; no normal-performance regression claim was made. Reverted.                |
-| Scalar expiry guard                 | Predicate microbenchmark gains did not settle engine performance: 112-process A/B was 15 cheaper, 4 dearer, 9 mixed. Reverted.                                                                          |
-| Replacement-counter candidate       | Reverted; 13 general regressions retained. A same-binary mixed A/A control showed role throughput differences above 50%, so two-round direction alone could not qualify small gains.                    |
-| Fixed-work expiry profiles          | Clock-stack cost was similar in the selected TTL case; differences clustered around read-buffer offer and inlined TryGet work. Native captures did not establish per-instruction cost or false sharing. |
-| .NET 8 statistics-ON expiry profile | Roughly 57–58 versus 26 sampled CPU ns/read, plus background spin/yield. A process-level spin control reduced background CPU without improving reader cost. Not a production setting or latency result. |
-| Historical image/path comparison    | Identical IL images differed by about 16% until execution path and arguments were fixed. This did not establish the cause of an earlier 54.683 ns observation, heap layout or OS scheduling.            |
+## Running the load harness
 
-The previously measured 40 B/op weak-key lookup belonged to a pre-optimisation snapshot; it is not a current allocation claim. Correctness regressions covering sub-tick expiry, finalisation and quiescence remain in the test suite. Archived failed harness runs are not automatically runtime defects.
-
-## Reproduction and reporting
-
-Use the maintained [benchmark projects](../benchmarks/LoadingCache.Benchmarks/README.md), [load harness](../tools/LoadingCache.LoadHarness/README.md) and tool READMEs. Historical archive commands identify the exact measured revisions; they are not guaranteed to rebuild unchanged against a later SDK or source tree.
+See the [benchmark project](../benchmarks/LoadingCache.Benchmarks/README.md)
+and [load harness](../tools/LoadingCache.LoadHarness/README.md).
 
 ```sh
 dotnet run --project tools/LoadingCache.LoadHarness -c Release -f net10.0 -- --scenario resident --concurrency 4 --operations 10000 --capacity 128
@@ -75,8 +48,14 @@ dotnet run --project tools/LoadingCache.LoadHarness -c Release -f net10.0 -- --s
 dotnet run --project tools/LoadingCache.LoadHarness -c Release -f net10.0 -- --scenario fan-in --concurrency 100 --operations 10000 --statistics
 ```
 
-Initial harness smoke used actual .NET 8.0.31 and 10.0.0, 10,000 requests per scenario: resident loads were zero; 100-way fan-in used 100 loaders; mixed runs used 7,508/7,455 loaders. These are smoke observations, not deterministic hit-ratio or SLA claims. Compiled inputs, command receipts and accounting checks were retained in local artifacts. The initial 28 BenchmarkDotNet Dry processes likewise qualified execution only.
+## Earlier measurements
 
-Record source revision/content manifest, SDK and actual runtime, CPU/OS/architecture, cores, GC/JIT/PGO, power state, seed, capacity, concurrency, token/statistics configuration, warm-up, iterations, full commands and exit status. Keep JSON/CSV and failed runs. Profiler captures are separate from normal measurements. Shared CI runs correctness and benchmark smoke; strict performance acceptance needs a sufficiently stable host.
+The [v0.6.0 archive](https://github.com/awe123343-org/LoadingCache.Net/tree/v0.6.0/docs/benchmarks)
+keeps the original reports, raw archives and verification scripts together.
+Use the archived code to reproduce those results. For a local copy run
+`git archive v0.6.0 docs/benchmarks | tar -x -C <empty-directory>`.
 
-Cross-language published numbers are not same-host speedups. Java/.NET allocation and GC boundaries may differ even in local comparisons. Still outstanding are broad high-core-count/cross-platform matrices, retained-heap coverage for all feature combinations and a resident service measurement precise enough for its agreed budget. Current stability and loading-service evidence are in [release readiness](release-readiness.md), not inferred from this methodology.
+- [0.6.0 comparison](https://github.com/awe123343-org/LoadingCache.Net/blob/v0.6.0/docs/benchmarks/parity-20261221/README.md) and [rejected experiments](https://github.com/awe123343-org/LoadingCache.Net/blob/v0.6.0/docs/benchmarks/parity-20261221/next.md)
+- [0.5.0 concurrent mutations](https://github.com/awe123343-org/LoadingCache.Net/blob/v0.6.0/docs/benchmarks/redesign-20261219/parallel.md) and [scaling protocol](https://github.com/awe123343-org/LoadingCache.Net/blob/v0.6.0/docs/benchmarks/scaling-20261219/methodology.md)
+- [MemoryCache](https://github.com/awe123343-org/LoadingCache.Net/blob/v0.6.0/docs/benchmarks/parallel-resident-put-20260916/README.md), [Caffeine](https://github.com/awe123343-org/LoadingCache.Net/blob/v0.6.0/docs/benchmarks/latest-20260914/README.md) and [Guava](https://github.com/awe123343-org/LoadingCache.Net/blob/v0.6.0/docs/benchmarks/guava-read-20260913/README.md)
+- [Earlier controls and rejected changes](https://github.com/awe123343-org/LoadingCache.Net/blob/v0.6.0/docs/benchmark-methodology.md#rejected-experiments-and-unresolved-causes), [performance survey](https://github.com/awe123343-org/LoadingCache.Net/blob/v0.6.0/docs/performance-gaps-20260930.md) and [write-path alternatives](https://github.com/awe123343-org/LoadingCache.Net/blob/v0.6.0/docs/write-path-options-20261002.md)

@@ -82,6 +82,8 @@ internal sealed partial class CacheEngine<TKey, TValue>
         // The policy owner links the victims of one batch through their
         // retired policy nodes, then takes this key lock once for them all.
         internal Entry? Victims;
+        internal Entry? Spare;
+        internal int SpareCount;
         internal int Pending => unchecked(Volatile.Read(ref Tail) - Volatile.Read(ref Cut));
         internal int Backlog => unchecked(Volatile.Read(ref Tail) - Head);
 
@@ -129,6 +131,8 @@ internal sealed partial class CacheEngine<TKey, TValue>
 
         internal void Clear()
         {
+            Spare = null;
+            SpareCount = 0;
             Discarded = SaturatingAdd(Discarded, Backlog);
             Array.Clear(Changes);
             Head = Tail;

@@ -1,5 +1,32 @@
 # Changelog
 
+## 0.7.0 — experimental
+
+The public API is unchanged.
+
+- Reduce allocation during capacity churn on Workstation GC. Eligible
+  caches keep a bounded set of empty entries per stripe. A delayed read
+  can never use a recycled entry as its old mapping.
+- Apply early hits when admitting a new key. A single writer in a large
+  cache can also combine repeated policy updates to established keys.
+  Hit counters and expiration still advance on the read path.
+- Let size-bounded caches above 512 entries adjust the admission window
+  sooner when the working set changes. The frequency sketch retains its
+  aging period.
+- Renew live fixed deadlines in place where safe. Preserve the original
+  task and publication checks across refresh, expiry and replacement.
+- Reduce work for weighted admission, synchronous eviction notifications,
+  refresh and loading. Recursive loads remain detectable across tasks.
+- Fix an empty `NotificationStatistics` snapshot during asynchronous
+  removal handoff. Pending notifications stay visible during batch
+  exchange. Shutdown and scheduler rejection account for both queues.
+
+On the M1 Pro, resident reads took 0.5–1.3 ns longer per lookup.
+Size churn used about 7 B per put on Workstation GC, down from 94 B.
+It was faster on .NET 10 and slightly slower on .NET 8.
+See the [measurements](docs/benchmarks/foundation-0.7/candidate.md)
+and [paired comparisons](docs/benchmarks/foundation-0.7/self.md).
+
 ## 0.6.0 — experimental
 
 The public API is unchanged. This version is about speed, and it changes
@@ -39,7 +66,7 @@ Changed contracts:
   the cache has a custom `TimeProvider`. Expiry still uses yours.
 
 See [the decision](docs/adr/0020-latest-state-policy.md),
-[measurements and remaining gaps](docs/benchmarks/parity-20261221/README.md)
+[measurements and remaining gaps](https://github.com/awe123343-org/LoadingCache.Net/blob/v0.6.0/docs/benchmarks/parity-20261221/README.md)
 and [release readiness](docs/release-readiness.md).
 
 ## 0.5.0 — experimental
@@ -77,7 +104,7 @@ task-valued and collection-valued calls even when the old code compiles.
 
 See [API decisions](docs/adr/0018-entry-ownership.md),
 [key ownership](docs/adr/0019-independent-key-writes.md),
-[measurements](docs/benchmarks/redesign-20261219/parallel.md) and
+[measurements](https://github.com/awe123343-org/LoadingCache.Net/blob/v0.6.0/docs/benchmarks/redesign-20261219/parallel.md) and
 [release readiness](docs/release-readiness.md).
 
 ## 0.2.0 — experimental

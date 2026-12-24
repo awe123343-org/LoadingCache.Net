@@ -25,7 +25,7 @@ matter for short samples. The separate synchronous fan-in and reference
 cleanup paths leave this field null. Compare like runtimes and divide by
 the same unit of work, for example cycles for a multi-operation scenario.
 
-See [the methodology](../../docs/benchmarks/caffeine-comprehensive-20260913/methodology.md)
+See [the methodology](https://github.com/awe123343-org/LoadingCache.Net/blob/v0.6.0/docs/benchmarks/caffeine-comprehensive-20260913/methodology.md)
 for the complete scenario table, operation counts, contract-only cases, scheduler
 and allocation caveats. All timings are closed-loop driver-inclusive wall time;
 there are no per-request latency percentiles.
@@ -39,12 +39,6 @@ and net10.0. Use both installed runtimes and a pre-change core DLL.
 uv run --no-project tools/LoadingCache.ScenarioProbe/self_compare.py \
   --reference /path/to/reference/LoadingCache.dll --output self.jsonl
 ```
-
-For 67ae5c7, use
-`bash docs/benchmarks/redesign-20261219/reference.sh "$root/reference" Hit Scenario`
-with a fresh destination. This builds both workloads against the original core.
-Use `$root/reference/src/LoadingCache/bin/Release/net8.0/LoadingCache.dll`
-and `--reference-tools "$root/reference/tools"`.
 
 When comparing incompatible APIs, also pass
 `--reference-tools /path/to/reference/tools`. That tree must contain the

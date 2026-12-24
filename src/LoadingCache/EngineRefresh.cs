@@ -79,9 +79,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
                 }
                 else
                 {
-                    flight = CreateRefreshFlightLocked(entry, (key, cancellationToken) =>
-                        reloadFactory(key, oldValue!, cancellationToken)
-                    );
+                    flight = CreateRefreshFlightLocked(entry, reloadFactory, oldValue);
                 }
             }
         }
@@ -123,7 +121,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
                 }
                 else
                 {
-                    flight = CreateRefreshFlightLocked(entry, key => reloadFactory(key, oldValue!));
+                    flight = CreateRefreshFlightLocked(entry, reloadFactory, oldValue);
                 }
             }
         }
@@ -134,12 +132,13 @@ internal sealed partial class CacheEngine<TKey, TValue>
             return;
         }
 
-        QueueAutomaticRefresh(flight!);
+        QueueSyncFlight(flight!);
     }
 
-    private AsyncFlight CreateRefreshFlightLocked(
+    private AsyncReload CreateRefreshFlightLocked(
         Entry entry,
-        Func<TKey, CancellationToken, Task<TValue>> factory
+        Func<TKey, TValue, CancellationToken, Task<TValue>> reload,
+        TValue previous
     )
     {
         if (!entry.TryGetKey(out TKey? entryKey))
@@ -147,7 +146,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
             throw new InvalidOperationException("A refresh entry no longer has a live key.");
         }
 
-        var flight = new AsyncFlight(entryKey, _epoch, factory)
+        var flight = new AsyncReload(entryKey, _epoch, reload, previous)
         {
             IsRefresh = true,
             Mapping = entry,
@@ -160,14 +159,18 @@ internal sealed partial class CacheEngine<TKey, TValue>
         return flight;
     }
 
-    private SyncFlight CreateRefreshFlightLocked(Entry entry, Func<TKey, TValue> factory)
+    private SyncReload CreateRefreshFlightLocked(
+        Entry entry,
+        Func<TKey, TValue, TValue> reload,
+        TValue previous
+    )
     {
         if (!entry.TryGetKey(out TKey? entryKey))
         {
             throw new InvalidOperationException("A refresh entry no longer has a live key.");
         }
 
-        var flight = new SyncFlight(entryKey, _epoch, factory)
+        var flight = new SyncReload(entryKey, _epoch, reload, previous)
         {
             IsRefresh = true,
             Mapping = entry,
@@ -197,7 +200,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
         if (
             !ThreadPool.UnsafeQueueUserWorkItem(
                 static state => state.Owner.StartAsyncFlight(state.Value),
-                new RefreshStartState(this, flight),
+                (Owner: this, Value: flight),
                 preferLocal: true
             )
         )
@@ -207,11 +210,6 @@ internal sealed partial class CacheEngine<TKey, TValue>
                 new InvalidOperationException("The refresh scheduler rejected work.")
             );
         }
-    }
-
-    private void QueueAutomaticRefresh(SyncFlight flight)
-    {
-        QueueSyncFlight(flight);
     }
 
     internal ValueTask<TValue> RefreshAsync(
@@ -232,7 +230,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
         {
             return ValueTask.FromCanceled<TValue>(cancellationToken);
         }
-        if (LoadChainContext.Contains(this, key))
+        if (LoadChain.Contains(key))
         {
             return ValueTask.FromException<TValue>(
                 new LoadingCacheReentrancyException(
@@ -280,11 +278,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
                         }
                         else
                         {
-                            flight = CreateRefreshFlightLocked(
-                                current,
-                                (refreshKey, refreshToken) =>
-                                    reloadFactory(refreshKey, oldValue!, refreshToken)
-                            );
+                            flight = CreateRefreshFlightLocked(current, reloadFactory, oldValue);
                             start = true;
                         }
                     }
@@ -335,7 +329,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
         {
             return Task.FromCanceled<TValue>(cancellationToken);
         }
-        if (LoadChainContext.Contains(this, key))
+        if (LoadChain.Contains(key))
         {
             return Task.FromException<TValue>(
                 new LoadingCacheReentrancyException(
@@ -400,9 +394,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
                         }
                         else
                         {
-                            flight = CreateRefreshFlightLocked(current, refreshKey =>
-                                reloadFactory(refreshKey, oldValue!)
-                            );
+                            flight = CreateRefreshFlightLocked(current, reloadFactory, oldValue);
                             start = true;
                         }
                     }
@@ -449,7 +441,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
         if (
             !ThreadPool.UnsafeQueueUserWorkItem(
                 static state => state.Owner.StartSyncFlight(state.Value),
-                new SyncStartState(this, flight),
+                (Owner: this, Value: flight),
                 preferLocal: true
             )
         )
@@ -728,7 +720,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
                                     RecordDictionaryMutationLocked(entry.Hash);
                                 }
 
-                                Volatile.Write(ref entry.Retired, true);
+                                entry.MarkRetired();
                                 entry.RefreshFlight = null;
                             }
                         }
@@ -959,7 +951,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
                 timed.WriteTimestamp = _writeTimestamp;
                 timed.AccessTimestamp = _accessTimestamp;
                 timed.VariableTimestamp = _variableTimestamp;
-                timed.VariableRevision++;
+                timed.DeadlineVersion++;
                 timed.VariableDuration = _variableDuration;
                 timed.RefreshFailureTimestamp = _refreshFailureTimestamp;
                 timed.HasRefreshFailure = _hasRefreshFailure;
@@ -981,29 +973,26 @@ internal sealed partial class CacheEngine<TKey, TValue>
         }
     }
 
-    private sealed class RefreshStartState
+    // The reservation owns the old value even if a later write replaces
+    // the mapping before the worker starts. Ordinary loads need no such field.
+    private sealed class AsyncReload(
+        TKey key,
+        long epoch,
+        Func<TKey, TValue, CancellationToken, Task<TValue>> reload,
+        TValue previous
+    ) : AsyncFlight(key, epoch, null)
     {
-        internal RefreshStartState(CacheEngine<TKey, TValue> owner, AsyncFlight value)
-        {
-            Owner = owner;
-            Value = value;
-        }
-
-        internal CacheEngine<TKey, TValue> Owner { get; }
-
-        internal AsyncFlight Value { get; }
+        internal override Task<TValue> Load(CancellationToken token) =>
+            reload(Key, previous, token);
     }
 
-    private sealed class SyncStartState
+    private sealed class SyncReload(
+        TKey key,
+        long epoch,
+        Func<TKey, TValue, TValue> reload,
+        TValue previous
+    ) : SyncFlight(key, epoch, null)
     {
-        internal SyncStartState(CacheEngine<TKey, TValue> owner, SyncFlight value)
-        {
-            Owner = owner;
-            Value = value;
-        }
-
-        internal CacheEngine<TKey, TValue> Owner { get; }
-
-        internal SyncFlight Value { get; }
+        internal override TValue Load() => reload(Key, previous);
     }
 }

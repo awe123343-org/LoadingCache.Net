@@ -22,6 +22,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
         // Weak entries store their identity hash in the same directory.
         // Dead keys are removed by entry identity, never by a new key probe.
         private readonly bool _weakKeys;
+        private readonly bool _reusable;
 
         private sealed class Collision(Entry entry, object next)
         {
@@ -32,9 +33,15 @@ internal sealed partial class CacheEngine<TKey, TValue>
             internal object? Next = next;
         }
 
-        internal EntryStore(bool weakKeys, IEqualityComparer<TKey> comparer, KeyStripe[] stripes)
+        internal EntryStore(
+            bool weakKeys,
+            IEqualityComparer<TKey> comparer,
+            KeyStripe[] stripes,
+            bool reusable
+        )
         {
             _weakKeys = weakKeys;
+            _reusable = reusable;
             _writers = stripes;
             _buckets = new object?[InitialSize];
             SetBudgets();
@@ -186,18 +193,28 @@ internal sealed partial class CacheEngine<TKey, TValue>
         private static int Index(uint hash, int length) => (int)(Spread(hash) % (uint)length);
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        private bool Matches(Entry entry, TKey key, uint hash) =>
-            entry.Hash == hash
-            && (
-                _weakKeys
-                    ? entry.TryGetKey(out var target) && ReferenceEquals(target, key)
-                    : (!typeof(TKey).IsValueType && ReferenceEquals(entry.StrongKey, key))
-                        || (
-                            _comparer is null
-                                ? EqualityComparer<TKey>.Default.Equals(entry.StrongKey, key)
-                                : _comparer.Equals(entry.StrongKey, key)
-                        )
-            );
+        private bool Matches(Entry entry, TKey key, uint hash, out int generation)
+        {
+            while (true)
+            {
+                generation = _reusable ? entry.Generation : 0;
+                if (generation < 0 || entry.Hash != hash)
+                    return false;
+                if (_weakKeys)
+                    return entry.TryGetKey(out TKey? target) && ReferenceEquals(target, key);
+                TKey stored = entry.ReadKey(generation);
+                if (!typeof(TKey).IsValueType && ReferenceEquals(stored, key))
+                    return true;
+
+                // Keep cleared keys out of user code. Retaining an identity
+                // can also change the generation without removing the key.
+                if (generation != 0 && entry.Generation != generation)
+                    continue;
+                return _comparer is null
+                    ? EqualityComparer<TKey>.Default.Equals(stored, key)
+                    : _comparer.Equals(stored, key);
+            }
+        }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal bool TryGetValue(TKey key, [NotNullWhen(true)] out Entry? entry)
@@ -211,25 +228,49 @@ internal sealed partial class CacheEngine<TKey, TValue>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal bool TryGetValue(TKey key, uint hash, [NotNullWhen(true)] out Entry? entry)
         {
+            // Every caller that takes the entry itself gets a permanent
+            // identity, including transforms, task views and refreshes.
+            while (TryPeek(key, hash, out entry, out int generation))
+                if (entry.TryKeepIdentity(generation))
+                    return true;
+            return false;
+        }
+
+        // The caller must validate the snapshot or retain this generation
+        // before letting an entry escape. Both read modes share one probe.
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal bool TryPeek(
+            TKey key,
+            uint hash,
+            [NotNullWhen(true)] out Entry? entry,
+            out int generation
+        )
+        {
             object?[] table = Volatile.Read(ref _buckets);
             object? slot = Volatile.Read(ref table[Index(hash, table.Length)]);
+            generation = 0;
+            if (slot is null)
+            {
+                entry = null;
+                return false;
+            }
             if (slot is Entry last)
-                entry = Matches(last, key, hash) ? last : null;
+                entry = Matches(last, key, hash, out generation) ? last : null;
             else
-                entry = slot is null ? null : FindCollision(slot, key, hash);
+                entry = FindCollision(slot, key, hash, out generation);
             return entry is not null;
         }
 
-        private Entry? FindCollision(object slot, TKey key, uint hash)
+        private Entry? FindCollision(object slot, TKey key, uint hash, out int generation)
         {
             while (slot is Collision link)
             {
-                if (Matches(link.Head, key, hash))
+                if (Matches(link.Head, key, hash, out generation))
                     return link.Head;
                 slot = Volatile.Read(ref link.Next)!;
             }
             var last = (Entry)slot;
-            return Matches(last, key, hash) ? last : null;
+            return Matches(last, key, hash, out generation) ? last : null;
         }
 
         // The caller has excluded any earlier mapping for this key.
@@ -240,6 +281,11 @@ internal sealed partial class CacheEngine<TKey, TValue>
             var owner = Writer(entry.Hash);
             ref object? slot = ref table[Index(entry.Hash, table.Length)];
             Volatile.Write(ref slot, slot is null ? entry : new Collision(entry, slot));
+            // A paused reader may still have this object via an old
+            // directory. Open the next generation only after insertion.
+            int generation = entry.Generation;
+            if (generation < 0)
+                entry.Generation = -generation;
             ++owner.Count;
             if (entry.IsReady)
                 Volatile.Write(ref owner.Ready, owner.Ready + 1);

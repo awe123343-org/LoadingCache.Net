@@ -1,110 +1,111 @@
 namespace LoadingCache;
 
-internal static class LoadChainContext
+// An AsyncLocal slot identifies one cache. A captured context holds the slot
+// and its keys. Neither the slot nor its values refer back to this object,
+// the comparer or the cache.
+internal sealed class LoadChainContext<TKey>(IEqualityComparer<TKey> comparer)
+    where TKey : notnull
 {
-    // A loader can wait for its own key from any thread that it starts work on.
-    private static readonly AsyncLocal<Node?> Flow = new();
+    private readonly AsyncLocal<object?> _flow = new();
 
-    internal static Node? Current => Flow.Value;
+    internal object? Current => _flow.Value;
 
-    internal static Scope Enter(Node node)
+    internal Scope Enter(TKey key)
     {
-        var outer = ExecutionContext.Capture();
-        var parent = Flow.Value;
-        Flow.Value = node;
-        return new Scope(outer, ExecutionContext.Capture(), parent);
+        object? parent = Current;
+        if (parent is not null && Contains(key, parent))
+            throw RecursiveLoad();
+
+        // The root key needs no link. Only nesting within the same cache
+        // needs a parent. Other cache slots flow with the execution context.
+        object value = parent is null && key is not Frame ? key : new Single(key, parent);
+        return Push(value, parent);
     }
 
-    // Reinstating the outer context allocates nothing. If the loader changed the
-    // context, or flow is suppressed, clear only this value and keep the rest.
-    internal readonly struct Scope(ExecutionContext? outer, ExecutionContext? entered, Node? parent)
-        : IDisposable
+    internal Scope EnterBulk(TKey[] keys, BulkKeyIndex<TKey> index)
+    {
+        object? parent = Current;
+        // A helper can start this flight from a different logical parent.
+        // Validate every owned key before installing the new context.
+        if (parent is not null)
+            foreach (var key in keys)
+                if (Contains(key, parent))
+                    throw RecursiveLoad();
+        return Push(new Bulk(keys, index, parent), parent);
+    }
+
+    private static LoadingCacheReentrancyException RecursiveLoad() =>
+        new(
+            "A loading delegate attempted to start an equivalent key in its own logical load chain."
+        );
+
+    private Scope Push(object value, object? parent)
+    {
+        var outer = ExecutionContext.Capture();
+        _flow.Value = value;
+        return new Scope(_flow, outer, ExecutionContext.Capture(), parent);
+    }
+
+    // Restore the caller without allocating unless the loader changed its
+    // context or suppressed flow. In that case undo only this cache's change.
+    internal readonly struct Scope(
+        AsyncLocal<object?> flow,
+        ExecutionContext? outer,
+        ExecutionContext? entered,
+        object? parent
+    ) : IDisposable
     {
         public void Dispose()
         {
             if (outer is not null && ReferenceEquals(ExecutionContext.Capture(), entered))
                 ExecutionContext.Restore(outer);
             else
-                Flow.Value = parent;
+                flow.Value = parent;
         }
     }
 
-    internal static bool Contains<TKey, TValue>(CacheEngine<TKey, TValue> owner, TKey key)
-        where TKey : notnull
-        where TValue : notnull => Current is { } parent && Contains(owner, key, parent);
+    internal bool Contains(TKey key) => Contains(key, Current);
 
-    internal static bool Contains<TKey, TValue>(
-        CacheEngine<TKey, TValue> owner,
-        TKey key,
-        Node? node
-    )
-        where TKey : notnull
-        where TValue : notnull
+    private bool Contains(TKey key, object? value)
     {
-        for (; node is not null; node = node.Parent)
+        while (value is Frame frame)
         {
-            if (!ReferenceEquals(node.Owner, owner.LoadChainIdentity))
-                continue;
             if (
-                node is BulkNode<TKey> group
-                    ? group.Matches(owner.Comparer, key)
-                    : owner.Comparer.Equals(((SingleNode<TKey>)node).Key, key)
+                frame is Bulk group
+                    ? group.Matches(comparer, key)
+                    : comparer.Equals(((Single)frame).Key, key)
             )
                 return true;
+            value = frame.Parent;
         }
-        return false;
+        return value is not null && comparer.Equals((TKey)value, key);
     }
 
-    // Both indexes use the owning cache's comparer. Check each ancestor once,
-    // without boxing every key or reacquiring its weak links per request key.
-    internal static bool Overlaps<TKey, TValue>(
-        CacheEngine<TKey, TValue> owner,
-        BulkKeyIndex<TKey> keys,
-        Node? node
-    )
-        where TKey : notnull
-        where TValue : notnull
+    internal bool Overlaps(BulkKeyIndex<TKey> keys)
     {
-        for (; node is not null; node = node.Parent)
+        object? value = Current;
+        while (value is Frame frame)
         {
-            if (!ReferenceEquals(node.Owner, owner.LoadChainIdentity))
-                continue;
-
-            if (
-                node is BulkNode<TKey> group
-                    ? group.Overlaps(keys)
-                    : keys.ContainsKey(((SingleNode<TKey>)node).Key)
-            )
+            if (frame is Bulk group ? group.Overlaps(keys) : keys.ContainsKey(((Single)frame).Key))
                 return true;
+            value = frame.Parent;
         }
-        return false;
+        return value is not null && keys.ContainsKey((TKey)value);
     }
 
-    // Check the owner before casting a node. A parent may use another key type.
-    // A captured ExecutionContext retains the identity token and keys only.
-    internal abstract class Node(object owner, Node? parent)
+    private abstract class Frame(object? parent)
     {
-        internal object Owner { get; } = owner;
-        internal Node? Parent { get; } = parent;
+        internal object? Parent { get; } = parent;
     }
 
-    internal sealed class SingleNode<TKey>(object owner, TKey key, Node? parent)
-        : Node(owner, parent)
-        where TKey : notnull
+    private sealed class Single(TKey key, object? parent) : Frame(parent)
     {
         internal TKey Key { get; } = key;
     }
 
-    // The active group owns the immutable index. ExecutionContext can outlive that
-    // group, so keep the keys but never root a user comparer (which can capture the
-    // cache), a loader, promises or prepared values through the index.
-    internal sealed class BulkNode<TKey>(
-        object owner,
-        TKey[] keys,
-        BulkKeyIndex<TKey> index,
-        Node? parent
-    ) : Node(owner, parent)
-        where TKey : notnull
+    // The active group owns the index. A captured context must still see
+    // all siblings after collection without rooting a user comparer.
+    private sealed class Bulk(TKey[] keys, BulkKeyIndex<TKey> index, object? parent) : Frame(parent)
     {
         private readonly WeakReference<BulkKeyIndex<TKey>> _index = new(index);
 

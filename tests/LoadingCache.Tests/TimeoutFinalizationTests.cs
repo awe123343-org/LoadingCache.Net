@@ -105,7 +105,7 @@ public sealed class TimeoutFinalizationTests
             }
             catch (RetirementCleanupException)
             {
-                // The red implementation replaces the successful promise with cleanup failure.
+                // Preserve the original assertion failure during teardown.
             }
             finally
             {
@@ -160,7 +160,7 @@ public sealed class TimeoutFinalizationTests
             catch (Exception exception)
                 when (exception is TimeoutException or ObjectDisposedException)
             {
-                // Observe timeout, or shutdown when cleanup stranded the red implementation.
+                // The deadline and shutdown can both terminate the waiter.
             }
         }
     }

@@ -1,26 +1,21 @@
-# Architecture decision records
+# Architecture decisions
 
-Audience: library maintainers and contributors.
+The public API and the concurrency model evolved together. Start with
+these decisions when changing how the engine publishes or retires values.
 
-Keep durable engineering decisions here: public contracts, ownership and memory-model
-invariants, algorithms, dependency choices, alternatives, tradeoffs and reproducible
-validation evidence. An ADR belongs here because contributors need its reasoning,
-regardless of whether a person or an agent drafted it.
+| Concern                                         | Decision                                                                                                                                                                         |
+| ----------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| API and mapping identity                        | [Entry ownership](0018-entry-ownership.md)                                                                                                                                       |
+| Independent mutations and clear                 | [Key stripes](0019-independent-key-writes.md)                                                                                                                                    |
+| Weights, deadlines and listeners                | [Latest-state policy](0020-latest-state-policy.md)                                                                                                                               |
+| Storage reuse, admission, notification transfer | [Entry lifetime](0021-admission-and-entry-lifetime.md)                                                                                                                           |
+| Policy quality and eviction                     | [Adaptive Window TinyLFU](0002-adaptive-policy.md)                                                                                                                               |
+| Expiration                                      | [TimerWheel](0003-timer-wheel.md), [idle expiry](0016-bounded-tti-access-coalescing.md), [coarse TTL](0017-coarse-ttl-checks.md)                                                 |
+| Loading                                         | [Refresh and deadlines](0008-refresh-and-load-timeout.md), [bulk reservations](0009-bulk-flight-reservations.md), [opt-in limits](0015-opt-in-load-admission.md)                 |
+| Dispatch and ownership                          | [Asynchronous removal](0004-notification-dispatch.md), [eviction and transforms](0012-notification-and-map-contracts.md), [leases](0011-native-pressure-dictionary-ownership.md) |
+| Maintenance                                     | [Bounded writes](0013-bounded-write-maintenance.md), [read transport](0014-cas-read-transport.md), [striped counters](0007-striped-cache-counters.md)                            |
+| Development                                     | [Runtime baseline](0001-framework-and-tooling.md), [annotations](0010-ide-api-annotations.md)                                                                                    |
 
-Agent-only prompts, task assignments, session plans, temporary experiments and handoff
-notes belong in `docs/local-adr-notes/`, excluded locally through `.git/info/exclude`:
-
-```gitignore
-/docs/local-adr-notes/
-```
-
-This local exclusion is not distributed with a clone. Configure it before creating
-agent notes, and verify it with `git check-ignore -v docs/local-adr-notes/README.md`.
-Do not force-add those notes. For mixed documents, keep the durable decision here and
-move execution instructions into the local directory. Published documentation must
-remain understandable without local notes and must not link to excluded handoff files.
-
-ADRs 0001–0020 are maintainer-facing decisions. Superseded implementation choices
-remain useful history; identify their replacement rather than treating them as agent
-notes. Current feature and validation status lives in the
-[feature matrix](../feature-matrix.md) and [release readiness](../release-readiness.md).
+Earlier records describe the implementation at the time of each decision.
+For the current rules see [semantics](../semantics.md), [concurrency](../concurrency.md)
+and [resource bounds](../resource-model.md).

@@ -204,10 +204,47 @@ public sealed class SyncFlightCompletionTests
                     return "changed";
                 });
                 ambient.Value.Should().Be(2);
-                LoadChainContext.Current.Should().BeNull();
+                engine.LoadChain.Current.Should().BeNull();
                 ExecutionContext.IsFlowSuppressed().Should().Be(suppressed);
             }
         });
+    }
+
+    [Test]
+    public async Task EqualKeysInDifferentCachesKeepBothLogicalAncestorsAcrossTasks()
+    {
+        var options = new CacheEngineOptions<string, string>
+        {
+            MaximumSize = 4,
+            Comparer = StringComparer.OrdinalIgnoreCase,
+        };
+        await using var outer = new CacheEngine<string, string>(options);
+        await using var inner = new CacheEngine<string, string>(options);
+        int innerCalls = 0;
+
+        Task<string> pending = outer
+            .GetAsync("key", (_, token) => inner.GetAsync("KEY", LoadInner, token).AsTask())
+            .AsTask();
+        await FluentActions
+            .Awaiting(() => pending.WaitAsync(Watchdog))
+            .Should()
+            .ThrowExactlyAsync<LoadingCacheReentrancyException>();
+
+        innerCalls.Should().Be(1);
+        outer.GetOrAdd("key", static _ => "recovered").Should().Be("recovered");
+        inner.GetOrAdd("key", static _ => "independent").Should().Be("independent");
+
+        Task<string> LoadInner(string key, CancellationToken token)
+        {
+            Interlocked.Increment(ref innerCalls);
+            return Task.Run(
+                () =>
+                    outer
+                        .GetAsync(key, static (_, _) => Task.FromResult("unexpected"), token)
+                        .AsTask(),
+                token
+            );
+        }
     }
 
     [Test]

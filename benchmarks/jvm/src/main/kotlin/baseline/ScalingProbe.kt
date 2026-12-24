@@ -8,16 +8,18 @@ import com.google.common.cache.CacheLoader as GuavaLoader
 import com.google.common.cache.LoadingCache as GuavaCache
 import java.nio.file.Files
 import java.nio.file.Path
+import java.time.Duration
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.FutureTask
+import java.util.concurrent.atomic.AtomicLong
 
 /** Single-process controls for nested loads, resident counts and mixed request streams. */
 object ScalingProbe {
     fun run(args: Array<String>) {
-        val mixed = args.size == 8 && args[1] in setOf("stream-get", "stream-put")
+        val mixed = args.size in 8..9 && args[1] in setOf("stream-get", "stream-put")
         val direct = mixed && args[0] == "caffeine-direct"
         require((args.size == 7 || mixed) && (direct || args[0] in setOf("caffeine", "guava"))) {
-            "scaling caffeine|guava nested|trace|resident|stream-get|stream-put size warmups runs (fanout warm|cold) | (file minimumWarmupMs) | (count|observed durationMs) | (workers additions [readsPerAddition]). Use caffeine-direct only with readsPerAddition."
+            "scaling caffeine|guava nested|trace|resident|stream-get|stream-put size warmups runs (fanout warm|cold) | (file minimumWarmupMs) | (count|observed durationMs) | (workers additions [readsPerAddition [ttl|tti|weight|eviction|shared]]). Use caffeine-direct only with readsPerAddition."
         }
         val caffeine = direct || args[0] == "caffeine"
         val size = args[2].toInt()
@@ -35,7 +37,10 @@ object ScalingProbe {
                 val reads = args.getOrNull(7)?.toInt()
                 require(workers in 1..128 && additions in workers..16_777_216)
                 require(reads == null || reads in 0..1024)
-                val test = Stream(size, workers, additions, args[1] == "stream-get", reads)
+                val feature = args.getOrNull(8)
+                require(feature == null || (caffeine && feature in setOf("ttl", "tti", "weight", "eviction", "shared")))
+                if (feature == "shared") require(reads != null && reads > 0 && size >= 8 && size.countOneBits() == 1)
+                val test = Stream(size, workers, additions, args[1] == "stream-get", reads, feature)
                 repeat(warmups + runs) { test.sample(caffeine, direct, it < warmups) }
             }
 
@@ -246,12 +251,27 @@ object ScalingProbe {
         val additions: Int,
         val load: Boolean,
         val readsPerAddition: Int?,
+        val feature: String?,
     ) {
         private val keys = Array(additions) { StreamKey(it) }
 
         fun sample(caffeine: Boolean, direct: Boolean, warmup: Boolean) {
             if (caffeine) {
-                val builder = Caffeine.newBuilder().maximumSize(capacity.toLong())
+                val builder = Caffeine.newBuilder()
+                val callbacks = AtomicLong()
+                if (feature == "weight") {
+                    builder.maximumWeight(2L * capacity).weigher<Any, Any> { _, _ -> 2 }
+                } else {
+                    builder.maximumSize(capacity.toLong())
+                }
+                when (feature) {
+                    "ttl" -> builder.expireAfterWrite(Duration.ofHours(1))
+
+                    "tti" -> builder.expireAfterAccess(Duration.ofHours(1))
+
+                    "eviction" ->
+                        builder.evictionListener<StreamKey, StreamKey> { _, _, _ -> callbacks.incrementAndGet() }
+                }
                 if (readsPerAddition != null) builder.recordStats()
                 if (direct) builder.executor(Runnable::run)
                 val cache =
@@ -270,6 +290,10 @@ object ScalingProbe {
                     val stats = cache.stats()
                     check(stats.hitCount() == hits && stats.missCount() == misses)
                     check(stats.loadSuccessCount() == calls && stats.loadFailureCount() == 0L)
+                    if (feature == "weight") {
+                        check(cache.policy().eviction().orElseThrow().weightedSize().asLong == 2L * capacity)
+                    }
+                    if (feature == "eviction") check(callbacks.get() == stats.evictionCount())
                     stats.evictionCount()
                 }
             } else {
@@ -312,14 +336,25 @@ object ScalingProbe {
             validate: (Long, Long, Long) -> Long,
         ) {
             val reads = readsPerAddition ?: 0
-            // Fill every segment and exercise eviction before the timed stream.
-            repeat(2 * capacity) {
-                val key = StreamKey(it.inv())
+            // Give shared readers identical seed keys before eviction starts.
+            val shared = if (feature == "shared") Array(capacity / 8) { StreamKey(it.inv()) } else null
+            repeat(if (shared == null) 2 * capacity else capacity) {
+                val key = shared?.getOrNull(it) ?: StreamKey(it.inv())
                 put(key, key)
             }
             clean()
+            val seedHits = (shared?.size ?: 0) * 2
+            if (shared != null) {
+                repeat(seedHits) {
+                    val key = shared[it and (shared.size - 1)]
+                    check(present(key) === key)
+                    // Fit both read buffers so the timed run starts with a hot set.
+                    if (it and 15 == 15) clean()
+                }
+                clean()
+            }
             check(count() == capacity)
-            val before = if (readsPerAddition == null) 0L else validate(0, 0, 0)
+            val before = if (readsPerAddition == null) 0L else validate(seedHits.toLong(), 0, 0)
             val ready = CountDownLatch(workers)
             val start = CountDownLatch(1)
             val tasks =
@@ -343,12 +378,17 @@ object ScalingProbe {
                             if (mask < 31 && index - from >= mask * 2 + 1) mask = mask * 2 + 1
                             repeat(reads) {
                                 state = state * 1664525 + 1013904223
-                                val recent = keys[index - ((state ushr 20) and mask)]
-                                val value = present(recent)
+                                val lookup =
+                                    if (shared == null) {
+                                        keys[index - ((state ushr 20) and mask)]
+                                    } else {
+                                        shared[(state ushr 8) and (shared.size - 1)]
+                                    }
+                                val value = present(lookup)
                                 if (value == null) {
                                     misses++
                                 } else {
-                                    check(value === recent)
+                                    check(value === lookup)
                                     hits++
                                 }
                             }
@@ -392,7 +432,7 @@ object ScalingProbe {
             if (readsPerAddition == null) {
                 println(row)
             } else {
-                val evictions = validate(hits, calls + misses, calls) - before
+                val evictions = validate(seedHits + hits, calls + misses, calls) - before
                 check(evictions == additions.toLong())
                 println("$row,$evictions")
             }

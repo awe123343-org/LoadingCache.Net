@@ -219,6 +219,49 @@ public sealed class ListenerIntegrationTests
     }
 
     [Test]
+    public async Task DeferredSchedulerCannotHideOrStrandANotification()
+    {
+        var scheduler = new PausedNotificationScheduler();
+        int calls = 0;
+        using var cache = CreateManualCache(
+            removalListener: _ => Interlocked.Increment(ref calls),
+            scheduler: scheduler,
+            notificationCapacity: 2
+        );
+        cache.Put(1, "one");
+        Task<bool> mutation = Task.Run(() => cache.Invalidate(1));
+        try
+        {
+            await scheduler.Entered.Task.WaitAsync(TestTimeout);
+            (await mutation.WaitAsync(TestTimeout)).Should().BeTrue();
+            cache.Put(2, "two");
+            cache.Put(2, "three");
+            cache.Invalidate(2).Should().BeTrue();
+            cache.CleanUp();
+            var pending = cache.NotificationStatistics;
+            pending.Queued.Should().Be(2);
+            pending.Enqueued.Should().Be(2);
+            pending.DroppedFull.Should().Be(1);
+            pending.Invoked.Should().Be(0);
+            pending.HandlerRunning.Should().BeFalse();
+        }
+        finally
+        {
+            scheduler.Release.TrySetResult(true);
+        }
+
+        await Eventually(() => cache.NotificationStatistics.ScheduleRejections == 1);
+        cache.NotificationStatistics.Queued.Should().Be(0);
+        cache.NotificationStatistics.DroppedSchedule.Should().Be(2);
+        cache.Statistics.ListenerDrops.Should().Be(3);
+        cache.Put(3, "four");
+        cache.Invalidate(3).Should().BeTrue();
+        await Eventually(() => cache.NotificationStatistics.Delivered == 1);
+        calls.Should().Be(1);
+        cache.NotificationStatistics.Queued.Should().Be(0);
+    }
+
+    [Test]
     public async Task FullDispatcherReportsDroppedNewestWithoutLosingAcceptedEvent()
     {
         var scheduler = new ManualNotificationScheduler();
@@ -468,6 +511,25 @@ public sealed class ListenerIntegrationTests
     }
 
     private sealed class CollectedValue;
+
+    private sealed class PausedNotificationScheduler : INotificationScheduler
+    {
+        internal TaskCompletionSource<bool> Entered { get; } =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal TaskCompletionSource<bool> Release { get; } =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public bool TrySchedule(Action callback)
+        {
+            if (Entered.TrySetResult(true))
+            {
+                Release.Task.WaitAsync(TestTimeout).GetAwaiter().GetResult();
+                return false;
+            }
+            callback();
+            return true;
+        }
+    }
 
     private sealed class EagerNotificationScheduler : INotificationScheduler
     {

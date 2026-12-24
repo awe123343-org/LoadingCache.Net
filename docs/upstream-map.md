@@ -36,6 +36,18 @@ capacity-share check on a contraction are local changes. See
 and [ADR 0002](adr/0002-adaptive-policy.md). The comparison against
 Caffeine 3.3.1 does not change the pinned source references.
 
+The 0.7 work in [ADR 0021](adr/0021-admission-and-entry-lifetime.md)
+keeps those source references. The lifetime checks for reusable entries,
+combined admission and read observations, protected read window, fixed
+deadline renewal and per-engine logical load context are local designs.
+The early turnover rule and the one-slot probe guard in
+`Policy/WindowTinyLfuPolicy.cs` are also local. `PolicyTests` covers the
+admission and hit thresholds, the rate change required to leave one slot,
+the adjustable space and the unchanged sketch period. The [ordered controls](benchmarks/foundation-0.7/policy.md)
+compare the effect on changing working sets.
+The [comparison controls](benchmarks/foundation-0.7/controls/README.md)
+exercise Caffeine separately from the .NET engine.
+
 The earlier Queue/Monitor read-transport prototype was replaced by the attributed CAS transport; its existence does not change the current adaptation classification. Later fast guards, negative-weight validation, retirement finalisation and allocation fixes are local implementation changes. Every new source or test adaptation must update this map and its header; the table is not a blanket provenance exemption.
 
 ## Source and test reading scope

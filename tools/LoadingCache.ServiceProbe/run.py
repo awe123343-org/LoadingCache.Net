@@ -73,9 +73,12 @@ def metrics(result, profile, backend):
         require(result[key] == expected, f"Client profile changed: {key}")
     frequency = result["stopwatchFrequency"]
     require(isinstance(frequency, int) and frequency > 0, "Invalid Stopwatch frequency")
-    for name, seconds in (("warmup", profile["warmupSeconds"]), ("measured", profile["seconds"])):
+    for name, offered in (
+        ("readiness", 1),
+        ("warmup", profile["rate"] * profile["warmupSeconds"]),
+        ("measured", profile["rate"] * profile["seconds"]),
+    ):
         phase = result[name]
-        offered = profile["rate"] * seconds
         require(phase["Offered"] == offered, f"Wrong {name} offered count")
         outcomes = phase["Outcomes"]
         ticks = phase["LatencyTicks"]
@@ -141,10 +144,12 @@ def metrics(result, profile, backend):
     else:
         require(server["drain"] is None, "Control unexpectedly contains cache drain work")
     valid = (
-        measured["Completed"] == measured["Offered"]
+        result["readiness"]["Completed"] == 1
+        and measured["Completed"] == measured["Offered"]
         and measured["Rejected"] == measured["Timeout"] == measured["Failed"] == 0
         and result["warmup"]["Completed"] == result["warmup"]["Offered"]
         and server["actualLoads"] == 0
+        and server["requestsBeforeMeasurement"] == 1 + result["warmup"]["Offered"]
         and server["measuredRequests"] == measured["Offered"]
     )
     return {

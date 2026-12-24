@@ -116,13 +116,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
         if (_useAtomicResidentReads)
         {
             // Same publication boundary as a plain hit, without counters or policy access.
-            if (_entries.TryGetValue(key, out Entry? current) && Volatile.Read(ref current.IsReady))
-            {
-                value = current.ReadStrongValueAtomic();
-                return true;
-            }
-            value = default;
-            return false;
+            return TryReadReady(key, _entries.Hash(key), out value, out _, out _, record: false);
         }
 
         using SynchronousEvictionScope evictionScope = BeginSynchronousEvictionScope();

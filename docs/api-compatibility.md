@@ -1,29 +1,15 @@
 # Public API and behaviour baseline
 
-The 0.5 development line intentionally breaks source and binary compatibility.
-Start with the [migration guide](migration-0.5.md). Construct a bounded
-builder with `CacheBuilder.Create<TKey, TValue>(maximumSize)` or
-`CacheBuilder.CreateWeighted<TKey, TValue>(maximumWeight, maximumResidentCount, weigher)`.
-Use the four interfaces for cache references and `ICacheEntries<TKey, TValue>`
-for helpers that work with ready values. The implementation types are internal.
-The older non-generic factory and options from 0.1 remain removed.
-
-For the 0.5 development line, both compiler-produced `net8.0` reference
-assemblies have a checked signature list in
-[`tools/LoadingCache.ApiBaseline/baselines`](../tools/LoadingCache.ApiBaseline/baselines/).
-The local Release build matched both files and passed the eleven mutation checks.
-See [validation](benchmarks/redesign-20261219/candidate/validation.md#packages-and-native-smoke) for the exact scope.
-A signature match checks that the implementation agrees with the proposed API.
-Release approval and behavioural qualification are separate decisions.
+The core and DI packages have [checked-in reference signatures](../tools/LoadingCache.ApiBaseline/baselines/).
+The 0.7.0 public API matches 0.6.0. Users upgrading from 0.2 or earlier
+should follow the [migration guide](migration-0.5.md) and rebuild.
 
 ## Mechanical check
 
 `LoadingCache.ApiBaseline` uses Roslyn's metadata importer and symbol formatter
 from the installed SDK selected by `global.json`. It does not load the library
 for execution, hand-decode signatures, or add a dependency to either shipped
-package. The SDK inspected for this implementation is 10.0.100; its root
-`LICENSE.txt` is MIT, copyright .NET Foundation and Contributors. No new package
-or global tool is installed. The check records the actual compiler version/hash,
+package. The check records the actual compiler version/hash,
 reference assembly hashes, input argv, baseline hashes and match result.
 
 The snapshot covers externally visible types, public/protected members,
@@ -47,10 +33,7 @@ dotnet msbuild src/LoadingCache.Extensions.DependencyInjection/LoadingCache.Exte
   -t:ResolveReferences -p:Configuration=Release -getItem:ReferencePath
 ```
 
-The check uses the parent directories of those paths. The 0.5 run used
-`Microsoft.NETCore.App.Ref` 8.0.34, DI abstractions 10.0.16 and
-JetBrains.Annotations 2026.2.0. Use the references from the build under
-review. The reference pack alone says nothing about runtime coverage.
+The check uses the parent directories of those paths. Use the references from the build under review.
 
 For the initial reviewed snapshot, replace `check` with `write`, then run `check`.
 The self-test emits small real assemblies and confirms detection of nullable,

@@ -260,7 +260,11 @@ internal sealed partial class CacheEngine<TKey, TValue>
                         && entry.TryGetKey(out _)
                         && entry.TryGetValue(out _)
                     )
+                    {
+                        // The candidate outlives both owners until the trim pass.
+                        entry.KeepIdentityLocked();
                         selected.Add(new MemoryPressureCandidate(entry, entry.PublicationRevision));
+                    }
                 }
             }
             return new MemoryPressureSnapshot(_epoch, selected);
@@ -314,8 +318,8 @@ internal sealed partial class CacheEngine<TKey, TValue>
 
                     _testHooks?.BeforeEntryMutationCommit?.Invoke(current.Sync);
                     RemoveCurrentEntryLocked(current, RemovalCause.MemoryPressure);
-                    RecordCounter(CacheCounterKind.Evictions);
-                    RecordCounter(CacheCounterKind.EvictedWeight, current.ResidentWeight);
+                    if (_weigher is not null)
+                        RecordCounter(CacheCounterKind.EvictedWeight, current.ResidentWeight);
 
                     removed++;
                 }

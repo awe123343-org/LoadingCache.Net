@@ -13,7 +13,7 @@ Let N be the size bound or the resident-count limit for a weighted cache, W the 
 | Reads           | R ring references, lossy when full. Eligible mixed traffic can retain an extra 128 recently admitted entries. Freshness, mapping correctness and exact request statistics are independent.                      |
 | Writes          | B journal slots or B coordinated events plus one coordinated publisher. Full producers help.                                                                                                                    |
 | Refresh         | One flight per current generation; reserve before scheduling. Configured C/F bound accepted work; full admission skips automatic refresh but can reject explicit refresh.                                       |
-| Notifications   | Capture and dispatch each hold Q events: 2Q plus at most 64 in handoff and one active. Values may be retained until delivery/drop.                                                                              |
+| Notifications   | The inbox and delivery batch each hold up to Q events. At most 2Q events can wait and one callback can be running. Payloads can retain values until delivery or drop.                                           |
 | Policy          | Intrusive resident nodes and a capped sketch sized by entry estimates, not weight bytes or historical keys.                                                                                                     |
 | Expiration      | Constant wheel buckets and one link set per timed node; bounded pending work. One optional prompt timer per cache, no per-entry timer.                                                                          |
 | Statistics      | At most 64 × `CacheCounterKind.Count` long slots; fixed-size snapshot allocation on demand, no historical thread/key registry.                                                                                  |
@@ -41,6 +41,14 @@ at most B / 2 changes. A quarter-full producer can help and a full
 producer must wait or help after releasing the stripe. New publications
 during replay remain covered by a one-shot timer or a later pass.
 
+Synchronous eviction delivery holds one captured event per victim until
+the operation dispatches its callbacks. A nested callback has a separate
+batch. A thread can retain one cleared list of up to 256 elements per
+closed engine type. A cache can also retain one cleared overflow list
+with at most 2,048 elements and 64 KiB of element storage. Larger batches
+still deliver every eviction and release the array after dispatch. These
+limits are independent of the asynchronous removal queue.
+
 The [coordinated path](adr/0013-bounded-write-maintenance.md) shares
 one monitor across commit, the FIFO and cooperative drain. B defaults
 to 256 with at most one additional publisher between commit and enqueue.
@@ -56,9 +64,20 @@ also visit up to 128 recent slots. The reference array is allocated only
 on use and reused across batches. The existing observation stamp encodes
 up to 15 pending hits per slot. Buffered writers can collect the same
 bounded count on queued entries awaiting admission. A statistics snapshot
-can scan the 128 recent slots and one producer batch per stripe. These
-observations are estimates. Cleanup releases recent references. Clear
-and disposal discard the pending events and the recent array.
+can scan the 128 recent slots, one producer batch per stripe and the
+occupied span of the optional protected-read FIFO. These observations
+are estimates. Cleanup releases counted references. Clear and disposal
+discard the pending events and arrays.
+
+A large inline size policy can also index up to 8,192 already pinned
+protected mappings when the protected budget reaches 32,768. The FIFO
+is allocated on demand and holds at most 64 KiB of references on a
+64-bit runtime. The slot and hit count share the existing observation
+word. Replaying one additional slot every four admissions bounds the
+delay even in a scan. A full FIFO settles one slot per new occupant.
+Journal and adaptation passes can each settle up to 256 more slots.
+Explicit cleanup, order snapshots and resizing can settle the entire
+fixed FIFO. No hard deadline depends on this work.
 
 On the coordinated path, after a full drain budget of eligible writes under the same capacity conditions, a single writer can service a batch at the usual threshold or one isolated admission under pressure while holding the gate. The policy can reuse a temporary victim list between batches. A list with capacity above 256 is discarded, and every returned list releases its element references. Reentrant processing cannot borrow a list still in use.
 
@@ -66,7 +85,7 @@ On the coordinated path, after a full drain budget of eligible writes under the 
 - With no new publishers, cleanup leaves writes=0, count ≤ N and weight ≤ W. Check map/node identity, links, membership and accounting together.
 - Applied weight ≤ W and at most B unapplied latest values each ≤ W yield authoritative weight ≤ (B+1)W at completed boundaries. This is a mathematical bound, not a safe `long` multiplication. A currently publishing oversized value adds at most `long.MaxValue` before forced flush/rejection.
 - On the coordinated path, pending-token metadata ≤ B plus the current event. During replay of d events before batch eviction, nodes ≤ N+d and remaining writes ≤ B−d, so combined policy metadata ≤ N+B. Each entry counts its queued events. FIFO replay only applies the last outstanding write for a live identity.
-- Policy nodes and read/write buffers can retain up to N+B+R+128 entry references plus constant active tokens. The last 128 slots are optional and can refer to entries already counted in N. Count detached directories, timers, flights and listener payloads separately. Shrinking live membership need not shrink backing arrays. Unlinked nodes must leave the policy lists.
+- Policy nodes and read/write buffers can retain up to N+B+R+128+8,192 entry references plus constant active tokens. The final two arrays are optional and can refer to entries already counted in N. Count detached directories, timers, flights and listener payloads separately. Shrinking live membership need not shrink backing arrays. Unlinked nodes must leave the policy lists.
 - A coordinated flush consumes at most its starting B events. Heavy weighted admission can evict N nodes per event, giving a conservative O(BN) bound. Eviction detaches the node before exact map removal. User callbacks remain outside locks.
 
 `EstimatedCount` is a concurrent observation. A resize drains a captured
@@ -102,9 +121,18 @@ Sustained read-only pressure can allocate one additional reusable, weak-owner, o
 
 Each entry embeds its policy identity and a 32-bit observation stamp. The producer's numeric sampling and stripe state is shared across buffers on its thread. A change in locality can grow the table to at most four stripes by this mechanism. Contention can still grow it up to S. A producer finding the write FIFO full can replay up to 256 published reads before processing one bounded write batch.
 
+On Workstation GC, each eligible stripe can retain up to
+`min(B/16, floor(N/128))` empty entries after eviction. The initial count
+limit sets this budget. It stays zero below 128 entries and the aggregate
+is at most one eighth of N. These entries carry no key, value, task
+or flight. Clear and disposal drop the lists. The generation shares the
+word used for pending writes in the coordinated FIFO. A task, deferred
+trim, shared flight or ordinary read ring can force permanent identity.
+See [ADR 0021](adr/0021-admission-and-entry-lifetime.md).
+
 Each entry is its own initial policy node. Readmission after detach can require a separate node to fence a previous victim. Each node has one primary deque link pair and one pair shared between candidate and eligible membership. Weighted state carries published and applied weights plus the two link pairs that skip zero weights. A size-only cache avoids that allocation. The first random admission decision allocates the seeded generator. Clear uses the detached directory for every configuration. An all-ready, untimed strong map with no flights, listeners or ownership callbacks can count removals in aggregate. Policy unlinking and fencing entry-only writers still require traversal.
 
-Atomic value reads require no per-read snapshot or per-write box. A fixed-expiry manual entry keeps its immutable value and write timestamp inline. A refresh-capable entry starts with an inline reference, primitive or enum, or an immutable snapshot for a larger struct. Refreshes publish new snapshot identities without a version registry. Prepared bulk records include the exact entry and revision for rollback.
+Atomic value reads require no per-read snapshot or per-write box. A fixed-expiry manual entry keeps its value and write timestamp inline. An eligible atomic renewal reuses the deadline version to publish those fields together. A larger struct requires replacement. A refresh-capable entry starts with an inline reference, primitive or enum, or an immutable snapshot for a larger struct. Refreshes publish new snapshot identities without a version registry. Prepared bulk records include the exact entry and revision for rollback.
 
 ## Coarse TTL clock
 
@@ -116,7 +144,7 @@ A hard-expiry cache owns one TimerWheel; each pass visits at most 128 due nodes 
 
 Timer buckets live in a single struct array. Each level holds one 64-bit mask for occupied slots and one for queued work. Finding the nearest occupied slot scans levels, including wraparound at each level's own width. An advance with no due nodes shares the empty result array. Each nonempty result owns its list.
 
-Only entries with time-dependent behaviour carry timing state. A scheduled entry holds its current `IdentityTimerNode` directly. Retirement clears that reference and unlinks the node. Clear and disposal retire the remaining bucket nodes and discard wheel continuations. Retaining an old entry or node cannot retain its former neighbours through timer links. The [earlier per-insert measurements](benchmarks/entry-owned-expiration-20261001/README.md) predate the split between timed and untimed entries.
+Only entries with time-dependent behaviour carry timing state. A scheduled entry holds its current `IdentityTimerNode` directly. Retirement clears that reference and unlinks the node. Clear and disposal retire the remaining bucket nodes and discard wheel continuations. Retaining an old entry or node cannot retain its former neighbours through timer links. The [earlier per-insert measurements](https://github.com/awe123343-org/LoadingCache.Net/blob/v0.6.0/docs/benchmarks/entry-owned-expiration-20261001/README.md) predate the split between timed and untimed entries.
 
 Memory pressure uses one timer and one concurrent sample, at most `maximumTrimCount` candidates, and no per-tick accumulating work queue. The source callback runs outside locks. Hot/cold policy snapshots visit O(limit) candidates; caller-requested dictionary snapshots visit O(slots) and their copies belong to callers.
 

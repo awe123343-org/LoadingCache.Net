@@ -1,36 +1,42 @@
 namespace LoadingCache.Notifications;
 
 /// <summary>
-/// Dispatches notifications through one handler with a bounded FIFO backlog.
+/// Captures a bounded FIFO of removals and delivers each accepted batch on one worker.
 /// </summary>
-/// <typeparam name="TNotification">The notification payload type.</typeparam>
 /// <remarks>
-/// This is an internal infrastructure primitive for removal and eviction events. It does not
-/// dispose payload values and does not promise exactly-once delivery. A successfully enqueued
-/// item is invoked at most once; queue-full, scheduling-rejection, and shutdown policies may drop
-/// it. The handler always runs outside the dispatcher lock.
+/// Producers use only the inbox. The worker trades its empty queue for the inbox
+/// under both locks, in delivery-to-inbox order. A snapshot therefore sees each
+/// event in exactly one queue, executing, or settled. No scheduler or handler
+/// runs under either lock.
 /// </remarks>
 internal sealed class BoundedNotificationDispatcher<TNotification> : IDisposable
 {
-    private readonly object _gate = new();
-    private readonly Queue<TNotification> _queue;
+    private const int SmallBatchSize = 8;
+
+    private sealed class Inbox
+    {
+        internal Queue<TNotification> Pending = new();
+        internal bool Scheduled;
+        internal bool Disposed;
+        internal long Enqueued;
+        internal long DroppedFull;
+        internal long DroppedShutdown;
+    }
+
+    private readonly object _delivery = new();
+    private readonly Inbox _inbox = new();
+    private Queue<TNotification> _batch = new();
     private readonly int _capacity;
     private readonly Action<TNotification> _handler;
     private readonly INotificationScheduler _scheduler;
     private readonly Action _drainCallback;
     private readonly Action? _afterDrainReleaseHook;
 
-    private bool _drainScheduled;
-    private bool _drainActive;
     private bool _handlerRunning;
-    private bool _disposed;
-    private long _enqueued;
     private long _invoked;
     private long _delivered;
     private long _handlerFailures;
-    private long _droppedFull;
     private long _droppedSchedule;
-    private long _droppedShutdown;
     private long _scheduleRejections;
 
     internal BoundedNotificationDispatcher(
@@ -44,107 +50,102 @@ internal sealed class BoundedNotificationDispatcher<TNotification> : IDisposable
         ArgumentNullException.ThrowIfNull(handler);
 
         _capacity = capacity;
-        _queue = new Queue<TNotification>(capacity);
         _handler = handler;
         _scheduler = scheduler ?? ThreadPoolNotificationScheduler.Instance;
         _drainCallback = Drain;
         _afterDrainReleaseHook = afterDrainReleaseHook;
     }
 
-    /// <summary>
-    /// Attempts to admit one notification without waiting for the handler.
-    /// </summary>
-    /// <returns>
-    /// <see langword="true" /> when the item was admitted to the bounded FIFO; otherwise it was
-    /// dropped because the dispatcher is disposed, full, or unable to schedule its drain.
-    /// </returns>
-    internal bool TryEnqueue(TNotification notification) =>
-        Enqueue(new ReadOnlySpan<TNotification>(in notification)) == 1;
-
-    /// <summary>Admits a prefix of the given notifications and drops the rest.</summary>
-    /// <returns>The number admitted.</returns>
-    internal int Enqueue(ReadOnlySpan<TNotification> notifications)
+    internal bool TryEnqueue(TNotification notification, bool underCacheLock = false)
     {
-        bool shouldSchedule = false;
-        int admitted;
-        lock (_gate)
+        lock (_inbox)
         {
-            if (_disposed)
+            if (_inbox.Disposed)
             {
-                _droppedShutdown = SaturatingAdd(_droppedShutdown, notifications.Length);
-                return 0;
+                _inbox.DroppedShutdown = SaturatingIncrement(_inbox.DroppedShutdown);
+                return false;
+            }
+            if (_inbox.Pending.Count == _capacity)
+            {
+                _inbox.DroppedFull = SaturatingIncrement(_inbox.DroppedFull);
+                return false;
             }
 
-            admitted = Math.Min(notifications.Length, _capacity - _queue.Count);
-            _droppedFull = SaturatingAdd(_droppedFull, notifications.Length - admitted);
-            foreach (TNotification notification in notifications[..admitted])
-                _queue.Enqueue(notification);
-            _enqueued = SaturatingAdd(_enqueued, admitted);
-            if (admitted != 0 && !_drainScheduled)
-            {
-                _drainScheduled = true;
-                shouldSchedule = true;
-            }
+            _inbox.Pending.Enqueue(notification);
+            _inbox.Enqueued = SaturatingIncrement(_inbox.Enqueued);
+            if (_inbox.Scheduled)
+                return true;
+            _inbox.Scheduled = true;
         }
 
-        if (!shouldSchedule || TryScheduleWithoutContextCapture())
-        {
-            return admitted;
-        }
-
-        RejectScheduledBatch();
-        return 0;
+        return ScheduleDrain(underCacheLock);
     }
 
-    /// <summary>
-    /// Gets a consistent snapshot of queue, delivery, failure, and drop counters.
-    /// </summary>
-    internal NotificationDispatchStatistics GetStatistics()
+    internal CacheNotificationStatistics GetStatistics()
     {
-        lock (_gate)
-        {
-            return new NotificationDispatchStatistics(
-                _queue.Count,
-                _disposed,
-                _handlerRunning,
-                _enqueued,
-                _invoked,
-                _delivered,
-                _handlerFailures,
-                _droppedFull,
-                _droppedSchedule,
-                _droppedShutdown,
-                _scheduleRejections
-            );
-        }
+        lock (_delivery)
+            lock (_inbox)
+            {
+                return new CacheNotificationStatistics(
+                    (int)Math.Min(int.MaxValue, (long)_inbox.Pending.Count + _batch.Count),
+                    _inbox.Disposed,
+                    _handlerRunning,
+                    _inbox.Enqueued,
+                    _invoked,
+                    _delivered,
+                    _handlerFailures,
+                    _inbox.DroppedFull,
+                    _droppedSchedule,
+                    _inbox.DroppedShutdown,
+                    _scheduleRejections
+                );
+            }
     }
 
-    /// <summary>
-    /// Stops admission and drops queued notifications without waiting for a running user handler.
-    /// </summary>
     public void Dispose()
     {
-        lock (_gate)
-        {
-            if (_disposed)
+        lock (_delivery)
+            lock (_inbox)
             {
-                return;
-            }
+                if (_inbox.Disposed)
+                    return;
 
-            _disposed = true;
-            _drainScheduled = false;
-            DropQueuedLocked(ref _droppedShutdown);
-        }
+                _inbox.Disposed = true;
+                DropQueuedLocked(ref _inbox.DroppedShutdown);
+            }
     }
 
-    private bool TryScheduleWithoutContextCapture()
+    private bool ScheduleDrain(bool underCacheLock)
+    {
+        if (TrySchedule(underCacheLock))
+            return true;
+
+        lock (_delivery)
+            lock (_inbox)
+            {
+                _scheduleRejections = SaturatingIncrement(_scheduleRejections);
+                if (_inbox.Scheduled)
+                    DropQueuedLocked(ref _droppedSchedule);
+            }
+        return false;
+    }
+
+    private bool TrySchedule(bool underCacheLock)
     {
         try
         {
-            if (ExecutionContext.IsFlowSuppressed())
-            {
+            // Only the built-in scheduler is guaranteed to queue asynchronously
+            // without capturing the request. Custom schedulers can run inline.
+            if (_scheduler is ThreadPoolNotificationScheduler)
                 return _scheduler.TrySchedule(_drainCallback);
-            }
+            if (underCacheLock)
+                return ThreadPool.UnsafeQueueUserWorkItem(
+                    static owner => owner.ScheduleDrain(underCacheLock: false),
+                    this,
+                    preferLocal: true
+                );
+            if (ExecutionContext.IsFlowSuppressed())
+                return _scheduler.TrySchedule(_drainCallback);
 
             using (ExecutionContext.SuppressFlow())
             {
@@ -157,114 +158,87 @@ internal sealed class BoundedNotificationDispatcher<TNotification> : IDisposable
         }
     }
 
-    private void RejectScheduledBatch()
-    {
-        lock (_gate)
-        {
-            _scheduleRejections = SaturatingIncrement(_scheduleRejections);
-            if (!_drainScheduled)
-            {
-                return;
-            }
-
-            _drainScheduled = false;
-            DropQueuedLocked(ref _droppedSchedule);
-        }
-    }
-
     private void Drain()
     {
-        bool ownsActiveDrain;
-        lock (_gate)
-        {
-            if (_drainActive)
-            {
-                return;
-            }
-
-            _drainActive = true;
-            ownsActiveDrain = true;
-        }
-
-        // Each lock both settles the previous handler call and takes the next
-        // event, so a drain meets its producer once per event.
         bool settling = false;
         bool failed = false;
-        try
+        while (true)
         {
-            while (true)
+            bool coalesce = false;
+            TNotification notification;
+            lock (_delivery)
             {
-                TNotification notification = default!;
-                Action? afterDrainReleaseHook = null;
-                bool shouldReturn = false;
-                lock (_gate)
+                // The current handler owns the next dequeue. A duplicate
+                // scheduler callback cannot take over while it runs.
+                if (settling)
                 {
-                    if (settling)
-                    {
-                        _handlerRunning = false;
-                        if (failed)
-                            _handlerFailures = SaturatingIncrement(_handlerFailures);
-                        else
-                            _delivered = SaturatingIncrement(_delivered);
-                    }
-                    if (_disposed)
-                    {
-                        _drainScheduled = false;
-                        DropQueuedLocked(ref _droppedShutdown);
-                        _drainActive = false;
-                        ownsActiveDrain = false;
-                        shouldReturn = true;
-                    }
-                    else if (_queue.Count == 0)
-                    {
-                        _drainScheduled = false;
-                        afterDrainReleaseHook = _afterDrainReleaseHook;
-                        _drainActive = false;
-                        ownsActiveDrain = false;
-                        shouldReturn = true;
-                    }
+                    _handlerRunning = false;
+                    if (failed)
+                        _handlerFailures = SaturatingIncrement(_handlerFailures);
                     else
-                    {
-                        notification = _queue.Dequeue();
-                        _handlerRunning = true;
-                        _invoked = SaturatingIncrement(_invoked);
-                    }
+                        _delivered = SaturatingIncrement(_delivered);
                 }
-
-                if (shouldReturn)
+                else if (_handlerRunning)
                 {
-                    afterDrainReleaseHook?.Invoke();
                     return;
                 }
 
-                settling = true;
-                try
+                if (_batch.Count == 0)
                 {
-                    _handler(notification);
-                    failed = false;
+                    if (!TakeBatchLocked())
+                        break;
+                    coalesce =
+                        settling
+                        && _batch.Count < SmallBatchSize
+                        && _capacity >= SmallBatchSize
+                        && Environment.ProcessorCount > 1;
                 }
-                catch (Exception)
-                {
-                    failed = true;
-                }
+                notification = _batch.Dequeue();
+                _handlerRunning = true;
+                _invoked = SaturatingIncrement(_invoked);
             }
-        }
-        finally
-        {
-            if (ownsActiveDrain)
+
+            settling = true;
+            try
             {
-                lock (_gate)
-                {
-                    _drainActive = false;
-                }
+                _handler(notification);
+                failed = false;
             }
+            catch (Exception)
+            {
+                failed = true;
+            }
+
+            // Fast handlers can trade queues with a writer on every removal.
+            // Give it one bounded pause to fill the inbox on a small refill.
+            // Neither lock is held. A one-off notification never spins.
+            if (coalesce)
+                Thread.SpinWait(32);
+        }
+        _afterDrainReleaseHook?.Invoke();
+    }
+
+    private bool TakeBatchLocked()
+    {
+        lock (_inbox)
+        {
+            if (_inbox.Pending.Count == 0)
+            {
+                _inbox.Scheduled = false;
+                return false;
+            }
+
+            (_batch, _inbox.Pending) = (_inbox.Pending, _batch);
+            return true;
         }
     }
 
     private void DropQueuedLocked(ref long counter)
     {
-        counter = SaturatingAdd(counter, _queue.Count);
-        _queue.Clear();
+        _inbox.Scheduled = false;
+        counter = SaturatingAdd(SaturatingAdd(counter, _batch.Count), _inbox.Pending.Count);
+        _batch.Clear();
+        _inbox.Pending.Clear();
     }
 
     private static long SaturatingIncrement(long value) =>

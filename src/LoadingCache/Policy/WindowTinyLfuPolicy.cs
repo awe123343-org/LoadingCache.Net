@@ -6,7 +6,7 @@ namespace LoadingCache.Policy;
 // https://github.com/ben-manes/caffeine/blob/836b65c0a83e5d1641ded9c6de578654bc04b2e9/caffeine/src/main/java/com/github/benmanes/caffeine/cache/BoundedLocalCache.java
 // Copyright 2026 Ben Manes. The adaptive hill-climber comparison references Caffeine's
 // WindowClimber at commit d885a95eee51fdfe13f450fd9cba80f58f7e0def. This implementation
-// uses the local recency guard and tiny-cache adjustments described in ADR-0002.
+// uses the local turnover, recency and tiny-cache rules described in ADR-0002.
 // The node ownership, long-weight accounting, maintenance budget, and seeded jitter are
 // original .NET implementation work. This is an algorithm adaptation, not a source-compatible
 // port or a claim of upstream endorsement.
@@ -393,18 +393,13 @@ internal sealed class WindowTinyLfuPolicy<T>
     // Dedicated unit batches check the adaptive sample once per pass.
     // The general FIFO must hand off to maintenance at the boundary.
     internal bool CanAdmitOne =>
-        CanAdmitUnit
-        && (!_adaptive || (Adjustment == 0 && _hitsInSample + MissesInSample + 1 < SampleLimit()));
+        CanAdmitUnit && (!_adaptive || (Adjustment == 0 && !SampleComplete(nextMiss: 1)));
 
     // A shrinking window can leave more candidates than one budget clears.
     // Until they are gone every admission takes the general path.
     internal bool MaintenanceDue =>
         _candidateHead is not null
-        || (
-            _adaptive
-            && _sketch.IsInitialized
-            && (Adjustment != 0 || _hitsInSample + MissesInSample >= SampleLimit())
-        );
+        || (_adaptive && _sketch.IsInitialized && (Adjustment != 0 || SampleComplete()));
 
     internal bool CanAdmitUnit =>
         _unitWeight
@@ -416,13 +411,24 @@ internal sealed class WindowTinyLfuPolicy<T>
         && _protected.WeightedSize <= ProtectedMaximum
         && _sketch.IsInitialized;
 
-    internal PolicyNode<T> AdmitOne(PolicyNode<T> incoming)
+    internal PolicyNode<T> AdmitOne(PolicyNode<T> incoming, int hits = 0)
     {
         ArgumentOutOfRangeException.ThrowIfNotEqual(incoming.Weight, 1L);
         incoming.Claim(_ownerId, unitWeight: true);
         _window.AddLast(incoming);
         WeightedSize++;
-        RecordMiss(incoming.Hash);
+        if (hits == 0)
+            RecordMiss(incoming.Hash);
+        else
+        {
+            // All of these reads preceded admission. The new node is
+            // already at the window tail. Account for one miss and the
+            // reads together, including a sketch reset inside the run.
+            _sketch.IncrementMany(incoming.Hash, hits + 1);
+            MissesInSample++;
+            _hitsInSample += hits;
+            _windowHits += hits;
+        }
         int budget = int.MaxValue;
         return EvictWindowHead(ref budget);
     }
@@ -431,6 +437,44 @@ internal sealed class WindowTinyLfuPolicy<T>
     {
         var candidate = _window.Head!;
         var victim = _probation.FirstEligible(ref budget)!;
+        return CompareForAdmission(candidate, victim);
+    }
+
+    // With just one window transfer and enough weight on either side,
+    // the candidate never needs to be linked as temporarily ineligible.
+    // Decide eligibility before sampling so fallback consumes no jitter.
+    internal bool TryFinishWeightedAdmission(out PolicyNode<T>? evicted)
+    {
+        evicted = null;
+        if (_candidateHead is not null || (_maximumCount is { } limit && ResidentCount > limit))
+            return false;
+
+        long transfer = _window.WeightedSize - WindowMaximum;
+        long excess = WeightedSize - Maximum;
+        if (transfer <= 0)
+            return excess <= 0;
+
+        int budget = int.MaxValue;
+        var candidate = _window.FirstPositive(ref budget)!;
+        if (candidate.Weight < transfer || candidate.Weight > Maximum)
+            return false;
+        if (excess <= 0)
+        {
+            _window.Remove(candidate);
+            _probation.AddLast(candidate);
+            return true;
+        }
+
+        var victim = _probation.FirstPositive(ref budget);
+        if (victim is null || victim.Weight < excess || candidate.Weight < excess)
+            return false;
+
+        evicted = CompareForAdmission(candidate, victim);
+        return true;
+    }
+
+    private PolicyNode<T> CompareForAdmission(PolicyNode<T> candidate, PolicyNode<T> victim)
+    {
         if (ShouldAdmit(candidate, victim))
         {
             _window.Remove(candidate);
@@ -502,12 +546,7 @@ internal sealed class WindowTinyLfuPolicy<T>
             ApplyWindowAdjustment(ref remainingBudget);
         }
 
-        if (
-            !_adaptive
-            || hadPendingAdjustment
-            || Adjustment != 0
-            || _hitsInSample + MissesInSample < SampleLimit()
-        )
+        if (!_adaptive || hadPendingAdjustment || Adjustment != 0 || !SampleComplete())
         {
             return DrainEvictions(remainingBudget);
         }
@@ -654,19 +693,27 @@ internal sealed class WindowTinyLfuPolicy<T>
         return Math.Max(maximum * HillClimberStepPercent, 2.0);
     }
 
-    private long SampleLimit()
+    // A capacity's worth of admissions can replace the working set long
+    // before the sketch ages. Wait for a window's worth of accepted hits
+    // too, so a cold fill alone cannot trigger an early contraction.
+    private bool HasTurnover(long misses) =>
+        _unitWeight && Maximum > 512 && misses >= Maximum && _hitsInSample >= WindowMaximum;
+
+    private bool SampleComplete(int nextMiss = 0)
     {
+        long misses = MissesInSample + nextMiss;
+        long observations = _hitsInSample + misses;
         long sampleSize = _sketch.SampleSize;
         if (Maximum > 512)
         {
-            return sampleSize;
+            return observations >= sampleSize || HasTurnover(misses);
         }
 
         double baseStep = Maximum / 16.0;
         double denominator = Math.Max(Math.Abs(StepSize), baseStep / 4.0);
         double ratio = denominator == 0 ? 1 : Math.Clamp(baseStep / denominator, 1, 4);
         double limit = sampleSize * ratio;
-        return limit >= long.MaxValue ? long.MaxValue : Math.Max(1, (long)limit);
+        return observations >= (limit >= long.MaxValue ? long.MaxValue : Math.Max(1, (long)limit));
     }
 
     private static long EstimatedEntryCount(long maximum, int? maximumCount)
@@ -972,25 +1019,34 @@ internal sealed class WindowTinyLfuPolicy<T>
         }
 
         long requestCount = _hitsInSample + MissesInSample;
-        if (requestCount < SampleLimit())
-        {
-            return;
-        }
-
         double hitRate = (double)_hitsInSample / requestCount;
         double hitRateChange = hitRate - _previousSampleHitRate;
         double amount = hitRateChange >= 0 ? StepSize : -StepSize;
-        // A 1/16 step can erase the initial 1% window down to one unit.
-        // Before doing so, compare the window's share of hits with its
-        // share of capacity after the opposite probe. Expand only if the
-        // existing hits already justify that much space.
-        if (
-            Maximum > 512
-            && WindowMaximum > 1
-            && -amount >= WindowMaximum - 1
-            && _windowHits > _hitsInSample * ((WindowMaximum - amount) / Maximum)
-        )
-            amount = -amount;
+        bool turnover = HasTurnover(MissesInSample);
+
+        // At one slot a tiny rate fluctuation can move thousands of entries.
+        // Estimate the noise in the two hit rates using the current sample
+        // length for both. Inside that band the window must earn the probe.
+        bool flatAtFloor =
+            WindowMaximum == 1
+            && hitRateChange * hitRateChange * requestCount
+                <= hitRate * (1 - hitRate) + _previousSampleHitRate * (1 - _previousSampleHitRate);
+        if (turnover && (_windowHits == 0 || flatAtFloor))
+            amount = -Math.Abs(amount);
+        if (Maximum > 512 && amount < 0)
+        {
+            // Keep the full-capacity guard before collapsing to one slot.
+            // On turnover, a smaller contraction can also reverse, but
+            // the opposite probe must earn its share of the two segments
+            // that actually exchange space. Probation stays fixed.
+            bool collapse = WindowMaximum > 1 && -amount >= WindowMaximum - 1;
+            long budget = collapse ? Maximum : WindowMaximum + ProtectedMaximum;
+            if (
+                (collapse || turnover)
+                && _windowHits > _hitsInSample * ((WindowMaximum - amount) / budget)
+            )
+                amount = -amount;
+        }
 
         double nextMagnitude =
             Math.Abs(hitRateChange) >= HillClimberRestartThreshold

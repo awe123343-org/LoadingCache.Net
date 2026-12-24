@@ -610,7 +610,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
 
     private void EnsureBulkReentrancy(BulkKeyIndex<TKey> requested)
     {
-        if (LoadChainContext.Overlaps(this, requested, LoadChainContext.Current))
+        if (LoadChain.Overlaps(requested))
         {
             throw new LoadingCacheReentrancyException(
                 "A bulk loading delegate attempted to await an equivalent key in its own logical load chain."
@@ -629,7 +629,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
     private TValue InvokeSyncBulk(BulkSyncFlight flight)
     {
         BulkGroup group = flight.Group;
-        using var scope = LoadChainContext.Enter(CreateBulkLoadChainNode(group));
+        using var scope = LoadChain.EnterBulk(group.OwnedKeys, group.Positions);
         RecordCounter(CacheCounterKind.BulkLoads);
         var values = flight.Loader(group.LoaderKeys)
             ?? throw new InvalidOperationException("The bulk loading delegate returned null.");
@@ -641,7 +641,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
         CancellationToken cancellationToken
     )
     {
-        using var scope = LoadChainContext.Enter(CreateBulkLoadChainNode(flight.Group));
+        using var scope = LoadChain.EnterBulk(flight.Group.OwnedKeys, flight.Group.Positions);
         RecordCounter(CacheCounterKind.BulkLoads);
         return ExecuteAsyncBulk(flight, _bulkInputKeyLimit, _weigher, _expiry, cancellationToken);
     }
@@ -660,25 +660,6 @@ internal sealed partial class CacheEngine<TKey, TValue>
             ?? throw new InvalidOperationException("The bulk loading delegate returned null.");
         var values = await operation.ConfigureAwait(false);
         return PrepareBulkResult(flight.Group, values, limit, weigher, expiry);
-    }
-
-    private LoadChainContext.BulkNode<TKey> CreateBulkLoadChainNode(BulkGroup group)
-    {
-        var parent = LoadChainContext.Current;
-        // A helper can start this flight from a different logical parent.
-        // Validate every owned key before installing the new context.
-        if (parent is not null)
-            foreach (var key in group.OwnedKeys)
-                if (LoadChainContext.Contains(this, key, parent))
-                    throw new LoadingCacheReentrancyException(
-                        "A loading delegate attempted to start an equivalent key in its own logical load chain."
-                    );
-        return new LoadChainContext.BulkNode<TKey>(
-            LoadChainIdentity,
-            group.OwnedKeys,
-            group.Positions,
-            parent
-        );
     }
 
     private static TValue PrepareBulkResult(

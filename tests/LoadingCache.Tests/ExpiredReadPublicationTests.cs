@@ -114,13 +114,11 @@ public sealed class ExpiredReadPublicationTests
     }
 
     [Test]
-    [Arguments(true, false)]
-    [Arguments(true, true)]
-    [Arguments(false, false)]
-    [Arguments(false, true)]
+    [MatrixDataSource]
     public async Task DelayedExpiredReadHonorsAnExtendedDuration(
-        bool extendWriteDuration,
-        bool enableOtherExpiration
+        [Matrix(false, true)] bool extendWriteDuration,
+        [Matrix(false, true)] bool enableOtherExpiration,
+        [Matrix(false, true)] bool supportsRefresh
     )
     {
         await using var cleanup = new BlockingTestHook(Watchdog);
@@ -133,6 +131,7 @@ public sealed class ExpiredReadPublicationTests
             {
                 MaximumSize = 8,
                 MaxConcurrentLoads = 2,
+                SupportsRefresh = supportsRefresh,
                 TimeProvider = clock,
                 ExpireAfterWrite =
                     extendWriteDuration ? originalDuration

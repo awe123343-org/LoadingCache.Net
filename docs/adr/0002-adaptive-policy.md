@@ -22,15 +22,25 @@ Initially `W=ceil(M/100)`, `P=floor(4*(M-W)/5)` and probation receives the remai
 | Initial/restart magnitude B | `max(M/16.0,2.0)`                                                                                                                                                                                                       |
 | Initial direction           | Grow for M≤512, shrink otherwise.                                                                                                                                                                                       |
 | Decay D                     | 0.995 for M≤512, otherwise 0.98.                                                                                                                                                                                        |
-| Sample period L             | For M≤512, `floor(S*clamp((M/16.0)/max(abs(step),(M/16.0)/4),1,4))`, using ratio=1 for a zero denominator; otherwise S.                                                                                                 |
+| Sample period L             | For M≤512, `floor(S*clamp((M/16.0)/max(abs(step),(M/16.0)/4),1,4))`, using ratio=1 for a zero denominator. Otherwise S, with the early turnover rule below.                                                             |
 | Restart                     | Absolute hit-rate change ≥0.05, including equality.                                                                                                                                                                     |
 
 ```text
+turnover = sizeBounded and M > 512 and misses >= M and hits >= W
+if hits + misses < L and not turnover:
+    return
 rate = hits / (double)(hits + misses)
 delta = rate - previousRate
 amount = delta >= 0 ? step : -step
-if M > 512 and W > 1 and -amount >= W - 1 and windowHits > hits * ((W - amount) / M):
-    amount = -amount
+variance = rate * (1 - rate) + previousRate * (1 - previousRate)
+flatAtFloor = W == 1 and delta * delta * (hits + misses) <= variance
+if turnover and (windowHits == 0 or flatAtFloor):
+    amount = -abs(amount)
+if M > 512 and amount < 0:
+    collapse = W > 1 and -amount >= W - 1
+    budget = collapse ? M : W + P
+    if (collapse or turnover) and windowHits > hits * ((W - amount) / budget):
+        amount = -amount
 adjustment = truncateTowardZero(amount)
 step = abs(delta) >= 0.05 ? copySign(B, amount) : D * amount
 previousRate = rate
@@ -56,7 +66,27 @@ by all requests harmed sparse reuse during a scan. The selected rule uses
 only the existing sample, adds no fixed reservation and allows a later
 sample to shrink the window to one. Tiny caches keep their existing
 controller. This is a local algorithm change. See the
-[fixed-input comparison](../benchmarks/redesign-20261219/final.md).
+[fixed-input comparison](https://github.com/awe123343-org/LoadingCache.Net/blob/v0.6.0/docs/benchmarks/redesign-20261219/final.md).
+
+The 0.7 controller also evaluates the split after a full capacity of
+unit-weight admissions and at least one window's worth of accepted hits.
+This shortens the feedback delay on changing working sets. A cold fill
+alone supplies no evidence about reuse. A stream without hits still
+reaches the ordinary sample limit. The sketch keeps its own aging clock.
+
+At turnover, if all hits were in main, return space to main even when
+the overall hit rate went up. With a one-slot window, chance variation
+can otherwise trigger a probe of thousands of slots. Estimate the scale
+of the rate change using the two Bernoulli variances and the current
+sample length for both. This is a heuristic. Successive hits can be
+correlated, and samples differ in length. A change within that range
+leaves the window at one unless it already earns enough hits to grow.
+
+To reverse a contraction at turnover, compare the window's share of hits
+with its proposed share of the adjustable space `W + P`. Using the entire
+capacity credits it with space reserved for probation. The original
+collapse guard still uses M. See the
+[ordered and isolated replays](../benchmarks/foundation-0.7/policy.md).
 
 Keep fractional steps; truncate only the integer adjustment. A permanent one-unit minimum would prevent convergence. Long sample counters need checked/saturating arithmetic and reset at the threshold. Insufficient samples do not choose a new direction, but existing residual transfers can progress.
 

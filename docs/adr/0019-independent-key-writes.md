@@ -16,7 +16,7 @@ all the entries throughout installation, start, completion and eviction.
 
 The original 0.5 candidate used the same monitor for all four steps.
 At 65,536 residents with ten workers, loading one fresh key per seven
-recent lookups took [133 ns per operation](../benchmarks/redesign-20261219/final.md)
+recent lookups took [133 ns per operation](https://github.com/awe123343-org/LoadingCache.Net/blob/v0.6.0/docs/benchmarks/redesign-20261219/final.md)
 including cleanup. Entry-only updates were already independent. Altering
 the queue of threads waiting for that monitor did little for fresh keys.
 
@@ -123,6 +123,6 @@ keep both backlog and retained references finite.
 The costs include additional locks during uncontended churn, a possible
 wait on another key in the same stripe, and stalls when a full stripe
 needs the owner. The design makes no fairness or wait-free promise.
-See [measurements and controls](../benchmarks/redesign-20261219/parallel.md),
+See [measurements and controls](https://github.com/awe123343-org/LoadingCache.Net/blob/v0.6.0/docs/benchmarks/redesign-20261219/parallel.md),
 [concurrency](../concurrency.md) and
 [deterministic tests](../../tests/LoadingCache.Tests/ConcurrentMutationTests.cs).

@@ -1,0 +1,210 @@
+using FluentAssertions;
+using LoadingCache.Policy;
+
+namespace LoadingCache.Tests;
+
+public sealed class ProtectedReadWindowTests
+{
+    private const int Capacity = 65_536;
+
+    [Test]
+    public void ProtectedReadsCountImmediatelyAndCannotPromoteAReplacement()
+    {
+        using var cache = CacheBuilder.Create<int, int>(Capacity).RecordStatistics().Build();
+        for (int i = 0; i < Capacity / 2; i++)
+            cache.Put(i, i);
+        cache.CleanUp();
+        cache.TryGet(0, out _).Should().BeTrue();
+        cache.TryGet(1, out _).Should().BeTrue();
+        cache.Put(Capacity, Capacity);
+        for (int i = 0; i < 7; i++)
+            cache.TryGet(0, out _).Should().BeTrue();
+        var snapshot = cache.Statistics;
+        snapshot.Hits.Should().Be(9);
+        snapshot.MaintenanceBacklog.Should().Be(7);
+        snapshot.DroppedReadEvents.Should().Be(0);
+        cache.Invalidate(0);
+        cache.Put(0, 42);
+        cache.CleanUp();
+
+        cache.Statistics.MaintenanceBacklog.Should().Be(0);
+        cache.Policy.Eviction!.Hottest(1).Should().ContainSingle().Which.Key.Should().Be(1);
+        cache.Policy.TryGetQuietly(0, out int current).Should().BeTrue();
+        current.Should().Be(42);
+    }
+
+    [Test]
+    [Arguments("cleanup")]
+    [Arguments("resize")]
+    [Arguments("snapshot")]
+    [Arguments("journal")]
+    public void ADelayedGenerationCannotJoinAProtectedCount(string boundary)
+    {
+        var gate = new object();
+        using var policy = Create(gate);
+        var entries = Fill(policy, gate);
+        var first = entries[0];
+        first.Generation = PolicyEntry.MaxGeneration;
+        first.BeginObserving();
+        PolicyEntry.ProtectedSlot(first.Observed).Should().BeNegative();
+        first.Observed = 0;
+
+        policy.OnAccess(first, PolicyEntry.MaxGeneration);
+        policy.OnAccess(entries[1]);
+        lock (gate)
+            policy.BeginChanges(inline: true);
+        first.Generation.Should().Be(0);
+        long enqueued = policy.GetReadBufferStatistics().Enqueued;
+        policy.OnAccess(first, PolicyEntry.MaxGeneration);
+        policy.PendingRecentHits.Should().Be(0);
+        for (int i = 0; i < 15; i++)
+            policy.OnAccess(first);
+        policy.GetReadBufferStatistics().Enqueued.Should().Be(enqueued);
+        policy.PendingRecentHits.Should().Be(15);
+
+        switch (boundary)
+        {
+            case "cleanup":
+                policy.RequestReadDrain(explicitCleanup: true);
+                policy.CleanUp();
+                break;
+            case "resize":
+                policy.SetMaximum(Capacity + 1, weighted: false);
+                break;
+            case "journal":
+                lock (gate)
+                    policy.BeginChanges();
+                break;
+            case "snapshot":
+                policy
+                    .Snapshot(hottest: true, 1)
+                    .Should()
+                    .ContainSingle()
+                    .Which.Should()
+                    .BeSameAs(first);
+                break;
+        }
+        policy.PendingRecentHits.Should().Be(0);
+        policy.Snapshot(hottest: true, 1).Should().ContainSingle().Which.Should().BeSameAs(first);
+        policy.AssertInvariants();
+    }
+
+    [Test]
+    public void AnOrdinaryOfferSpillsTheCounterAndClearDiscardsTheOldWindow()
+    {
+        var gate = new object();
+        using var policy = Create(gate);
+        var old = Fill(policy, gate)[0];
+        policy.OnAccess(old);
+        lock (gate)
+            policy.BeginChanges(inline: true);
+        long enqueued = policy.GetReadBufferStatistics().Enqueued;
+        for (int i = 0; i < 16; ++i)
+            policy.OnAccess(old);
+        policy.GetReadBufferStatistics().Enqueued.Should().Be(enqueued + 1);
+        lock (gate)
+            policy.BeginChanges(inline: true);
+        policy.PendingRecentHits.Should().Be(0);
+        policy.OnAccess(old);
+        policy.PendingRecentHits.Should().Be(1);
+        policy.Clear();
+
+        var replacement = Fill(policy, gate);
+        policy.OnAccess(replacement[0]);
+        policy.OnAccess(replacement[1]);
+        lock (gate)
+            policy.BeginChanges(inline: true);
+        for (int i = 0; i < 20; i++)
+            policy.OnAccess(old);
+        policy.PendingRecentHits.Should().Be(0);
+        policy.CleanUp();
+        policy
+            .Snapshot(hottest: true, 1)
+            .Should()
+            .ContainSingle()
+            .Which.Should()
+            .BeSameAs(replacement[1]);
+        policy.AssertInvariants();
+    }
+
+    [Test]
+    public void WrappingAndWithdrawingSlotsPreservesTheNewOccupant()
+    {
+        var gate = new object();
+        using var policy = Create(gate);
+        var entries = Fill(policy, gate);
+        int last = PolicyEntry.ProtectedCapacity;
+        for (int i = 0; i <= last; i++)
+        {
+            policy.OnAccess(entries[i]);
+            lock (gate)
+                policy.BeginChanges(inline: true);
+            if (i == 0)
+                policy.OnAccess(entries[0]);
+        }
+        policy.PendingRecentHits.Should().Be(0);
+        policy.OnAccess(entries[last]);
+        lock (gate)
+            policy.Reconcile(entries[0], retired: true);
+        policy.PendingRecentHits.Should().Be(1);
+        policy.AssertInvariants();
+        lock (gate)
+            policy.Reconcile(entries[last], retired: true);
+        policy.PendingRecentHits.Should().Be(0);
+        policy.AssertInvariants();
+    }
+
+    [Test]
+    public void ContinuingAdmissionsApplyTheExactFrequencyEvenIfTheHotSetGoesQuiet()
+    {
+        var policy = new WindowTinyLfuPolicy<PolicyEntry>(
+            Capacity,
+            maximumCount: Capacity,
+            unitWeight: true
+        );
+        var token = new PolicyEntry(21);
+        token.Node = token;
+        policy.FillOne(token);
+        var window = new ProtectedReadWindow(policy);
+        int before = policy.Frequency(token.Hash);
+        window.Observe(token);
+        Interlocked.Add(ref token.Observed, -7);
+        for (int i = 0; i < ProtectedReadWindow.MinimumProtectedSize && !window.IsEmpty; i++)
+            window.OnAdmission();
+        window.IsEmpty.Should().BeTrue();
+        policy.Frequency(token.Hash).Should().Be(before + 7);
+        window.Replay();
+        policy.Frequency(token.Hash).Should().Be(before + 7);
+    }
+
+    private static WindowTinyLfuEnginePolicy Create(object gate) =>
+        new(
+            Capacity,
+            Capacity,
+            static _ => { },
+            static () => false,
+            null,
+            null,
+            1,
+            64,
+            coordinationGate: gate,
+            enableColdStart: true,
+            deferWriteMaintenance: true,
+            unitWeight: true
+        );
+
+    private static PolicyEntry[] Fill(WindowTinyLfuEnginePolicy policy, object gate)
+    {
+        var entries = new PolicyEntry[Capacity / 2];
+        lock (gate)
+        {
+            policy.TryBeginFillLocked(entries.Length).Should().BeTrue();
+            for (int i = 0; i < entries.Length; i++)
+            {
+                entries[i] = new PolicyEntry((uint)i);
+                policy.FillOneLocked(entries[i]);
+            }
+        }
+        return entries;
+    }
+}

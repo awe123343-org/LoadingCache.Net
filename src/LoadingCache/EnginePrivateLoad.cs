@@ -32,6 +32,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
             return existing;
 
         Debug.Assert(entry.IsPrivateLoadRunning);
+        entry.KeepIdentityLocked();
         var shared = new SyncFlight(entry.StrongKey, entry.Epoch, null)
         {
             Mapping = entry,
@@ -64,7 +65,8 @@ internal sealed partial class CacheEngine<TKey, TValue>
                 start = _timeProvider.GetTimestamp();
                 RecordCounter(CacheCounterKind.LoadsStarted);
             }
-            value = InvokeSyncFactory(factory, entry.StrongKey);
+            using (LoadChain.Enter(entry.StrongKey))
+                value = factory(entry.StrongKey);
             if (value is null)
                 throw new InvalidOperationException("The loading delegate returned a null value.");
             weight = ComputeWeight(entry.StrongKey, value);

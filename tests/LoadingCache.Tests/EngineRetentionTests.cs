@@ -209,6 +209,68 @@ public sealed class EngineRetentionTests
         return references;
     }
 
+    [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public void TinyCachesDoNotKeepAJournalOfSpareEntries(bool weighted)
+    {
+        const int limit = 127;
+        var identities = new HashSet<PolicyEntry>(ReferenceEqualityComparer.Instance);
+        using var engine = new CacheEngine<int, int>(
+            new CacheEngineOptions<int, int>
+            {
+                MaximumSize = weighted ? null : limit,
+                MaximumWeight = weighted ? 10_000 : null,
+                MaximumResidentCount = weighted ? limit : null,
+                Weigher = weighted ? static (_, _) => 1 : null,
+                TestHooks = new LoadingCacheTestHooks
+                {
+                    BeforeEntryPublicationCommit = e => identities.Add((PolicyEntry)e),
+                },
+            }
+        );
+        for (int i = 0; i < 4 * limit; i++)
+            engine.Put(i, i);
+        engine.CleanUp();
+        engine.EstimatedCount.Should().Be(limit);
+        identities.Should().HaveCount(4 * limit);
+        identities.Should().OnlyContain(entry => entry.Generation == 0);
+        engine.AssertInvariants();
+    }
+
+    [Test]
+    public void AQuietStripeHoldingASpareReleasesBothPayloads()
+    {
+        PolicyEntry? first = null;
+        using var engine = new CacheEngine<Payload, Payload>(
+            new CacheEngineOptions<Payload, Payload>
+            {
+                MaximumSize = 1,
+                TestHooks = new LoadingCacheTestHooks
+                {
+                    SpareCapacity = 1,
+                    BeforeEntryPublicationCommit = e => first ??= (PolicyEntry)e,
+                },
+            }
+        );
+        var weak = EvictPayload(engine);
+        first!.Generation.Should().BeNegative();
+        CollectTargets(weak);
+        weak.Should().OnlyContain(reference => !reference.IsAlive);
+        GC.KeepAlive(engine);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static WeakReference[] EvictPayload(CacheEngine<Payload, Payload> engine)
+    {
+        var key = new Payload();
+        var value = new Payload();
+        engine.Put(key, value);
+        engine.Put(new Payload(), new Payload());
+        engine.CleanUp();
+        return [new WeakReference(key), new WeakReference(value)];
+    }
+
     private static void CollectTargets(WeakReference[] references)
     {
         // NoInlining factories keep temporary local roots outside this frame.

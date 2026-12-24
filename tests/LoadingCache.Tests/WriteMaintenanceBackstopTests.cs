@@ -485,8 +485,17 @@ public sealed class WriteMaintenanceBackstopTests
 
         // The same writer now services its own writes. Nothing is left for
         // a worker that would contend with it, and the bound still holds.
-        // An exclusive pass proves that no earlier request is outstanding.
+        // An empty queue can still have an active owner. CleanUp then asks
+        // that owner for another pass. Wait until it releases the gate
+        // before measuring the uncontended writer.
         cache.CleanUp();
+        SpinWait
+            .SpinUntil(
+                () => engine.GetMaintenanceStatistics().State == MaintenanceCoordinatorState.Idle,
+                Watchdog
+            )
+            .Should()
+            .BeTrue();
         long requests = engine.GetMaintenanceStatistics().Requests;
         for (int key = 2; key < 2_050; key++)
         {

@@ -1,4 +1,5 @@
 using System.Diagnostics.Metrics;
+using System.Runtime.CompilerServices;
 using LoadingCache.Diagnostics;
 using LoadingCache.Maintenance;
 using LoadingCache.Notifications;
@@ -12,18 +13,9 @@ internal sealed partial class CacheEngine<TKey, TValue>
     private StripedCacheCounters? _counters;
     private EngineMetrics? _metrics;
     private BoundedNotificationDispatcher<RemovalNotification<TKey, TValue>>? _listenerDispatcher;
-    private Action<RemovalNotification<TKey, TValue>>? _removalListener;
     private Action<RemovalNotification<TKey, TValue>>? _evictionListener;
-    private readonly object _notificationGate = new();
-    private readonly Queue<RemovalNotification<TKey, TValue>> _pendingNotifications = [];
-    private const int NotificationChunk = 64;
-    private int _notificationFlushScheduled;
-    private int _notificationsDisposed;
-    private int _notificationCapacity;
+    private List<RemovalNotification<TKey, TValue>>? _largeEvictionBatch;
     private bool _observesRemovals;
-    private long _pendingDroppedFull;
-    private long _pendingDroppedSchedule;
-    private long _pendingDroppedShutdown;
 
     [ThreadStatic]
     private static EvictionScope? _currentEvictionScope;
@@ -38,9 +30,8 @@ internal sealed partial class CacheEngine<TKey, TValue>
             _counters = new StripedCacheCounters();
         }
 
-        _removalListener = options.RemovalListener;
         _evictionListener = options.EvictionListener;
-        if (_removalListener is not null || _evictionListener is not null)
+        if (options.RemovalListener is not null || _evictionListener is not null)
         {
             if (options.NotificationCapacity <= 0)
             {
@@ -50,13 +41,16 @@ internal sealed partial class CacheEngine<TKey, TValue>
                 );
             }
 
-            _notificationCapacity = options.NotificationCapacity;
             _observesRemovals = true;
-            if (_removalListener is not null)
+            if (options.RemovalListener is not null)
             {
                 _listenerDispatcher = new BoundedNotificationDispatcher<
                     RemovalNotification<TKey, TValue>
-                >(options.NotificationCapacity, DispatchRemoval, options.NotificationScheduler);
+                >(
+                    options.NotificationCapacity,
+                    options.RemovalListener,
+                    options.NotificationScheduler
+                );
             }
         }
 
@@ -119,8 +113,9 @@ internal sealed partial class CacheEngine<TKey, TValue>
                         is { } entry
                     && !Volatile.Read(ref entry.Retired)
                     && Volatile.Read(ref entry.Observed) is < -1 and var observed
+                    && PolicyEntry.ProtectedSlot(observed) < 0
                 )
-                    hits += ~observed;
+                    hits += PolicyEntry.Hits(observed);
             }
         }
         return hits;
@@ -165,15 +160,26 @@ internal sealed partial class CacheEngine<TKey, TValue>
         ReadBufferStatistics readBuffer = _policy.GetReadBufferStatistics();
         WriteBufferStatistics writeBuffer = ChangesSnapshot();
         MaintenanceStatistics maintenance = _maintenanceCoordinator.GetStatistics();
-        long listenerDrops = exposeCounters ? counters[CacheCounterKind.ListenerDrops] : 0;
-        if (exposeCounters && _listenerDispatcher is not null)
-        {
-            listenerDrops = SaturatingAdd(
-                listenerDrops,
-                _listenerDispatcher.GetStatistics().Dropped
-            );
-        }
+        CacheNotificationStatistics notifications =
+            exposeCounters && _listenerDispatcher is not null
+                ? _listenerDispatcher.GetStatistics()
+                : default;
 
+        // The removal causes partition the evictions. Derive both totals
+        // from this sample instead of updating redundant hot counters.
+        long evictions = exposeCounters
+            ? SaturatingAdd(
+                counters[CacheCounterKind.MemoryPressureRemovals],
+                SaturatingAdd(
+                    counters[CacheCounterKind.SizeRemovals],
+                    counters[CacheCounterKind.WeightRemovals]
+                )
+            )
+            : 0;
+        long evictedWeight =
+            exposeCounters && _weigher is not null
+                ? counters[CacheCounterKind.EvictedWeight]
+                : evictions;
         return new CacheStatistics(
             exposeCounters ? counters[CacheCounterKind.Hits] : 0,
             exposeCounters ? counters[CacheCounterKind.Misses] : 0,
@@ -183,7 +189,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
             exposeCounters ? counters[CacheCounterKind.LoadCancellations] : 0,
             exposeCounters ? counters[CacheCounterKind.LoadTimeouts] : 0,
             exposeCounters ? counters[CacheCounterKind.CoalescedWaiters] : 0,
-            exposeCounters ? counters[CacheCounterKind.Evictions] : 0,
+            evictions,
             RunningLoadCount,
             exposeCounters ? counters[CacheCounterKind.TotalLoadTimeTicks] : 0,
             exposeCounters ? counters[CacheCounterKind.BulkLoads] : 0,
@@ -193,7 +199,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
             exposeCounters ? counters[CacheCounterKind.RefreshSkipped] : 0,
             exposeCounters ? counters[CacheCounterKind.RefreshBackoff] : 0,
             exposeCounters ? counters[CacheCounterKind.LoadRejections] : 0,
-            exposeCounters ? counters[CacheCounterKind.EvictedWeight] : 0,
+            evictedWeight,
             exposeCounters ? counters[CacheCounterKind.Collected] : 0,
             exposeCounters ? counters[CacheCounterKind.ExplicitRemovals] : 0,
             exposeCounters ? counters[CacheCounterKind.ReplacedRemovals] : 0,
@@ -202,8 +208,13 @@ internal sealed partial class CacheEngine<TKey, TValue>
             exposeCounters ? counters[CacheCounterKind.SizeRemovals] : 0,
             exposeCounters ? counters[CacheCounterKind.WeightRemovals] : 0,
             exposeCounters ? counters[CacheCounterKind.MemoryPressureRemovals] : 0,
-            listenerDrops,
-            exposeCounters ? counters[CacheCounterKind.ListenerFailures] : 0,
+            notifications.Dropped,
+            exposeCounters
+                ? SaturatingAdd(
+                    counters[CacheCounterKind.ListenerFailures],
+                    notifications.HandlerFailures
+                )
+                : 0,
             SaturatingAdd(
                 SaturatingAdd(readBuffer.Queued, writeBuffer.Queued),
                 _policy.PendingRecentHits + PendingChangeHits()
@@ -223,35 +234,12 @@ internal sealed partial class CacheEngine<TKey, TValue>
 
     private CacheStatistics GetMetricsSnapshot() => GetStatisticsSnapshot(exposeCounters: true);
 
-    internal CacheNotificationStatistics GetNotificationStatistics()
-    {
-        NotificationDispatchStatistics dispatcher = _listenerDispatcher?.GetStatistics() ?? default;
-        int pending;
-        lock (_notificationGate)
+    internal CacheNotificationStatistics GetNotificationStatistics() =>
+        _listenerDispatcher?.GetStatistics()
+        ?? default(CacheNotificationStatistics) with
         {
-            pending = _pendingNotifications.Count;
-        }
-
-        int queued =
-            pending >= int.MaxValue - dispatcher.Queued
-                ? int.MaxValue
-                : pending + dispatcher.Queued;
-        long enqueued = SaturatingAdd(dispatcher.Enqueued, pending);
-
-        return new CacheNotificationStatistics(
-            queued,
-            Volatile.Read(ref _notificationsDisposed) != 0 || dispatcher.IsDisposed,
-            dispatcher.HandlerRunning,
-            enqueued,
-            dispatcher.Invoked,
-            dispatcher.Delivered,
-            dispatcher.HandlerFailures,
-            dispatcher.DroppedFull + Interlocked.Read(ref _pendingDroppedFull),
-            dispatcher.DroppedSchedule + Interlocked.Read(ref _pendingDroppedSchedule),
-            dispatcher.DroppedShutdown + Interlocked.Read(ref _pendingDroppedShutdown),
-            dispatcher.ScheduleRejections
-        );
-    }
+            IsDisposed = Volatile.Read(ref _disposed) != 0,
+        };
 
     private void RecordCounter(CacheCounterKind kind, long delta = 1)
     {
@@ -339,7 +327,6 @@ internal sealed partial class CacheEngine<TKey, TValue>
     )
     {
         synchronousEviction = default;
-        RecordRemovalCounter(cause);
 
         if (entry.RemovalNotified)
         {
@@ -428,6 +415,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
     private sealed class EvictionScope
     {
         private const int MaxRetainedNotifications = 256;
+        private const int MaxSharedBytes = 64 * 1024;
         private List<RemovalNotification<TKey, TValue>>? _notifications;
 
         internal CacheEngine<TKey, TValue>? Owner { get; set; }
@@ -446,7 +434,9 @@ internal sealed partial class CacheEngine<TKey, TValue>
         internal bool HasPending => _notifications is { Count: > 0 };
 
         internal void Add(RemovalNotification<TKey, TValue> notification) =>
-            (_notifications ??= []).Add(notification);
+            (
+                _notifications ??= Interlocked.Exchange(ref Owner!._largeEvictionBatch, null) ?? []
+            ).Add(notification);
 
         internal void Dispatch()
         {
@@ -471,6 +461,20 @@ internal sealed partial class CacheEngine<TKey, TValue>
                     notifications.Clear();
                     if (notifications.Capacity <= MaxRetainedNotifications)
                         _notifications ??= notifications;
+                    // A drain can collect every stripe's victims. Share one
+                    // cleared overflow list per cache instead of retaining
+                    // a full journal on every producing thread. Return it
+                    // only after all callbacks, including re-entry, finish.
+                    else if (
+                        notifications.Capacity <= MaxConcurrentWriteCapacity
+                        && notifications.Capacity
+                            <= MaxSharedBytes / Unsafe.SizeOf<RemovalNotification<TKey, TValue>>()
+                    )
+                        Interlocked.CompareExchange(
+                            ref Owner!._largeEvictionBatch,
+                            notifications,
+                            null
+                        );
                 }
             }
 
@@ -549,67 +553,8 @@ internal sealed partial class CacheEngine<TKey, TValue>
         QueueRemovalLocked(notification);
     }
 
-    private void QueueRemovalLocked(RemovalNotification<TKey, TValue> notification)
-    {
-        if (_listenerDispatcher is null)
-            return;
-        bool schedule = false;
-        lock (_notificationGate)
-        {
-            if (Volatile.Read(ref _notificationsDisposed) != 0)
-            {
-                RecordCounter(CacheCounterKind.ListenerDrops);
-                AddPendingDrop(ref _pendingDroppedShutdown);
-                return;
-            }
-
-            if (_pendingNotifications.Count >= _notificationCapacity)
-            {
-                RecordCounter(CacheCounterKind.ListenerDrops);
-                AddPendingDrop(ref _pendingDroppedFull);
-                return;
-            }
-
-            _pendingNotifications.Enqueue(notification);
-            if (_notificationFlushScheduled == 0)
-            {
-                _notificationFlushScheduled = 1;
-                schedule = true;
-            }
-        }
-
-        if (!schedule)
-        {
-            return;
-        }
-
-        // This is only a lock-free handoff. It never runs user code inline,
-        // which keeps eager custom notification schedulers outside _gate.
-        if (
-            ThreadPool.UnsafeQueueUserWorkItem(
-                static state => ((CacheEngine<TKey, TValue>)state).FlushNotificationHandoff(),
-                this,
-                preferLocal: true
-            )
-        )
-        {
-            return;
-        }
-
-        lock (_notificationGate)
-        {
-            _notificationFlushScheduled = 0;
-            long dropped = _pendingNotifications.Count;
-            _pendingNotifications.Clear();
-            if (dropped == 0)
-            {
-                return;
-            }
-
-            RecordCounter(CacheCounterKind.ListenerDrops, dropped);
-            AddPendingDrop(ref _pendingDroppedSchedule, dropped);
-        }
-    }
+    private void QueueRemovalLocked(RemovalNotification<TKey, TValue> notification) =>
+        _listenerDispatcher?.TryEnqueue(notification, underCacheLock: true);
 
     private void RecordRemovalCounter(RemovalCause cause)
     {
@@ -632,86 +577,9 @@ internal sealed partial class CacheEngine<TKey, TValue>
         }
     }
 
-    // Moves events in chunks, so that a busy writer meets this thread at the
-    // gate once per chunk. Custom schedulers still run outside every cache lock.
-    private void FlushNotificationHandoff()
-    {
-        var chunk = new RemovalNotification<TKey, TValue>[NotificationChunk];
-        while (true)
-        {
-            int count = 0;
-            lock (_notificationGate)
-            {
-                while (count < chunk.Length && _pendingNotifications.TryDequeue(out var next))
-                    chunk[count++] = next;
-                if (count == 0)
-                {
-                    _notificationFlushScheduled = 0;
-                    return;
-                }
-            }
-
-            if (Volatile.Read(ref _notificationsDisposed) != 0)
-            {
-                RecordCounter(CacheCounterKind.ListenerDrops, count);
-                AddPendingDrop(ref _pendingDroppedShutdown, count);
-                continue;
-            }
-
-            // The dispatcher is authoritative for drops after handoff.  Its
-            // saturating counters are folded into CacheStatistics and exposed
-            // with their individual causes by the notification snapshot;
-            // recording a second engine-side drop here would double-count the
-            // same event.
-            _listenerDispatcher!.Enqueue(chunk.AsSpan(0, count));
-            Array.Clear(chunk, 0, count);
-        }
-    }
-
-    private void DispatchRemoval(RemovalNotification<TKey, TValue> notification)
-    {
-        try
-        {
-            _removalListener!(notification);
-        }
-        catch
-        {
-            RecordCounter(CacheCounterKind.ListenerFailures);
-            throw;
-        }
-    }
-
-    private static void AddPendingDrop(ref long counter, long delta = 1)
-    {
-        while (true)
-        {
-            long current = Volatile.Read(ref counter);
-            long next = delta >= long.MaxValue - current ? long.MaxValue : current + delta;
-            if (Interlocked.CompareExchange(ref counter, next, current) == current)
-            {
-                return;
-            }
-        }
-    }
-
     private void DisposeDiagnostics()
     {
-        if (Interlocked.Exchange(ref _notificationsDisposed, 1) == 0)
-        {
-            lock (_notificationGate)
-            {
-                long dropped = _pendingNotifications.Count;
-                _pendingNotifications.Clear();
-                if (dropped != 0)
-                {
-                    RecordCounter(CacheCounterKind.ListenerDrops, dropped);
-                    AddPendingDrop(ref _pendingDroppedShutdown, dropped);
-                }
-            }
-
-            _listenerDispatcher?.Dispose();
-        }
-
+        _listenerDispatcher?.Dispose();
         _metrics?.Dispose();
     }
 

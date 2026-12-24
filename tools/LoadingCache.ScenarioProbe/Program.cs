@@ -675,6 +675,18 @@ internal static class Program
             var policy = sync?.Policy ?? asyncCache!.Policy;
             long finalCount = sync?.EstimatedCount ?? asyncCache!.EstimatedCount;
             var stats = sync?.Statistics ?? asyncCache!.Statistics;
+            if (options.Statistics && name is "size-churn" or "eviction-listener")
+            {
+                Check(
+                    stats.Evictions + stats.ReplacedRemovals + finalCount == options.Cycles,
+                    "put accounting"
+                );
+                if (name == "eviction-listener")
+                    Check(
+                        callbacks.Count == stats.Evictions,
+                        "missing or repeated eviction callback"
+                    );
+            }
             if (name == "weight-replace")
                 Check(
                     finalCount == options.Cycles - expectedWeightChanges

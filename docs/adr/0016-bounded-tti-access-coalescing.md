@@ -16,4 +16,4 @@ Alternatives were recording every access (the existing contention cost), an unca
 
 `FixedAccessTouchTests` covers the inclusive tolerance boundary, actual advancement beyond it, the maximum early-expiry interval, long-duration capping, both duration-change method names, task views and other exact configurations. Its assertions retain exact behavior on 32-bit processes. `FixedWritePublicationTests` covers publication/rollback fencing and the `Updating` fallback. Existing sub-tick, backward-clock, timestamp-wrap, TTL and expiry tests remain unchanged. Formal performance validation compares the same baseline and patch processes on both runtimes, including ten-reader cycle/hot TTI and TTL controls, with a separate one-day TTI single-reader case. Performance results are evidence for the tradeoff, not a guarantee for every workload.
 
-Measurements and all process medians are recorded in the [benchmark report](../benchmarks/tti-touch-20261001/README.md).
+Measurements and all process medians are recorded in the [benchmark report](https://github.com/awe123343-org/LoadingCache.Net/blob/v0.6.0/docs/benchmarks/tti-touch-20261001/README.md).

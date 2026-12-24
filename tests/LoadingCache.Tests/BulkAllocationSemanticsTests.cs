@@ -146,7 +146,7 @@ public sealed class BulkAllocationSemanticsTests
                     // A broken chain must fail here before joining its own pending flight.
                     // Keep the outer engine in the loader: its Task.Run is awaited by the load before scope cleanup.
                     // ReSharper disable once AccessToDisposedClosure
-                    LoadChainContext.Contains(engine, "B").Should().BeTrue();
+                    engine.LoadChain.Contains("B").Should().BeTrue();
                     if (asynchronous)
                     {
                         // Keep the outer engine in the loader: its Task.Run is awaited by the load before scope cleanup.
@@ -173,7 +173,7 @@ public sealed class BulkAllocationSemanticsTests
     {
         await using var outer = CreateEngine<string, string>(StringComparer.OrdinalIgnoreCase);
         await using var inner = CreateEngine<string, string>(StringComparer.OrdinalIgnoreCase);
-        LoadChainContext.Node? ambient = LoadChainContext.Current;
+        var ambient = outer.LoadChain.Current;
 
         IReadOnlyDictionary<string, string> result = await outer
             .GetAllAsync(
@@ -193,10 +193,10 @@ public sealed class BulkAllocationSemanticsTests
                     nested.Keys.Should().BeEquivalentTo("b", "c");
                     // Keep the outer engine identity: the awaited loader checks the same logical chain before cleanup.
                     // ReSharper disable once AccessToDisposedClosure
-                    LoadChainContext.Contains(outer, "B").Should().BeTrue();
+                    outer.LoadChain.Contains("B").Should().BeTrue();
                     // Keep the inner engine identity: the awaited loader checks chain restoration before cleanup.
                     // ReSharper disable once AccessToDisposedClosure
-                    LoadChainContext.Contains(inner, "b").Should().BeFalse();
+                    inner.LoadChain.Contains("b").Should().BeFalse();
                     return keys.ToDictionary(static key => key, static key => key);
                 },
                 ["a", "b"],
@@ -205,7 +205,7 @@ public sealed class BulkAllocationSemanticsTests
             .AsTask()
             .WaitAsync(Watchdog, cancellationToken);
         result.Keys.Should().BeEquivalentTo("a", "b");
-        LoadChainContext.Current.Should().BeSameAs(ambient);
+        outer.LoadChain.Current.Should().BeSameAs(ambient);
         outer.AssertInvariants();
         inner.AssertInvariants();
         return;
@@ -218,7 +218,7 @@ public sealed class BulkAllocationSemanticsTests
             await Task.Yield();
             // Keep the outer engine identity: this loader is awaited by GetAllAsync before scope cleanup.
             // ReSharper disable once AccessToDisposedClosure
-            LoadChainContext.Contains(outer, "B").Should().BeTrue();
+            outer.LoadChain.Contains("B").Should().BeTrue();
             await FluentActions
                 .Awaiting(() =>
                     // Keep the outer engine capture: ThrowExactlyAsync awaits this reentrancy check before cleanup.
@@ -236,11 +236,10 @@ public sealed class BulkAllocationSemanticsTests
     {
         var comparer = new FailingChainComparer();
         using var engine = CreateEngine<int, int>(comparer);
-        LoadChainContext.Node? previous = LoadChainContext.Current;
-        var ambient = new LoadChainContext.SingleNode<int>(engine.LoadChainIdentity, 99, previous);
         int loaderCalls = 0;
 
-        LoadChainContext.Scope scope = LoadChainContext.Enter(ambient);
+        var scope = engine.LoadChain.Enter(99);
+        var ambient = engine.LoadChain.Current;
         try
         {
             // Keep this capture: the assertion invokes the load synchronously before engine cleanup.
@@ -249,14 +248,14 @@ public sealed class BulkAllocationSemanticsTests
             load.Should().ThrowExactly<ControlledEnumerationFailure>();
             comparer.AncestorFailures.Should().Be(1);
             loaderCalls.Should().Be(0);
-            LoadChainContext.Current.Should().BeSameAs(ambient);
+            engine.LoadChain.Current.Should().BeSameAs(ambient);
             engine.EstimatedCount.Should().Be(0);
             engine.AssertInvariants();
 
             comparer.Fail = false;
             engine.GetAll([1, 2, 3], static key => key, null, Loader).Should().HaveCount(3);
             loaderCalls.Should().Be(1);
-            LoadChainContext.Current.Should().BeSameAs(ambient);
+            engine.LoadChain.Current.Should().BeSameAs(ambient);
         }
         finally
         {

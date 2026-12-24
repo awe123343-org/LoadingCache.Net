@@ -1,8 +1,7 @@
 # Differences from Caffeine
 
 This contract comparison uses Caffeine v3.2.4 as the design reference.
-The benchmarks identify each measured peer separately. Version 0.6.0
-remains experimental, the API can change and there is no support SLA.
+The benchmarks identify each measured peer separately. The API is experimental.
 The [feature matrix](feature-matrix.md) tracks implementation and
 qualification separately.
 

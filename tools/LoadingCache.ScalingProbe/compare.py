@@ -44,7 +44,7 @@ def costs(data, args):
         elif args[0] in ("stream-get", "stream-put"):
             additions = int(args[5])
             calls = additions if args[0] == "stream-get" else 0
-            lookups = additions * int(args[6]) if len(args) == 7 else 0
+            lookups = additions * int(args[6]) if len(args) >= 7 else 0
             require(
                 count == additions + lookups
                 and row["Checksum"] == additions * (additions - 1) // 2,
@@ -56,7 +56,7 @@ def costs(data, args):
                 and row["Misses"] == calls + lookups - row["Hits"],
                 "Stream request count mismatch",
             )
-            if len(args) == 7:
+            if len(args) >= 7:
                 require(
                     row["Evictions"] == additions
                     and 0 <= row["DroppedReadEvents"] <= row["Hits"]
@@ -100,7 +100,7 @@ def main():
     options = parser.parse_args()
     args = options.workload
     manual = len(args) == 6 and args[0] in ("observed", "count") and args[-1] == "loadingcache"
-    lengths = {"nested": (7,), "stream-get": (6, 7), "stream-put": (6, 7)}
+    lengths = {"nested": (7,), "stream-get": (6, 7, 8), "stream-put": (6, 7, 8)}
     require(manual or len(args) in lengths.get(args[0], (5,)), "Supply one timed workload")
     drivers = {"reference": options.reference_driver or options.driver, "candidate": options.driver}
     require(
