@@ -8,6 +8,61 @@ public sealed class ExpirationEngineTests
     private static readonly TimeSpan Watchdog = TimeSpan.FromSeconds(5);
 
     [Test]
+    public async Task VariableReplacementFencesTheOldTaskAndReadDeadlineAtTheSameTimestamp()
+    {
+        var clock = new FakeTimeProvider(DateTimeOffset.UnixEpoch);
+        var expiry = new TestExpiry
+        {
+            CreateDuration = TimeSpan.FromSeconds(4),
+            UpdateDuration = TimeSpan.FromSeconds(20),
+            ReadDurationFactory = call => call == 1 ? TimeSpan.Zero : TimeSpan.FromSeconds(2),
+        };
+        await using var cache = CreateVariableCache(clock, expiry);
+        cache.Put(1, "old");
+        expiry.OnRead = () =>
+        {
+            expiry.OnRead = null;
+            cache.Put(1, "new");
+        };
+        cache.TryGetTask(1, out var old).Should().BeTrue();
+        (await old!).Should().Be("old");
+        cache.Policy.VariableExpiration!.GetExpiresAfter(1).Should().Be(TimeSpan.FromSeconds(20));
+        clock.Advance(TimeSpan.FromSeconds(5));
+        cache.CleanUp();
+        cache.TryGetTask(1, out var current).Should().BeTrue();
+        current.Should().NotBeSameAs(old);
+        (await current!).Should().Be("new");
+        (await old).Should().Be("old");
+        clock.Advance(TimeSpan.FromSeconds(3));
+        cache.CleanUp();
+        cache.EstimatedCount.Should().Be(0);
+    }
+
+    [Test]
+    [MatrixDataSource]
+    public async Task VariableReplacementBringsForwardOrCancelsTheOldTimer(
+        [Matrix(0, 2, -1)] int seconds
+    )
+    {
+        var clock = new FakeTimeProvider(DateTimeOffset.UnixEpoch);
+        var expiry = new TestExpiry
+        {
+            CreateDuration = TimeSpan.FromSeconds(10),
+            UpdateDuration = seconds < 0 ? TimeSpan.MaxValue : TimeSpan.FromSeconds(seconds),
+        };
+        await using var cache = CreateVariableCache(clock, expiry);
+        cache.Put(1, "before");
+        cache.Put(1, "after");
+        expiry.UpdateCalls.Should().Be(1);
+        clock.Advance(TimeSpan.FromSeconds(seconds < 0 ? 15 : seconds));
+        cache.CleanUp();
+        cache.EstimatedCount.Should().Be(seconds < 0 ? 1 : 0);
+        cache.Policy.TryGetQuietly(1, out var current).Should().Be(seconds < 0);
+        if (seconds < 0)
+            current.Should().Be("after");
+    }
+
+    [Test]
     public async Task VariableExpiryUsesCreateUpdateAndReadCallbacks()
     {
         var clock = new FakeTimeProvider(DateTimeOffset.UnixEpoch);
@@ -29,6 +84,33 @@ public sealed class ExpirationEngineTests
         cache.Put(1, "updated");
         expiry.UpdateCalls.Should().Be(1);
         cache.Policy.VariableExpiration.GetExpiresAfter(1).Should().Be(TimeSpan.FromSeconds(20));
+    }
+
+    [Test]
+    public async Task VariableCreateRechecksBothEpochAndMappingAfterTheCallback()
+    {
+        var clock = new FakeTimeProvider(DateTimeOffset.UnixEpoch);
+        var expiry = new TestExpiry
+        {
+            CreateDuration = TimeSpan.FromSeconds(10),
+            UpdateDuration = TimeSpan.FromSeconds(20),
+        };
+        await using var cache = CreateVariableCache(clock, expiry);
+        expiry.OnCreate = () =>
+        {
+            if (expiry.CreateCalls == 1)
+                cache.Clear();
+            else
+                cache.Put(1, "racing put", TimeSpan.FromSeconds(5));
+        };
+
+        cache.Put(1, "outer");
+
+        expiry.CreateCalls.Should().Be(2);
+        expiry.UpdateCalls.Should().Be(1);
+        cache.Policy.VariableExpiration!.GetExpiresAfter(1).Should().Be(expiry.UpdateDuration);
+        cache.Policy.TryGetQuietly(1, out string? value).Should().BeTrue();
+        value.Should().Be("outer");
     }
 
     [Test]
@@ -412,6 +494,7 @@ public sealed class ExpirationEngineTests
         internal TimeSpan ReadDuration { get; init; } = TimeSpan.FromMinutes(1);
         internal Func<int, TimeSpan>? ReadDurationFactory { get; init; }
         internal bool ThrowOnRead { get; set; }
+        internal Action? OnCreate { get; set; }
         internal Action? OnRead { get; set; }
 
         internal int CreateCalls;
@@ -421,6 +504,7 @@ public sealed class ExpirationEngineTests
         public TimeSpan ExpireAfterCreate(int key, string value, TimeSpan currentDuration)
         {
             Interlocked.Increment(ref CreateCalls);
+            OnCreate?.Invoke();
             return CreateDuration;
         }
 

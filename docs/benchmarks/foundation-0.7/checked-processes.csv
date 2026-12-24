@@ -1,0 +1,7 @@
+family,case,workers,reads,capacity,stats,engine,process,warmups,samples,unitsPerSample,nsPerUnit,minNs,maxNs,allocB,cpuNs,gcPauseNs,contentions,dropped,evictions,loaderCalls,callbacks,residents,finalWeight,hits,misses,lookupHitPct,traceHitPct,maxEndCount,checksum,inputSha256,resultSha256
+scenario,eviction-listener,1,,1024,on,guarded,1,20,15,1000000,149.5988,148.0995,166.3775,6.53,162.5,,,,,0,758329,1024,1024,0,0,,,,,,b21de17e4d8f8a5af0147e13ca521c5968ae08f797aa009c528df7bf7d92dfa4
+scenario,eviction-listener,1,,1024,on,guarded,2,20,15,1000000,148.9518,148.0959,166.0517,6.47,161.69,,,,,0,758497,1024,1024,0,0,,,,,,6ff5f24e779932b5b19f5fbde9aa74267ea66a1ae23e8329195bb7140e20e29d
+scenario,eviction-listener,1,,1024,on,guarded,3,20,15,1000000,148.4716,146.4534,168.7044,6.49,162.32,,,,,0,757305,1024,1024,0,0,,,,,,ba0562a7a864e632887a1a8ea23f4ed91c71592ae2c524deec220510e625346e
+scenario,size-churn,1,,1024,on,guarded,1,20,15,1000000,125.6748,124.4208,146.4886,6.49,135.53,,,,,0,0,1024,1024,0,0,,,,,,c0303a95fdb46b6b00691a0dc3e21f644c8148c6af984a252a03cc7222a21eca
+scenario,size-churn,1,,1024,on,guarded,2,20,15,1000000,125.2712,124.0296,143.5284,6.58,134.01,,,,,0,0,1024,1024,0,0,,,,,,b93a8de167e44450800878cffff4f27e6ed5cfcf94dca3fdd8b9a8f431520b21
+scenario,size-churn,1,,1024,on,guarded,3,20,15,1000000,124.3272,121.8873,142.5528,6.6,136.5,,,,,0,0,1024,1024,0,0,,,,,,3d3ca24bd1b0d81758687e25ec98e58bbe15a5f3beffd74c91d286ced06b2b0c

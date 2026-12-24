@@ -42,5 +42,5 @@ dotnet run --project benchmarks/LoadingCache.Benchmarks/LoadingCache.Benchmarks.
 The workload is a throughput smoke/baseline, not a service-tail-latency claim. Keep
 the raw JSON, CSV, environment log, source revision and runtime details together;
 later cross-runtime write results are documented in
-[the Caffeine report](../../docs/benchmarks/latest-20260914/README.md).
+[the Caffeine report](https://github.com/awe123343-org/LoadingCache.Net/blob/v0.6.0/docs/benchmarks/latest-20260914/README.md).
 The historical `before-net10` artifact was contaminated and is not a valid baseline.

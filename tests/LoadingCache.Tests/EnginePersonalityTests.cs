@@ -378,7 +378,13 @@ public sealed class EnginePersonalityTests
     }
 
     [Test]
-    public async Task ReadyPublicationDoesNotExposeAnIncompleteEntrySnapshot()
+    [Arguments(false, true)]
+    [Arguments(true, true)]
+    [Arguments(true, false)]
+    public async Task ReadyPublicationDoesNotExposeAnIncompleteEntrySnapshot(
+        bool timed,
+        bool supportsRefresh
+    )
     {
         await using BlockingTestHook publication = new(TestTimeout);
         var hooks = new LoadingCacheTestHooks { BeforeReadyPublish = publication.Invoke };
@@ -387,6 +393,8 @@ public sealed class EnginePersonalityTests
             {
                 MaximumSize = 8,
                 MaxConcurrentLoads = 2,
+                ExpireAfterWrite = timed ? TimeSpan.FromHours(1) : null,
+                SupportsRefresh = supportsRefresh,
                 TestHooks = hooks,
             }
         );

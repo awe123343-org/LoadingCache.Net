@@ -51,6 +51,37 @@ public sealed class StatisticsIntegrationTests
     }
 
     [Test]
+    [MatrixDataSource]
+    public void EvictionsIncludePressureAndCapacityButExcludeExplicitRemovals(
+        [Matrix(false, true)] bool weighted,
+        [Matrix(false, true)] bool supportsBulkLoading
+    )
+    {
+        using var engine = (
+            weighted
+                ? CacheBuilder.CreateWeighted<int, int>(6, 8, static (_, weight) => weight)
+                : CacheBuilder.Create<int, int>(2)
+        )
+            .RecordStatistics()
+            .CreateEngine(supportsBulkLoading: supportsBulkLoading);
+        engine.Put(1, 3);
+        engine.Put(2, 3);
+        engine.Put(3, 3);
+        engine.CleanUp();
+        engine.TrimForMemoryPressure(engine.CaptureMemoryPressureSnapshot(1, 1)!).Should().Be(1);
+        engine.Clear();
+
+        var statistics = engine.GetStatistics();
+        statistics.ClearedRemovals.Should().Be(1);
+        statistics.MemoryPressureRemovals.Should().Be(1);
+        statistics.SizeRemovals.Should().Be(weighted ? 0 : 1);
+        statistics.WeightRemovals.Should().Be(weighted ? 1 : 0);
+        statistics.Evictions.Should().Be(2);
+        statistics.EvictedWeight.Should().Be(weighted ? 6 : 2);
+        engine.AssertInvariants();
+    }
+
+    [Test]
     public async Task RefreshStatisticsCountSharedRefreshOutcome()
     {
         int calls = 0;

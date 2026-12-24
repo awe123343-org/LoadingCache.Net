@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using FluentAssertions;
 using Microsoft.Extensions.Time.Testing;
 
@@ -6,6 +7,203 @@ namespace LoadingCache.Tests;
 public sealed class EntryDirectoryTests
 {
     private static readonly TimeSpan Watchdog = TimeSpan.FromSeconds(10);
+
+    [Test]
+    [Arguments("value")]
+    [Arguments("quiet")]
+    [Arguments("task")]
+    [Arguments("put")]
+    public async Task PausedComparisonCannotCrossAnEvictedGeneration(
+        string operation,
+        CancellationToken cancellationToken
+    )
+    {
+        await using var held = new BlockingTestHook(Watchdog);
+        var comparer = new CollisionComparer();
+        var entries = new List<PolicyEntry>();
+        var evictions = new ConcurrentQueue<RemovalNotification<int, int>>();
+        var delivered = new TaskCompletionSource(
+            TaskCreationOptions.RunContinuationsAsynchronously
+        );
+        using var engine = new CacheEngine<int, int>(
+            new CacheEngineOptions<int, int>
+            {
+                MaximumSize = 1,
+                Comparer = comparer,
+                EvictionListener = notification =>
+                {
+                    evictions.Enqueue(notification);
+                    if (evictions.Count == 15)
+                        delivered.TrySetResult();
+                },
+                RecordStatistics = true,
+                TestHooks = new LoadingCacheTestHooks
+                {
+                    SpareCapacity = 1,
+                    BeforeEntryPublicationCommit = e => entries.Add((PolicyEntry)e),
+                },
+            }
+        );
+        engine.Put(1, 10);
+        engine.CleanUp();
+        int original = entries[0].Generation;
+        // A quiet hit must neither record an observation nor pin the
+        // storage. The next eviction below still needs to recycle it.
+        engine.Policy.TryGetQuietly(1, out int snapshot).Should().BeTrue();
+        snapshot.Should().Be(10);
+        engine.GetStatistics().Hits.Should().Be(0);
+        entries[0].Generation.Should().Be(original);
+        comparer.OnNextComparison = held.Invoke;
+        var paused = Task.Run(
+            async () =>
+            {
+                if (operation == "quiet")
+                    return engine.Policy.TryGetQuietly(1, out int quiet) ? quiet : -1;
+                if (operation == "task")
+                    return engine.TryGetTask(1, out var task) ? await task! : -1;
+                if (operation == "put")
+                    engine.Put(1, 100);
+                return engine.TryGet(1, out int value) ? value : -1;
+            },
+            CancellationToken.None
+        );
+        try
+        {
+            // The reader has captured the first key and generation. The
+            // same storage now describes key 3, at the same hash.
+            await held.Entered.WaitAsync(Watchdog, cancellationToken);
+            engine.Put(2, 20);
+            engine.CleanUp();
+            engine.Put(3, 30);
+            engine.CleanUp();
+            entries[2].Should().BeSameAs(entries[0]);
+            entries[2].Generation.Should().BeGreaterThan(original);
+        }
+        finally
+        {
+            held.Release();
+            await paused.WaitAsync(Watchdog, CancellationToken.None);
+        }
+
+        held.TimedOut.Should().BeFalse();
+        (await paused).Should().Be(operation == "put" ? 100 : -1);
+        int next = operation == "put" ? 4 : 3;
+        for (int i = next + 1; i <= 16; i++)
+            engine.Put(i, i * 10);
+        engine.CleanUp();
+        // A maintenance owner can dispatch a batch after another pass
+        // has started. Match every version, independent of callback order.
+        await delivered.Task.WaitAsync(Watchdog, cancellationToken);
+        evictions.Should().HaveCount(15);
+        engine.GetStatistics().Evictions.Should().Be(evictions.Count);
+        evictions
+            .Should()
+            .BeEquivalentTo(
+                Enumerable
+                    .Range(1, 15)
+                    .Select(i =>
+                        i == 4 && operation == "put"
+                            ? new RemovalNotification<int, int>(1, 100, RemovalCause.Size, 1)
+                            : new RemovalNotification<int, int>(i, i * 10, RemovalCause.Size, 1)
+                    )
+            );
+        engine.TryGet(16, out var last).Should().BeTrue();
+        last.Should().Be(160);
+        engine.AssertInvariants();
+    }
+
+    [Test]
+    [Arguments(0)]
+    [Arguments(1)]
+    [Arguments(3)]
+    public void InlineRejectionReturnsStorageAfterCapturingTheFullWeight(int nextWeight)
+    {
+        var entries = new List<PolicyEntry>();
+        var evictions = new List<RemovalNotification<int, int>>();
+        using var engine = new CacheEngine<int, int>(
+            new CacheEngineOptions<int, int>
+            {
+                MaximumWeight = 4,
+                MaximumResidentCount = 8,
+                Weigher = static (_, value) => value,
+                Comparer = new CollisionComparer(),
+                EvictionListener = evictions.Add,
+                RecordStatistics = true,
+                TestHooks = new LoadingCacheTestHooks
+                {
+                    SpareCapacity = 1,
+                    BeforeEntryPublicationCommit = e => entries.Add((PolicyEntry)e),
+                },
+            }
+        );
+
+        engine.Put(1, 9);
+        engine.EstimatedCount.Should().Be(0);
+        entries[0].Generation.Should().BeNegative();
+        engine.Put(2, nextWeight);
+        engine.CleanUp();
+        entries[1].Should().BeSameAs(entries[0]);
+        entries[1].Generation.Should().Be(2);
+        entries[1].LatestWeight.Should().Be(nextWeight);
+        entries[1].Weight.Should().Be(nextWeight);
+        engine.Policy.Eviction!.WeightedSize.Should().Be(nextWeight);
+        engine.GetStatistics().EvictedWeight.Should().Be(9);
+        evictions.Should().Equal(new RemovalNotification<int, int>(1, 9, RemovalCause.Weight, 9));
+        engine.TryGet(1, out _).Should().BeFalse();
+        engine.TryGet(2, out var value).Should().BeTrue();
+        value.Should().Be(nextWeight);
+        engine.AssertInvariants();
+    }
+
+    [Test]
+    [Arguments("pressure")]
+    [Arguments("task")]
+    [Arguments("exhaustion")]
+    [Arguments("clear")]
+    public async Task RetainedAndExhaustedIdentitiesCannotBeRecycled(string reason)
+    {
+        var entries = new List<PolicyEntry>();
+        using var engine = new CacheEngine<int, int>(
+            new CacheEngineOptions<int, int>
+            {
+                MaximumSize = 1,
+                Comparer = new CollisionComparer(),
+                TestHooks = new LoadingCacheTestHooks
+                {
+                    SpareCapacity = 1,
+                    BeforeEntryPublicationCommit = e => entries.Add((PolicyEntry)e),
+                },
+            }
+        );
+        engine.Put(1, 10);
+        var first = entries.Single();
+        first.Generation.Should().BePositive();
+        var snapshot = reason == "pressure" ? engine.CaptureMemoryPressureSnapshot(1, 1) : null;
+        Task<int>? task = null;
+        if (reason == "task")
+            engine.TryGetTask(1, out task).Should().BeTrue();
+        if (reason == "exhaustion")
+            first.Generation = PolicyEntry.MaxGeneration;
+        engine.Put(2, 20);
+        engine.CleanUp();
+        if (reason == "clear")
+        {
+            first.Generation.Should().BeNegative();
+            engine.Clear();
+        }
+        engine.Put(3, 30);
+        entries[2].Should().NotBeSameAs(first);
+        if (reason == "pressure")
+        {
+            snapshot!.Candidates.Should().ContainSingle();
+            engine.TrimForMemoryPressure(snapshot).Should().Be(0);
+        }
+        if (reason == "task")
+            (await task!).Should().Be(10);
+        engine.TryGet(3, out int current).Should().BeTrue();
+        current.Should().Be(30);
+        engine.AssertInvariants();
+    }
 
     [Test]
     [Arguments(false, false)]
@@ -133,6 +331,7 @@ public sealed class EntryDirectoryTests
         var comparer = new CollisionComparer();
         using var engine = CacheBuilder
             .CreateWeighted<int, int>(64, 16, static (_, v) => v)
+            .ExpireAfterWrite(TimeSpan.FromHours(1))
             .Comparer(comparer)
             .RecordStatistics()
             .CreateEngine(isAsync: operation == "task");
@@ -141,7 +340,7 @@ public sealed class EntryDirectoryTests
         engine.CleanUp();
 
         // The reader has captured the head but has not reached the target.
-        // Changing weight forces a new mapping even when TKey is unchanged.
+        // Changing both weight and deadline requires a fresh identity.
         comparer.OnNextComparison = held.Invoke;
         var reader = Task.Run(
             async () =>

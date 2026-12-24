@@ -12,7 +12,7 @@ Read scheduling revision, 30 September 2026:
 - **R2 — Requested drain.** Explicit `CleanUp` and the synchronous cleanup after an initially rejected read-maintenance request use `HasPublished`, without the background threshold. Set the drain request under the policy gate; it survives a running owner and is cleared under that same gate only when no head is immediately readable. Each pass still drains at most 256 reads/256 writes and each invocation at most 32 passes by default. Budget exhaustion, scheduler rejection or unpublished heads may leave work for a later attempt; no caller loops without a bound. The reliable-write fallback after budget exhaustion does not start another read-pass budget.
 - **R3 — Full-stripe handoff.** Clear the read signal and re-check the selected condition before releasing the owner. A full stripe with a published head always meets the background threshold, so a racing full offer either claims the cleared signal or is covered by the re-check. Keep rejected-fallback retry recovery and reliable-write signalling independent.
 
-The quarter-capacity threshold was selected over half capacity because their measured timing ranges overlap while a quarter delays fewer observations and stays closer to the previous scheduling contract. Both candidates passed the trace acceptance criteria. See the [dated comparison](../benchmarks/read-maintenance-20260930/README.md) for the measurements and limits.
+The quarter-capacity threshold was selected over half capacity because their measured timing ranges overlap while a quarter delays fewer observations and stays closer to the previous scheduling contract. Both candidates passed the trace acceptance criteria. See the [dated comparison](https://github.com/awe123343-org/LoadingCache.Net/blob/v0.6.0/docs/benchmarks/read-maintenance-20260930/README.md) for the measurements and limits.
 
 Disposal closes admission and detaches/clears event storage without waiting for paused producers. Producer-held references may last until the call returns, but late publication must self-clear and cannot retain other payloads or revive the cache. Consumer/disposer exclusion, full-fence publication, sequence drop ownership and live-or-retired diagnostics aggregation are detailed in [concurrency](../concurrency.md).
 
@@ -84,7 +84,7 @@ bounded read pass before victim selection as described in [ADR 0013](0013-bounde
 The shortcut returns the same full result and performs the same drop
 accounting. Delaying consumption itself can increase drops substantially.
 Read replay influences frequency, recency and future eviction choices.
-The [measurements](../benchmarks/scaling-20261219/README.md) separate
+The [measurements](https://github.com/awe123343-org/LoadingCache.Net/blob/v0.6.0/docs/benchmarks/scaling-20261219/README.md) separate
 ordinary calls, instrumented offers, always-accepted and always-full
 controls, and hit ratios on changing workloads. Neither the freshness
 check nor a recorded request hit depends on the buffer accepting a token.
@@ -95,7 +95,7 @@ A replaying consumer can temporarily give producers the same full-stripe
 shortcut while it owns a batch. Its stamp cannot wake or delay the consumer.
 The [concurrency contract](../concurrency.md#readwrite-maintenance) lists
 the invalidation points, bulk offer rules and early wake-up conditions.
-The [0.5 measurements](../benchmarks/redesign-20261219/README.md) keep
+The [0.5 measurements](https://github.com/awe123343-org/LoadingCache.Net/blob/v0.6.0/docs/benchmarks/redesign-20261219/README.md) keep
 forced replay separate from default-scheduler throughput.
 
 ## Hits on recent admissions
@@ -127,5 +127,5 @@ equals the number of scalar increments that changed any counter. When a
 sketch reset is possible inside the group, use scalar increments to keep
 the reset point exact. Counts at replay are exact for accepted hits,
 but aggregation changes their order relative to other keys. The
-[quality checks](../benchmarks/redesign-20261219/final.md) include
+[quality checks](https://github.com/awe123343-org/LoadingCache.Net/blob/v0.6.0/docs/benchmarks/redesign-20261219/final.md) include
 working-set changes and a two-region regression.

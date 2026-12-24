@@ -23,12 +23,7 @@ import kotlin.io.path.isRegularFile
 import kotlin.io.path.writeText
 import kotlin.system.exitProcess
 
-/**
- * Closed-loop read-hit probe for a size-bounded Caffeine or Guava cache.
- *
- * This intentionally has no JMH dependency. The parent benchmark launches one fresh process for each case, using the
- * contract in docs/benchmarks/caffeine-read-20260913/methodology.md.
- */
+/** Run each closed-loop resident-hit case in a fresh JVM. */
 object HitProbe {
     private const val SCHEMA_VERSION = 1
     private const val DEFAULT_CAPACITY = 1_024

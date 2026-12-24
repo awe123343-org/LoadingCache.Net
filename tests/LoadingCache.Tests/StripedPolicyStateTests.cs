@@ -12,6 +12,146 @@ public sealed class StripedPolicyStateTests
     [Test]
     [Arguments(false)]
     [Arguments(true)]
+    public async Task ReweighingPreservesTaskAndNotificationVersions(bool buffered)
+    {
+        var policy = new PolicyHold();
+        var replaced = new TaskCompletionSource<RemovalNotification<int, int>>(
+            TaskCreationOptions.RunContinuationsAsynchronously
+        );
+        var evictions = new List<RemovalNotification<int, int>>();
+        await using var engine = Create(
+            TimeProvider.System,
+            policy,
+            maximumWeight: 32,
+            listener: notification =>
+            {
+                if (notification.Cause == RemovalCause.Replaced)
+                    replaced.TrySetResult(notification);
+            },
+            evictionListener: evictions.Add
+        );
+        if (buffered)
+            await policy.BufferWrites(engine);
+        engine.Put(1, 3);
+        engine.CleanUp();
+        engine.TryGetTask(1, out var first).Should().BeTrue();
+        engine.Put(1, 8);
+        engine.TryGetTask(1, out var second).Should().BeTrue();
+        second.Should().NotBeSameAs(first);
+        (await first!).Should().Be(3);
+        (await second!).Should().Be(8);
+        (await replaced.Task.WaitAsync(Watchdog))
+            .Should()
+            .Be(new RemovalNotification<int, int>(1, 3, RemovalCause.Replaced, 3));
+        engine.CleanUp();
+        engine.Policy.Eviction!.WeightedSize.Should().Be(8);
+        engine.Policy.Eviction.SetMaximum(7);
+        evictions.Should().Equal(new RemovalNotification<int, int>(1, 8, RemovalCause.Weight, 8));
+        engine.GetStatistics().EvictedWeight.Should().Be(8);
+        engine.GetStatistics().ReplacedRemovals.Should().Be(1);
+        engine.AssertInvariants();
+    }
+
+    [Test]
+    [Arguments(2)]
+    [Arguments(17)]
+    public async Task TimedReplacementOfASelectedVictimSurvivesItsRetirement(int otherKey)
+    {
+        await using var selected = new BlockingTestHook(Watchdog);
+        int victim = 0;
+        await using var engine = new CacheEngine<int, int>(
+            new CacheEngineOptions<int, int>
+            {
+                MaximumSize = 2,
+                ExpireAfterWrite = TimeSpan.FromMinutes(1),
+                TimeProvider = new FakeTimeProvider(),
+                RecordStatistics = true,
+                TestHooks = new LoadingCacheTestHooks
+                {
+                    BeforeVictimRetirement = key =>
+                    {
+                        if (Interlocked.CompareExchange(ref victim, (int)key, 0) == 0)
+                            selected.Invoke();
+                    },
+                },
+            }
+        );
+        // Exercise both one journal and different journals. A second
+        // selection can see the invalidated key before its removal replays.
+        engine.Put(1, 10);
+        engine.Put(otherKey, 20);
+        engine.CleanUp();
+        var trim = Task.Run(() => engine.Policy.Eviction!.SetMaximum(1));
+        try
+        {
+            await selected.Entered.WaitAsync(Watchdog);
+            await Task.Run(() =>
+                {
+                    engine.Invalidate(victim == 1 ? otherKey : 1).Should().BeTrue();
+                    engine.Put(victim, 42);
+                })
+                .WaitAsync(Watchdog);
+        }
+        finally
+        {
+            selected.Release();
+            await trim.WaitAsync(Watchdog);
+        }
+        selected.TimedOut.Should().BeFalse();
+        engine.CleanUp();
+        engine.TryGet(victim, out int current).Should().BeTrue();
+        current.Should().Be(42);
+        engine.GetStatistics().Evictions.Should().Be(0);
+        engine.GetStatistics().ReplacedRemovals.Should().Be(1);
+        engine.AssertInvariants();
+    }
+
+    [Test]
+    public async Task AWeightChangeRacingSelectionInstallsAFreshIdentity()
+    {
+        await using var selected = new BlockingTestHook(Watchdog);
+        int callbacks = 0;
+        await using var engine = new CacheEngine<int, int>(
+            new CacheEngineOptions<int, int>
+            {
+                MaximumWeight = 10,
+                MaximumResidentCount = 8,
+                Weigher = static (_, value) => value,
+                RecordStatistics = true,
+                EvictionListener = _ => Interlocked.Increment(ref callbacks),
+                TestHooks = new LoadingCacheTestHooks
+                {
+                    BeforeVictimRetirement = _ => selected.Invoke(),
+                },
+            }
+        );
+        engine.Put(1, 8);
+        var policy = engine.Policy.Eviction!;
+        var trim = Task.Run(() => policy.SetMaximum(5));
+        try
+        {
+            await selected.Entered.WaitAsync(Watchdog);
+            await Task.Run(() => engine.Put(1, 3)).WaitAsync(Watchdog);
+        }
+        finally
+        {
+            selected.Release();
+            await trim.WaitAsync(Watchdog);
+        }
+        selected.TimedOut.Should().BeFalse();
+        engine.CleanUp();
+        engine.TryGet(1, out int value).Should().BeTrue();
+        value.Should().Be(3);
+        policy.WeightedSize.Should().Be(3);
+        callbacks.Should().Be(0);
+        engine.GetStatistics().Evictions.Should().Be(0);
+        engine.GetStatistics().ReplacedRemovals.Should().Be(1);
+        engine.AssertInvariants();
+    }
+
+    [Test]
+    [Arguments(false)]
+    [Arguments(true)]
     public async Task ARefreshReadmitsAnEntryThatExpiredWhileItWasLoading(bool buffered)
     {
         var clock = new FakeTimeProvider();

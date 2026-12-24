@@ -1,0 +1,53 @@
+--- a/tools/LoadingCache.ScalingProbe/Program.cs
++++ b/tools/LoadingCache.ScalingProbe/Program.cs
+@@ -244,14 +244,43 @@
+             // The shared stream needs the same hot set at the start on both runtimes.
+             var shared = feature == "shared" ? new StreamKey[capacity / 8] : null;
+             int prefill = shared is null ? 2 * capacity : capacity;
+-            for (int i = 0; i < prefill; i++)
+-            {
+-                var key = new StreamKey(~i);
+-                cache.Put(key, key);
+-                if (shared is not null && i < shared.Length)
+-                    shared[i] = key;
+-            }
++            // Untimed ten-writer prefill followed by the normal one-writer stream.
++            const int publishers = 10;
++            var producers = new Thread[publishers];
++            using var atGate = new CountdownEvent(publishers);
++            using var release = new ManualResetEventSlim();
++            for (int worker = 0; worker < publishers; worker++)
++            {
++                int offset = worker;
++                producers[worker] = new Thread(() =>
++                {
++                    atGate.Signal();
++                    release.Wait();
++                    for (int i = offset; i < prefill; i += publishers)
++                    {
++                        var key = new StreamKey(~i);
++                        cache.Put(key, key);
++                        if (shared is not null && i < shared.Length)
++                            shared[i] = key;
++                    }
++                });
++                producers[worker].Start();
++            }
++            atGate.Wait();
++            release.Set();
++            foreach (var producer in producers)
++                producer.Join();
+             cache.CleanUp();
++            const System.Reflection.BindingFlags flags =
++                System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
++            object engine = cache.GetType().BaseType!.BaseType!
++                .GetField("Engine", flags)!
++                .GetValue(cache)!;
++            object journal = engine.GetType().GetMethod("GetPolicyWriteBufferStatistics", flags)!.Invoke(engine, null)!;
++            var recorded = (long)journal.GetType().GetProperty(
++                "Enqueued", flags | System.Reflection.BindingFlags.Public)!.GetValue(journal)!;
++            Check(recorded > 0 && recorded <= prefill, "Prefill never used a journal.");
++            Console.Error.WriteLine($"Buffered,{round},{recorded}");
+             if (shared is not null)
+             {
+                 for (int i = 0; i < shared.Length * 2; i++)

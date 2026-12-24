@@ -264,6 +264,137 @@ public sealed class PolicyTests
     }
 
     [Test]
+    [Arguments(512, true, false)]
+    [Arguments(513, true, true)]
+    [Arguments(1024, false, false)]
+    [Arguments(1024, true, true)]
+    public void TurnoverNeedsAWindowOfEvidenceAndLeavesSketchAgingAlone(
+        int capacity,
+        bool unitWeight,
+        bool early
+    )
+    {
+        var policy = new WindowTinyLfuPolicy<int>(
+            capacity,
+            seed: 97,
+            maximumCount: capacity,
+            unitWeight: unitWeight
+        );
+        var nodes = AddNodes(policy, capacity);
+        long initial = policy.WindowMaximum;
+        for (int i = 1; i < initial; i++)
+            policy.RecordAccess(nodes[^1]);
+        policy.MaintenanceDue.Should().BeFalse();
+        policy.Maintain();
+        policy.WindowMaximum.Should().Be(initial);
+
+        policy.RecordAccess(nodes[^1]);
+        policy.MaintenanceDue.Should().Be(early);
+        long observations = policy.SketchSampleCount;
+        policy.Maintain();
+        policy.SketchSampleCount.Should().Be(observations);
+        policy.MissesInSample.Should().Be(early ? 0 : capacity);
+        (policy.WindowMaximum > initial).Should().Be(early);
+        policy.AssertInvariants();
+    }
+
+    [Test]
+    [Arguments(232, 1, false)]
+    [Arguments(232, 18, false)]
+    [Arguments(232, 19, true)]
+    [Arguments(230, 1, true)]
+    [Arguments(230, 0, false)]
+    public void GrowingFromOneSlotRequiresARealRateChangeOrEnoughWindowHits(
+        int hits,
+        int windowHits,
+        bool expand
+    )
+    {
+        const int capacity = 1024;
+        var policy = new WindowTinyLfuPolicy<int>(
+            capacity,
+            maximumCount: capacity,
+            unitWeight: true
+        );
+        var nodes = AddNodes(policy, capacity);
+        for (int i = 0; i < 256; i++)
+            policy.RecordAccess(nodes[capacity / 2]);
+        policy.Maintain();
+        policy.WindowMaximum.Should().Be(1);
+
+        // From 20% to 232/1256 the decline is inside the noise band,
+        // so growing to 65 of 821 slots requires 19 hits. At 230/1254
+        // the fall alone warrants probing if the window was used.
+        for (int i = 0; i < hits; i++)
+            policy.RecordAccess(i < windowHits ? nodes[^1] : nodes[capacity / 2]);
+        for (int i = 0; i < capacity; i++)
+            policy.RecordMiss(Hash(i));
+        policy.MaintenanceDue.Should().BeTrue();
+        policy.Maintain();
+        (policy.WindowMaximum > 1).Should().Be(expand);
+        policy.AssertInvariants();
+    }
+
+    [Test]
+    public void TheLastMissHandsOffToMaintenanceEvenWithARisingMainHitRate()
+    {
+        const int capacity = 1024;
+        var policy = new WindowTinyLfuPolicy<int>(
+            capacity,
+            maximumCount: capacity,
+            unitWeight: true
+        );
+        var nodes = AddNodes(policy, capacity);
+        for (int i = 0; i < policy.WindowMaximum; i++)
+            policy.RecordAccess(nodes[^1]);
+        policy.Maintain();
+        long grown = policy.WindowMaximum;
+        grown.Should().Be(75);
+
+        for (int i = 0; i < grown; i++)
+            policy.RecordAccess(nodes[capacity / 2]);
+        for (int i = 0; i < capacity - 2; i++)
+            policy.RecordMiss(Hash(i));
+        policy.CanAdmitOne.Should().BeTrue();
+        policy.RecordMiss(Hash(capacity - 2));
+        policy.CanAdmitOne.Should().BeFalse();
+        policy.MaintenanceDue.Should().BeFalse();
+        policy.RecordMiss(Hash(capacity - 1));
+        policy.MaintenanceDue.Should().BeTrue();
+        policy.Maintain();
+        policy.WindowMaximum.Should().BeLessThan(grown);
+        policy.AssertInvariants();
+    }
+
+    [Test]
+    [Arguments(5, true)]
+    [Arguments(6, false)]
+    public void ASecondExpansionMustEarnItsShareOfTheAdjustableSpace(int interval, bool expand)
+    {
+        const int capacity = 1024;
+        var policy = new WindowTinyLfuPolicy<int>(
+            capacity,
+            maximumCount: capacity,
+            unitWeight: true
+        );
+        var nodes = AddNodes(policy, capacity);
+        for (int i = 0; i < capacity; i++)
+            policy.RecordAccess(nodes[^1]);
+        policy.Maintain();
+        policy.WindowMaximum.Should().Be(75);
+
+        // Both hit shares cover 139/1024. Only one covers 139/821,
+        // the share of window plus protected after another expansion.
+        for (int i = 0; i < capacity / 2; i++)
+            policy.RecordAccess(i % interval == 0 ? nodes[^1] : nodes[capacity / 2]);
+        for (int i = 0; i < capacity; i++)
+            policy.RecordMiss(Hash(i));
+        policy.Maintain();
+        policy.WindowMaximum.Should().Be(expand ? 139 : 11);
+        policy.AssertInvariants();
+    }
+
+    [Test]
     [Arguments(513)]
     [Arguments(1024)]
     [Arguments(4096)]

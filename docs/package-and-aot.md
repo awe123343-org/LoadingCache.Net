@@ -13,12 +13,12 @@ independent of the release input.
 ```sh
 run="artifacts/package/$(date +%Y%m%d-%H%M%S)"
 uv run --no-project python tools/pack-release.py --local-validation \
-  --version 0.6.0 --output "$run"
+  --version "$(head -n 1 VERSION)" --output "$run"
 uv run --no-project python tools/package-consumers.py \
   --feed "$run/packages" --output "$run-consumers" \
   --core-id LoadingCache.LocalValidation \
   --di-id LoadingCache.Extensions.DependencyInjection.LocalValidation \
-  --version 0.6.0
+  --version "$(head -n 1 VERSION)"
 ```
 
 Check both package and symbol archives. A local pass still leaves remote
@@ -26,21 +26,32 @@ Source Link resolution and hosted checks for the actual revision.
 
 ## Trim and native consumers
 
-Prepare the two runtime hosts in [the validation protocol](aot-validation.md).
-Then run the full matrix on macOS arm64.
+The default `tools/aot-smoke.py` matrix publishes and runs eight
+self-contained `osx-arm64` apps. Each of the core and DI samples runs
+trimmed and Native AOT for `net8.0` and `net10.0`. Keep NuGet audit enabled.
+
+Extract the matching runtime-only archives into `artifacts/runtime-8.0.34`
+and `artifacts/runtime-10.0.16` with `dotnet` at the root of each. Check the
+pins in [the runner](../tools/aot-smoke.py) when updating the runtimes.
+The SDK drives the build. The runner selects the matching runtime host
+for linker and compiler child processes through `_DotNetHostDirectory`.
 
 ```sh
 uv run --no-project python tools/aot-smoke.py \
   --output "artifacts/aot-smoke/$(date +%Y%m%d-%H%M%S)"
 ```
 
-Each job builds from project references and checks the published application.
-The core smoke exercises the public personalities, comparers, bulk reads,
-weight limits, cancellation and publication. The [DI consumer](di-aot-smoke.md)
-checks scoped loaders and lifetime management. Native jobs must observe
-dynamic code disabled. Trimming and AOT analyzers remain enabled in the
-library build.
+Use `--sample di` to limit the run to DI, or `--quick --sample core` for
+one trimmed .NET 10 job. Always use a fresh output directory.
 
-See [0.5 local results](benchmarks/redesign-20261219/candidate/validation.md#packages-and-native-smoke) for
-the exact runtimes, platform warnings and outstanding checks. Earlier
-release results are recorded under their own revisions in the ledger.
+- The core sample checks all four interfaces, comparers, bulk reads,
+  weight limits, cancellation and publication.
+- The DI sample checks named and typed singletons, async scope disposal,
+  shared loads, caller cancellation and root service-provider disposal.
+- Inspect `results.json` for the source manifest, DLL and PDB hashes
+  captured during publish, compiler and runtime packs, output hashes and
+  execution results. The runner checks the runtime and Arm64 architecture.
+  Native applications must report dynamic code disabled.
+
+See the [0.7 results and warnings](benchmarks/foundation-0.7/qualification.md#packages-trimming-and-native-aot)
+for the scope of local verification.

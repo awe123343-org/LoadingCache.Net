@@ -10,6 +10,69 @@ public sealed class FixedWritePublicationTests
     private static readonly TimeSpan TimeToLive = TimeSpan.FromSeconds(10);
 
     [Test]
+    [MatrixDataSource]
+    public async Task RenewalFencesTheOldReadTaskAndTimer(
+        [Matrix("write", "access", "both")] string expiration,
+        [Matrix(false, true)] bool supportsRefresh
+    )
+    {
+        await using var timestamp = new BlockingTestHook(Watchdog);
+        var clock = new ReaderGatedTimeProvider(timestamp);
+        var removed = new TaskCompletionSource<RemovalNotification<int, string>>(
+            TaskCreationOptions.RunContinuationsAsynchronously
+        );
+        await using var engine = new CacheEngine<int, string>(
+            new CacheEngineOptions<int, string>
+            {
+                MaximumSize = 4,
+                SupportsRefresh = supportsRefresh,
+                ExpireAfterWrite = expiration is "write" or "both" ? TimeToLive : null,
+                ExpireAfterAccess = expiration is "access" or "both" ? TimeToLive : null,
+                TimeProvider = clock,
+                RecordStatistics = true,
+                RemovalListener = notification => removed.TrySetResult(notification),
+            }
+        );
+        engine.Put(1, "old");
+        engine.CleanUp();
+        engine.TryGetTask(1, out var original).Should().BeTrue();
+        clock.Advance(TimeSpan.FromSeconds(8));
+        var read = Task.Run(() =>
+            clock.ReadAtNextTimestamp(() => engine.TryGet(1, out var value) ? value : null)
+        );
+        try
+        {
+            await timestamp.Entered.WaitAsync(Watchdog);
+            engine.Put(1, "new");
+            engine.TryGetTask(1, out var current).Should().BeTrue();
+            (await original!).Should().Be("old");
+            (await current!).Should().Be("new");
+            (await removed.Task.WaitAsync(Watchdog))
+                .Should()
+                .Be(new RemovalNotification<int, string>(1, "old", RemovalCause.Replaced, 1));
+            // The old timer is due and the paused read has the old value.
+            clock.Advance(TimeSpan.FromSeconds(3));
+            engine.CleanUp();
+        }
+        finally
+        {
+            timestamp.Release();
+            await read.WaitAsync(Watchdog);
+        }
+        (await read).Should().Be("new");
+        engine.GetStatistics().ReplacedRemovals.Should().Be(1);
+        engine.GetStatistics().ExpiredRemovals.Should().Be(0);
+        // The resumed read touched the access clock, never the write clock.
+        clock.Advance(TimeSpan.FromSeconds(7));
+        engine.Policy.TryGetQuietly(1, out _).Should().Be(expiration == "access");
+        clock.Advance(TimeSpan.FromSeconds(3));
+        engine.TryGet(1, out _).Should().BeFalse();
+        engine.CleanUp();
+        engine.GetStatistics().ExpiredRemovals.Should().Be(1);
+        engine.AssertInvariants();
+    }
+
+    [Test]
     [Arguments(false)]
     [Arguments(true)]
     public async Task TimedManualReadRechecksIdentityAfterConcurrentReplacement(bool dictionary)
@@ -146,8 +209,6 @@ public sealed class FixedWritePublicationTests
         engine.AssertInvariants();
     }
 
-    // These tests specify nonblocking fixed-write snapshots. The previous locked
-    // reader can preserve correctness while failing this new progress requirement.
     [Test]
     [Arguments(false)]
     [Arguments(true)]

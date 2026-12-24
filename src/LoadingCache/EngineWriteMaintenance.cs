@@ -30,7 +30,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
             CleanUpCollectedReferencesLocked();
             AdvanceExpirationLocked();
 
-            _policy.RequestReadDrain();
+            _policy.RequestReadDrain(explicitCleanup: true);
         }
 
         MaintenanceCleanupResult cleanup = _maintenanceCoordinator.CleanUp();

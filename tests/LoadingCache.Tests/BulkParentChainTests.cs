@@ -14,24 +14,24 @@ public sealed class BulkParentChainTests
     {
         await using var outer = CreateEngine<int, int>();
         await using var inner = CreateEngine<string, string>(StringComparer.OrdinalIgnoreCase);
-        var ambient = LoadChainContext.Current;
+        var ambient = outer.LoadChain.Current;
         int result = await outer
             .GetAsync(7, LoadParent, cancellationToken)
             .AsTask()
             .WaitAsync(Watchdog, cancellationToken);
         result.Should().Be(2);
-        LoadChainContext.Current.Should().BeSameAs(ambient);
+        outer.LoadChain.Current.Should().BeSameAs(ambient);
         outer.AssertInvariants();
         inner.AssertInvariants();
         return;
 
         async Task<int> LoadParent(int key, CancellationToken token)
         {
-            var parent = LoadChainContext.Current;
+            var parent = outer.LoadChain.Current;
             var values = await Load(inner, true, ["leader", "other"], LoadChildren, token);
-            LoadChainContext.Current.Should().BeSameAs(parent);
-            LoadChainContext.Contains(outer, key).Should().BeTrue();
-            LoadChainContext.Contains(inner, "LEADER").Should().BeFalse();
+            outer.LoadChain.Current.Should().BeSameAs(parent);
+            outer.LoadChain.Contains(key).Should().BeTrue();
+            inner.LoadChain.Contains("LEADER").Should().BeFalse();
             return values.Count;
         }
 
@@ -41,11 +41,11 @@ public sealed class BulkParentChainTests
         )
         {
             await Task.Yield();
-            LoadChainContext.Contains(inner, "OTHER").Should().BeTrue();
-            LoadChainContext.Contains(outer, 7).Should().BeTrue();
-            LoadChainContext.Contains(outer, 8).Should().BeFalse();
+            inner.LoadChain.Contains("OTHER").Should().BeTrue();
+            outer.LoadChain.Contains(7).Should().BeTrue();
+            outer.LoadChain.Contains(8).Should().BeFalse();
             var ids = BulkKeyIndex<int>.FromDistinct([8, 7], outer.Comparer);
-            LoadChainContext.Overlaps(outer, ids, LoadChainContext.Current).Should().BeTrue();
+            outer.LoadChain.Overlaps(ids).Should().BeTrue();
             return keys.ToDictionary(static key => key, static key => key);
         }
     }
@@ -57,29 +57,35 @@ public sealed class BulkParentChainTests
         var (context, index) = CaptureBulkContext(engine);
         GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, blocking: true, compacting: true);
         index.IsAlive.Should().BeFalse();
-        LoadChainContext.Contains(engine, "SIBLING", context).Should().BeTrue();
-        LoadChainContext.Contains(engine, "PARENT", context).Should().BeTrue();
-        LoadChainContext.Contains(engine, "other", context).Should().BeFalse();
-        var requested = BulkKeyIndex<string>.FromDistinct(["SIBLING"], engine.Comparer);
-        LoadChainContext.Overlaps(engine, requested, context).Should().BeTrue();
-        requested = BulkKeyIndex<string>.FromDistinct(["PARENT"], engine.Comparer);
-        LoadChainContext.Overlaps(engine, requested, context).Should().BeTrue();
-        requested = BulkKeyIndex<string>.FromDistinct(["other"], engine.Comparer);
-        LoadChainContext.Overlaps(engine, requested, context).Should().BeFalse();
+        ExecutionContext.Run(context, Verify, null);
+        engine.LoadChain.Current.Should().BeNull();
+        return;
+
+        void Verify(object? _)
+        {
+            engine.LoadChain.Contains("SIBLING").Should().BeTrue();
+            engine.LoadChain.Contains("PARENT").Should().BeTrue();
+            engine.LoadChain.Contains("other").Should().BeFalse();
+            var requested = BulkKeyIndex<string>.FromDistinct(["SIBLING"], engine.Comparer);
+            engine.LoadChain.Overlaps(requested).Should().BeTrue();
+            requested = BulkKeyIndex<string>.FromDistinct(["PARENT"], engine.Comparer);
+            engine.LoadChain.Overlaps(requested).Should().BeTrue();
+            requested = BulkKeyIndex<string>.FromDistinct(["other"], engine.Comparer);
+            engine.LoadChain.Overlaps(requested).Should().BeFalse();
+        }
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
-    private static (LoadChainContext.Node Context, WeakReference Index) CaptureBulkContext(
+    private static (ExecutionContext Context, WeakReference Index) CaptureBulkContext(
         CacheEngine<string, string> engine
     )
     {
-        var owner = engine.LoadChainIdentity;
         string[] keys = ["first", "sibling"];
         var index = BulkKeyIndex<string>.FromDistinct(keys, engine.Comparer);
-        var parent = new LoadChainContext.SingleNode<string>(owner, "parent", null);
-        var context = new LoadChainContext.BulkNode<string>(owner, keys, index, parent);
-        LoadChainContext.Contains(engine, "SIBLING", context).Should().BeTrue();
-        return (context, new WeakReference(index));
+        using var parent = engine.LoadChain.Enter("parent");
+        using var group = engine.LoadChain.EnterBulk(keys, index);
+        engine.LoadChain.Contains("SIBLING").Should().BeTrue();
+        return (ExecutionContext.Capture()!, new WeakReference(index));
     }
 
     [Test]
@@ -120,7 +126,7 @@ public sealed class BulkParentChainTests
                     // Check before joining a pending flight, so a broken chain cannot hang.
                     // Keep the captured engine identity: the load awaits this nested task before async cleanup.
                     // ReSharper disable once AccessToDisposedClosure
-                    LoadChainContext.Contains(engine, "SIBLING").Should().BeTrue();
+                    engine.LoadChain.Contains("SIBLING").Should().BeTrue();
                     if (asynchronous)
                     {
                         // Keep the captured engine: the load awaits this nested task before async cleanup.
@@ -248,13 +254,13 @@ public sealed class BulkParentChainTests
             await Task.Yield();
             // Keep the engine identity: both calls await this loader before async scope cleanup.
             // ReSharper disable once AccessToDisposedClosure
-            LoadChainContext.Contains(engine, 1).Should().BeTrue();
+            engine.LoadChain.Contains(1).Should().BeTrue();
             // Keep the engine identity: both calls await this loader before async scope cleanup.
             // ReSharper disable once AccessToDisposedClosure
-            LoadChainContext.Contains(engine, 2048).Should().BeTrue();
+            engine.LoadChain.Contains(2048).Should().BeTrue();
             // Keep the engine identity: both calls await this loader before async scope cleanup.
             // ReSharper disable once AccessToDisposedClosure
-            LoadChainContext.Contains(engine, 4095).Should().BeTrue();
+            engine.LoadChain.Contains(4095).Should().BeTrue();
             token.ThrowIfCancellationRequested();
             return expected;
         }
@@ -300,8 +306,8 @@ public sealed class BulkParentChainTests
             // Count actual comparisons instead of assuming a particular scheduling speed.
             (comparer.Comparisons - before).Should().BeLessThan(64L * count);
             nested.Keys.Should().Equal(children);
-            LoadChainContext.Contains(engine, count - 1).Should().BeTrue();
-            LoadChainContext.Contains(engine, count + 1).Should().BeFalse();
+            engine.LoadChain.Contains(count - 1).Should().BeTrue();
+            engine.LoadChain.Contains(count + 1).Should().BeFalse();
             return keys.ToDictionary(key => key, key => nested[count + key]);
         }
 
@@ -313,10 +319,10 @@ public sealed class BulkParentChainTests
             calls++;
             keys.Should().Equal(children.Where(key => (key & 1) != 0));
             await Task.Yield();
-            LoadChainContext.Contains(engine, 0).Should().BeTrue();
-            LoadChainContext.Contains(engine, count - 1).Should().BeTrue();
-            LoadChainContext.Contains(engine, 2 * count - 1).Should().BeTrue();
-            LoadChainContext.Contains(engine, count).Should().BeFalse();
+            engine.LoadChain.Contains(0).Should().BeTrue();
+            engine.LoadChain.Contains(count - 1).Should().BeTrue();
+            engine.LoadChain.Contains(2 * count - 1).Should().BeTrue();
+            engine.LoadChain.Contains(count).Should().BeFalse();
             await FluentActions
                 .Awaiting(() =>
                     Load(engine, asynchronous, [2 * count, count - 1], LoadChildren, token)

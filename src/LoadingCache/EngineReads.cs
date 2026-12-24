@@ -16,33 +16,40 @@ internal sealed partial class CacheEngine<TKey, TValue>
         uint hash,
         out TValue value,
         out Entry? readyEntry,
-        out bool refreshEligible
+        out bool refreshEligible,
+        bool record = true
     )
     {
         readyEntry = null;
         refreshEligible = false;
-        if (!_entries.TryGetValue(key, hash, out Entry? entry) || !Volatile.Read(ref entry.IsReady))
+        while (_entries.TryPeek(key, hash, out var entry, out int generation))
         {
-            value = default!;
-            return false;
-        }
+            // Only atomic mappings can have a reusable identity.
+            if (!_useAtomicResidentReads)
+                return TryReadTimedOrLocked(
+                    entry,
+                    key,
+                    out value,
+                    out readyEntry,
+                    out refreshEligible
+                );
 
-        if (_useAtomicResidentReads)
-        {
-            // Dictionary publication, and the IsReady acquire for loading entries, make the
-            // stable entry/token identity visible. Resident replacements, explicit refresh,
-            // and rollback publish the strong value with a
-            // matching release store. No mutable timestamp or Task participates in this read.
-            // A removal overlapping this read may retire this identity; its policy event can
-            // only refer to that old token and cannot affect a replacement entry.
-            value = entry.ReadStrongValueAtomic();
-            readyEntry = entry;
-            RecordHit();
-            _policy.OnAccess(entry);
-            return true;
+            bool ready = Volatile.Read(ref entry.IsReady);
+            value = ready ? entry.ReadStrongValueAtomic() : default!;
+            // Validate after the acquire reads of key, readiness and value.
+            // The caller gets only the snapshot. A later policy observation
+            // must still match the same generation.
+            if (generation != 0 && entry.Generation != generation)
+                continue;
+            if (ready && record)
+            {
+                RecordHit();
+                _policy.OnAccess(entry, generation);
+            }
+            return ready;
         }
-
-        return TryReadTimedOrLocked(entry, key, out value, out readyEntry, out refreshEligible);
+        value = default!;
+        return false;
     }
 
     private bool TryReadTimedOrLocked(
@@ -53,6 +60,19 @@ internal sealed partial class CacheEngine<TKey, TValue>
         out bool refreshEligible
     )
     {
+        // A manual fixed deadline publishes readiness, renewal and
+        // retirement with one version. Other modes retain the ready flag.
+        long revision =
+            _useFixedResidentReads && !_useFixedWriteSnapshots
+                ? Volatile.Read(ref ((TimedEntry)entry).DeadlineVersion)
+                : 0;
+        if (revision == 0 && !Volatile.Read(ref entry.IsReady))
+        {
+            value = default!;
+            readyEntry = null;
+            refreshEligible = false;
+            return false;
+        }
         if (!_useFixedResidentReads)
         {
             return TryReadReadyLocked(
@@ -74,10 +94,10 @@ internal sealed partial class CacheEngine<TKey, TValue>
         long accessBound = Volatile.Read(ref _expireAfterAccessFreshBound);
         TValue snapshotValue;
         long writeTimestamp;
-        if (!_useFixedWriteSnapshots)
+        if (!_useFixedWriteSnapshots && !Entry.SupportsAtomicStrongValue)
         {
-            // A manual cache cannot refresh. Fixed deadlines also exclude in-place
-            // replacement. The ready acquire protects even a multi-word value here.
+            // This configuration physically replaces the mapping. The ready
+            // acquire protects even a multi-word value here.
             snapshotValue = entry.ImmutableStrongValue;
             writeTimestamp = timed.WriteTimestamp;
         }
@@ -91,8 +111,8 @@ internal sealed partial class CacheEngine<TKey, TValue>
             snapshotValue = publication.Value;
             writeTimestamp = publication.Timestamp;
         }
-        // Writers replace the publication with a full fence before changing access time, so an
-        // unchanged non-updating publication proves this access time belongs to its value.
+        // The writer closes the revision or replaces the snapshot before
+        // changing access time. Validate the same version after both reads.
         long accessTimestamp = accessBound < 0 ? 0 : Volatile.Read(ref timed.AccessTimestamp);
         long now = _coarseExpirationClock?.GetTimestamp() ?? _timeProvider.GetTimestamp();
         if (
@@ -110,13 +130,29 @@ internal sealed partial class CacheEngine<TKey, TValue>
                     || unchecked(now - accessTimestamp) >= accessBound
                 )
             )
-            || (
-                _useFixedWriteSnapshots
-                && !ReferenceEquals(publication, Volatile.Read(ref timed.PublishedWrite))
-            )
-            || Volatile.Read(ref entry.Retired)
+            || !IsCurrentFixedWrite(timed, publication, revision)
         )
         {
+            // Confirm expiration against the same publication. Only cleanup
+            // needs key ownership. A renewal, an access touch or a longer
+            // duration can still rescue the mapping before that cleanup.
+            long observed = _useFixedWriteSnapshots ? entry.PublicationRevision : revision;
+            if (
+                !_hasAutomaticRefresh
+                && publication is not { Updating: true }
+                && _coarseExpirationClock is null
+                && IsFixedExpired(in writeTimestamp, in timed.AccessTimestamp, now)
+                && IsCurrentFixedWrite(timed, publication, revision)
+                && (!_useFixedWriteSnapshots || entry.ReadPendingFlight() is null)
+            )
+            {
+                CleanUpStaleRead(entry, observed, valueCollected: false);
+                value = default!;
+                readyEntry = null;
+                refreshEligible = false;
+                return false;
+            }
+
             return TryReadReadyLocked(
                 entry,
                 key,
@@ -142,7 +178,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
                 > Math.Min(accessBound >> 20, _accessTouchToleranceCap)
         )
         {
-            TouchPublished(timed, publication, accessTimestamp, now);
+            TouchPublished(timed, publication, revision, accessTimestamp, now);
         }
         value = snapshotValue;
         readyEntry = entry;
@@ -151,6 +187,16 @@ internal sealed partial class CacheEngine<TKey, TValue>
         _policy.OnAccess(entry);
         return true;
     }
+
+    private bool IsCurrentFixedWrite(
+        TimedEntry entry,
+        FixedWritePublication? publication,
+        long revision
+    ) =>
+        _useFixedWriteSnapshots
+            ? ReferenceEquals(publication, Volatile.Read(ref entry.PublishedWrite))
+                && !Volatile.Read(ref entry.Retired)
+            : revision > 0 && revision == Volatile.Read(ref entry.DeadlineVersion);
 
     private bool TryReadReadyLocked(
         Entry entry,
@@ -229,7 +275,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
                         {
                             var timed = (TimedEntry)entry;
                             variableTimestamp = timed.VariableTimestamp;
-                            variableRevision = timed.VariableRevision;
+                            variableRevision = timed.DeadlineVersion;
                             variableDuration = GetRemainingDuration(
                                 entry,
                                 now,
@@ -252,49 +298,8 @@ internal sealed partial class CacheEngine<TKey, TValue>
 
         if (readyEntry is null)
         {
-            if (preserveForRefresh)
-            {
-                return false;
-            }
-
-            if (!valueCollected)
-            {
-                InvokeHook(_testHooks?.BeforeExpiredReadCleanup);
-            }
-
-            // A nested lookup owns its expiration notification. It must not enqueue
-            // into a surrounding loader's scope and defer delivery until that loader returns.
-            using SynchronousEvictionScope evictionScope = BeginSynchronousEvictionScope();
-            RemovalNotification<TKey, TValue>? evictionNotification = null;
-            using (EnterKey(entry.Hash, 1))
-            {
-                lock (entry.Sync)
-                {
-                    // Refresh publishes a new value into the same Entry. The earlier
-                    // miss cannot remove that version, even though entry identity matches.
-                    // A duration change can also make the observed value fresh again.
-                    if (
-                        entry.PublicationRevision == observedPublicationRevision
-                        && _entries.IsCurrent(entry)
-                    )
-                    {
-                        evictionNotification = valueCollected switch
-                        {
-                            true when !entry.TryGetValue(out _) => RemoveCurrentEntryLocked(
-                                entry,
-                                collected: true
-                            ),
-                            false when IsExpired(entry, _timeProvider.GetTimestamp()) =>
-                                RemoveExpiredEntryLocked(entry),
-                            _ => null,
-                        };
-                    }
-                }
-            }
-            if (evictionNotification is { } notification)
-            {
-                DispatchSynchronousEviction(notification);
-            }
+            if (!preserveForRefresh)
+                CleanUpStaleRead(entry, observedPublicationRevision, valueCollected);
             return false;
         }
 
@@ -314,6 +319,41 @@ internal sealed partial class CacheEngine<TKey, TValue>
         // runs after releasing the entry lock and never takes the engine gate.
         _policy.OnAccess(readyEntry);
         return true;
+    }
+
+    private void CleanUpStaleRead(Entry entry, long revision, bool valueCollected)
+    {
+        if (!valueCollected)
+            InvokeHook(_testHooks?.BeforeExpiredReadCleanup);
+
+        // A nested lookup must deliver its own eviction before returning.
+        using SynchronousEvictionScope evictionScope = BeginSynchronousEvictionScope();
+        RemovalNotification<TKey, TValue>? notification;
+        using (EnterKey(entry.Hash, 1))
+        {
+            // All timed and weak publications need the key. A refresh can
+            // change the version in place, and a duration change can make
+            // this exact publication fresh. Removal locks and splices it.
+            if (
+                entry.Retired
+                || entry.PublicationRevision != revision
+                || !_entries.IsCurrent(entry)
+            )
+                return;
+
+            notification = valueCollected switch
+            {
+                true when !entry.TryGetValue(out _) => RemoveCurrentEntryLocked(
+                    entry,
+                    collected: true
+                ),
+                false when IsExpired(entry, _timeProvider.GetTimestamp()) =>
+                    RemoveExpiredEntryLocked(entry),
+                _ => null,
+            };
+        }
+        if (notification is { } eviction)
+            DispatchSynchronousEviction(eviction);
     }
 
     private void ApplyReadExpiryUpdate(
@@ -349,7 +389,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
                         Volatile.Read(ref entry.IsReady)
                         && entry is TimedEntry timed
                         && timed.VariableTimestamp == variableTimestamp
-                        && timed.VariableRevision == variableRevision
+                        && timed.DeadlineVersion == variableRevision
                         && !entry.Retired
                     )
                     {
@@ -375,7 +415,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
                             // cannot extend a value from an old read instant.
                             timed.VariableTimestamp = commitTimestamp;
                             timed.VariableDuration = nextDuration;
-                            timed.VariableRevision++;
+                            timed.DeadlineVersion++;
                             if (nextDuration <= TimeSpan.Zero)
                             {
                                 RemoveExpiredEntryLocked(entry);

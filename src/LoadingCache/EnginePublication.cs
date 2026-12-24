@@ -70,12 +70,11 @@ internal sealed partial class CacheEngine<TKey, TValue>
             )
         )
         {
-            // This partition has no listeners and publishes only a read observation.
+            // Replacements in this partition publish only a read observation.
             _policy.OnAccess(replacementPolicyToken!);
             return;
         }
         using SynchronousEvictionScope evictionScope = BeginSynchronousEvictionScope();
-        bool replacedResidentValue;
         bool forceWriteMaintenance;
         using (EnterPublication(hash, out forceWriteMaintenance))
         {
@@ -83,20 +82,12 @@ internal sealed partial class CacheEngine<TKey, TValue>
             MarkDictionaryTransformMutation(key, hash);
             RecordBulkMutationLocked(key);
             _entries.TryGetValue(key, hash, out Entry? existing);
-            replacedResidentValue = TryReplaceResidentValueLocked(
-                existing,
-                value,
-                weight,
-                out replacementPolicyToken
-            );
-            if (!replacedResidentValue)
+            if (!TryReplaceResidentValueLocked(existing, value, weight, out replacementPolicyToken))
                 PublishNewEntryLocked(key, hash, value, weight, variableDuration, existing);
         }
 
-        if (replacedResidentValue)
-        {
-            _policy.OnAccess(replacementPolicyToken!);
-        }
+        if (replacementPolicyToken is not null)
+            _policy.OnAccess(replacementPolicyToken);
 
         // Dispose completes the write boundary on return. An earlier dispatch
         // is needed only for a forced request or before rearming expiration.
@@ -282,15 +273,15 @@ internal sealed partial class CacheEngine<TKey, TValue>
         Entry? existing
     )
     {
-        Entry entry = CreateEntry(key);
+        Entry entry = existing is null ? RentEntry(key, hash) : CreateEntry(key);
         entry.InitializePolicyHash(hash);
         long timestamp = GetPublicationTimestamp();
         entry.SetPublication(value, _weakValues, weight, timestamp, duration);
         if (_useFixedWriteSnapshots)
             ((TimedEntry)entry).PublishInitialWriteSnapshot(value, timestamp);
-        entry.IsReady = true;
+        entry.MarkReady();
         if (HasKeyStripes && ForHash(entry.Hash).Buffered)
-            entry.Observed = -1;
+            entry.BeginObserving();
         entry.PublicationPending = true;
         if (_useConcurrentResidentWrites && _testHooks?.BeforeEntryPublicationCommit is null)
         {
@@ -316,7 +307,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
         // Publish the complete snapshot last. Task readers can still join
         // the original promise until the ready release is visible.
         if (HasKeyStripes && ForHash(entry.Hash).Buffered)
-            entry.Observed = -1;
+            entry.BeginObserving();
         _entries.PublishReady(entry);
         FinalizePublicationLocked(entry);
     }
@@ -327,6 +318,11 @@ internal sealed partial class CacheEngine<TKey, TValue>
         PublishPolicyWriteLocked(entry, entry.ResidentWeight);
         ScheduleDeadlineLocked(entry);
         Volatile.Write(ref entry.PublicationPending, false);
+        // Admission can reject the new mapping itself. Its publication
+        // kept retirement from parking it. The key is still ours and
+        // the eviction payload has already been copied.
+        if (entry.Retired && _spareCapacity != 0 && entry.IsEvicted)
+            entry.ReturnToStripe(ForHash(entry.Hash), _spareCapacity);
     }
 
     private void InstallMappingLocked(Entry? existing, Entry replacement)
@@ -337,7 +333,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
             RemoveCurrentEntryLocked(existing, RemovalCause.Replaced, replacement: replacement);
     }
 
-    // This partition has no time/reference/listener/ownership or bulk-ledger work. Only
+    // This partition has no time/reference/removal/ownership or bulk-ledger work. Only
     // this entry is owned while committing; policy transport and counters run after release.
     private bool TryReplaceResidentValueWithoutGate(
         TKey key,
@@ -382,51 +378,99 @@ internal sealed partial class CacheEngine<TKey, TValue>
         return true;
     }
 
-    /// <summary>
-    /// Replaces a stable, strong resident value in place when no policy metadata needs to be
-    /// rebuilt. The entry and policy token remain the authoritative identity; the publication
-    /// revision fences operations which captured the previous value version.
-    /// </summary>
+    // A changed weight needs both the key and policy owners. Do not wait
+    // here. In particular, when another pass has selected this entry, a
+    // physical replacement must fence its outstanding retirement.
     private bool TryReplaceResidentValueLocked(
         Entry? entry,
         TValue value,
         long weight,
-        [NotNullWhen(true)] out Entry? policyToken
+        out Entry? policyToken
     )
     {
         policyToken = null;
-        if (entry is null || _weakKeys || _weakValues || _requiresReadTime)
-        {
+        if (entry is null || _weakKeys || _weakValues)
             return false;
-        }
 
-        TValue retiredValue;
-        TKey residentKey;
-        lock (entry.Sync)
-        {
-            if (
-                !Volatile.Read(ref entry.IsReady)
-                || entry.Retired
-                || entry.PolicyDetached
-                || Volatile.Read(ref entry.PublicationPending)
-                || entry.Flight is not null
-                || entry.ResidentWeight != weight
-                || !entry.TryGetKey(out TKey? liveKey)
-                || !entry.TryGetValue(out TValue? liveValue)
+        long previousWeight = entry.ResidentWeight;
+        bool reweigh = previousWeight != weight;
+        if (
+            _requiresReadTime
+            && (
+                !HasKeyStripes
+                || !_useFixedResidentReads
+                || _hasAutomaticRefresh
+                || reweigh
+                || (!_useFixedWriteSnapshots && !Entry.SupportsAtomicStrongValue)
             )
-            {
+        )
+            return false;
+        if (reweigh && (!HasKeyStripes || !Monitor.TryEnter(_gate)))
+            return false;
+        try
+        {
+            if (reweigh && (entry.IsEvicted || weight > _policy.Maximum))
                 return false;
+
+            TValue retiredValue;
+            lock (entry.Sync)
+            {
+                if (
+                    !Volatile.Read(ref entry.IsReady)
+                    || entry.Retired
+                    || entry.PolicyDetached
+                    || Volatile.Read(ref entry.PublicationPending)
+                    || entry.Flight is not null
+                )
+                    return false;
+
+                retiredValue = entry.ImmutableStrongValue;
+                if (_requiresReadTime)
+                {
+                    long now = GetPublicationTimestamp();
+                    if (
+                        entry.IsEvicted
+                        || entry.PublicationRevision == long.MaxValue
+                        || IsExpired(entry, now)
+                    )
+                        return false;
+
+                    // A fixed renewal only advances deadlines. The wheel
+                    // rechecks them under this key at the old due time.
+                    ((TimedEntry)entry).RenewFixed(value, now, _useFixedWriteSnapshots);
+                }
+                else
+                {
+                    if (reweigh)
+                    {
+                        // Keep a custom clock's failure ahead of the new value.
+                        _ = GetPublicationTimestamp();
+                        entry.PublicationPending = true;
+                    }
+                    ReplaceStrongValueLocked(entry, value);
+                    if (reweigh)
+                        entry.ResidentWeight = weight;
+                }
             }
 
-            residentKey = liveKey!;
-            retiredValue = liveValue!;
-            ReplaceStrongValueLocked(entry, value);
-            policyToken = entry;
+            QueueReplacementNotificationLocked(entry.StrongKey, retiredValue, previousWeight);
+            _onValueRetired?.Invoke(retiredValue);
+            if (reweigh)
+            {
+                PublishPolicyWriteLocked(entry, weight);
+                Volatile.Write(ref entry.PublicationPending, false);
+            }
+            // Weight reconciliation already moves the node. A stable
+            // replacement with no policy write still needs a read offer.
+            if (!reweigh)
+                policyToken = entry;
+            return true;
         }
-
-        QueueReplacementNotificationLocked(residentKey, retiredValue, weight);
-        _onValueRetired?.Invoke(retiredValue);
-        return true;
+        finally
+        {
+            if (reweigh)
+                Monitor.Exit(_gate);
+        }
     }
 
     private void ReplaceStrongValueLocked(Entry entry, TValue value)
@@ -505,6 +549,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
         bool collected
     )
     {
+        RecordRemovalCounter(cause);
         bool hasSynchronousEviction = QueueRemovalNotificationLocked(
             entry,
             cause,
@@ -537,7 +582,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
     private void RetireDetachedEntryLocked(Entry entry)
     {
         RetireExpirationNodeLocked(entry);
-        Volatile.Write(ref entry.Retired, true);
+        entry.MarkRetired();
         if (entry.RefreshFlight is { } refresh)
         {
             Volatile.Write(ref refresh.PublishRevoked, 1);
@@ -562,9 +607,8 @@ internal sealed partial class CacheEngine<TKey, TValue>
     {
         Flight? refreshFlight = entry.RefreshFlight;
         if (
-            !_entries.IsCurrent(entry)
+            refreshFlight is null
             || !Volatile.Read(ref entry.IsReady)
-            || refreshFlight is null
             || !IsCurrentRefreshFlightLocked(entry, refreshFlight)
         )
         {
@@ -618,6 +662,9 @@ internal sealed partial class CacheEngine<TKey, TValue>
             for (var entry = victims; entry is not null; entry = (Entry?)entry.Next)
                 beforeRetirement(entry.StrongKey);
         int retired = 0;
+        long weight = 0;
+        bool weighted = _weigher is not null;
+        var cause = weighted ? RemovalCause.Weight : RemovalCause.Size;
         lock (stripe)
         {
             while (victims is not null)
@@ -625,32 +672,46 @@ internal sealed partial class CacheEngine<TKey, TValue>
                 var entry = victims;
                 victims = (Entry?)entry.Next;
                 entry.Next = null;
-                if (_weigher is not null || _observesRemovals)
-                    RetireVictim(entry);
-                else if (TryRetireVictimLocked(entry))
-                    retired++;
+                if (!TryRetireVictimLocked(entry))
+                    continue;
+                retired++;
+                if (weighted)
+                    weight = SaturatingAdd(weight, entry.ResidentWeight);
+                if (_observesRemovals)
+                    QueueRemovalNotificationLocked(entry, cause, eviction: true, out _);
+                if (_spareCapacity != 0)
+                    entry.ReturnToStripe(stripe, _spareCapacity);
             }
         }
         if (retired != 0)
-            RecordVictims(retired);
+        {
+            RecordCounter(
+                weighted ? CacheCounterKind.WeightRemovals : CacheCounterKind.SizeRemovals,
+                retired
+            );
+            if (weighted)
+                RecordCounter(CacheCounterKind.EvictedWeight, weight);
+        }
     }
 
-    // Under entry ownership revoke the current mapping and any refresh. A
-    // caller may have removed or replaced this victim since its selection.
+    // Selection has already unlinked the policy node. Exchange the exact
+    // mapping once and revoke refresh under entry ownership. From then on
+    // its strong key, value and weight are stable for notification capture.
     private bool TryRetireVictimLocked(Entry entry)
     {
         lock (entry.Sync)
         {
-            _testHooks?.BeforeEntryMutationCommit?.Invoke(entry.Sync);
-            return TryRetireMappingLocked(entry);
+            if (_testHooks?.BeforeEntryMutationCommit is { } beforeCommit)
+            {
+                if (!_entries.IsCurrent(entry))
+                    return false;
+                beforeCommit(entry.Sync);
+            }
+            if (!TryRetireMappingLocked(entry))
+                return false;
+            Volatile.Write(ref entry.PolicyDetached, false);
+            return true;
         }
-    }
-
-    private void RecordVictims(int count)
-    {
-        RecordCounter(CacheCounterKind.SizeRemovals, count);
-        RecordCounter(CacheCounterKind.Evictions, count);
-        RecordCounter(CacheCounterKind.EvictedWeight, count);
     }
 
     private void RetireVictim(Entry entry)
@@ -676,8 +737,8 @@ internal sealed partial class CacheEngine<TKey, TValue>
                 return;
             RemoveCurrentEntryLocked(entry, cause);
         }
-        RecordCounter(CacheCounterKind.Evictions);
-        RecordCounter(CacheCounterKind.EvictedWeight, entry.ResidentWeight);
+        if (_weigher is not null)
+            RecordCounter(CacheCounterKind.EvictedWeight, entry.ResidentWeight);
     }
 
     private static bool IsEvictionCause(RemovalCause cause) =>

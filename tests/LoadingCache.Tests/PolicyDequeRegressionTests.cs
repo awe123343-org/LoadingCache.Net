@@ -6,6 +6,84 @@ namespace LoadingCache.Tests;
 public sealed class PolicyDequeRegressionTests
 {
     [Test]
+    [Arguments(7, 5)]
+    [Arguments(128, 512)]
+    public void WeightedAdmissionMatchesFullReplayAcrossMultipleVictims(int maximum, int limit)
+    {
+        var expected = new WindowTinyLfuPolicy<int>(maximum, seed: 919, maximumCount: limit);
+        var actual = new WindowTinyLfuPolicy<int>(maximum, seed: 919, maximumCount: limit);
+        var random = new Random(414);
+        var reference = new List<PolicyNode<int>>();
+        var direct = new List<PolicyNode<int>>();
+        var live = new List<(PolicyNode<int> Left, PolicyNode<int> Right)>();
+        int comparisons = 0;
+        int fallbacks = 0;
+        for (int i = 0; i < 8192; i++)
+        {
+            reference.Clear();
+            direct.Clear();
+            int weight = random.Next(0, 6);
+            if (live.Count > 0 && i % 3 == 0)
+            {
+                var (left, right) = live[random.Next(live.Count)];
+                expected.RecordAccess(left);
+                actual.RecordAccess(right);
+                reference.AddRange(expected.UpdateWeightDeferred(left, weight));
+                direct.AddRange(actual.UpdateWeightDeferred(right, weight));
+            }
+            else
+            {
+                uint hash = (uint)random.Next(67);
+                var left = new PolicyNode<int>.Standalone(i, weight, hash);
+                var right = new PolicyNode<int>.Standalone(i, weight, hash);
+                live.Add((left, right));
+                reference.AddRange(expected.AddDeferred(left));
+                direct.AddRange(actual.AddDeferred(right));
+            }
+
+            expected.EvictEntries(reference);
+            if (actual.TryFinishWeightedAdmission(out var victim))
+            {
+                if (victim is not null)
+                {
+                    comparisons++;
+                    direct.Add(victim);
+                }
+            }
+            else
+            {
+                fallbacks++;
+                actual.EvictEntries(direct);
+            }
+            reference.AddRange(expected.Maintain());
+            direct.AddRange(actual.Maintain());
+            if (
+                !reference.Select(n => n.Value).SequenceEqual(direct.Select(n => n.Value))
+                || expected.WeightedSize != actual.WeightedSize
+                || expected.WindowMaximum != actual.WindowMaximum
+                || expected.SketchSampleCount != actual.SketchSampleCount
+            )
+                throw new InvalidOperationException($"Weighted admission diverged at step {i}.");
+            live.RemoveAll(static pair => !pair.Left.IsAlive);
+            if ((i & 127) == 127)
+            {
+                actual.AssertInvariants();
+                actual
+                    .Snapshot(true, limit)
+                    .Select(n => (n.Value, n.Weight, n.Queue, n.IsCandidate))
+                    .Should()
+                    .Equal(
+                        expected
+                            .Snapshot(true, limit)
+                            .Select(n => (n.Value, n.Weight, n.Queue, n.IsCandidate))
+                    );
+            }
+        }
+        comparisons.Should().BePositive();
+        fallbacks.Should().BePositive();
+    }
+
+    [Test]
     [Arguments(1)]
     [Arguments(2)]
     [Arguments(3)]
@@ -77,13 +155,21 @@ public sealed class PolicyDequeRegressionTests
     }
 
     [Test]
-    [Arguments(3)]
-    [Arguments(97)]
-    [Arguments(1024)]
-    public void SingleAdmissionPreservesExactVictimsThroughAdaptiveEpochs(int capacity)
+    [MatrixDataSource]
+    public void SingleAdmissionPreservesExactVictimsThroughAdaptiveEpochs(
+        [Matrix(3, 97, 1024)] int capacity,
+        [Matrix(false, true)] bool queuedReads
+    )
     {
         int direct = 0;
-        var expected = new WindowTinyLfuPolicy<int>(capacity, seed: 707, maximumCount: capacity);
+        // The reference must run the same size-based controller. Its
+        // list-returning eviction goes through the general candidate walk.
+        var expected = new WindowTinyLfuPolicy<int>(
+            capacity,
+            seed: 707,
+            maximumCount: capacity,
+            unitWeight: true
+        );
         var actual = new WindowTinyLfuPolicy<int>(
             capacity,
             seed: 707,
@@ -110,18 +196,26 @@ public sealed class PolicyDequeRegressionTests
             uint hash = (uint)(i % 97);
             expectedVictims.Clear();
             actualVictims.Clear();
-            expected.AddDeferred(new PolicyNode<int>.Standalone(i, 1, hash));
-            expected.EvictEntries(expectedVictims);
+            var reference = new PolicyNode<int>.Standalone(i, 1, hash);
+            int hits = queuedReads ? i & 15 : 0;
+            expected.AddDeferred(reference);
+            for (int j = 0; j < hits; j++)
+                expected.RecordAccess(reference);
+            expectedVictims.AddRange(expected.EvictEntries());
             expectedVictims.AddRange(expected.Maintain());
             var entry = new PolicyNode<int>.Standalone(i, 1, hash);
             if (actual.CanAdmitOne)
             {
                 direct++;
-                actualVictims.Add(actual.AdmitOne(entry));
+                actualVictims.Add(actual.AdmitOne(entry, hits));
+                if (actual.MaintenanceDue)
+                    actualVictims.AddRange(actual.Maintain());
             }
             else
             {
                 actual.AddDeferred(entry);
+                if (hits != 0)
+                    actual.RecordAccess(entry, hits);
                 actual.EvictEntries(actualVictims);
                 actualVictims.AddRange(actual.Maintain());
             }
@@ -133,6 +227,8 @@ public sealed class PolicyDequeRegressionTests
                 )
                 || expected.WindowMaximum != actual.WindowMaximum
                 || expected.MissesInSample != actual.MissesInSample
+                || expected.SketchSampleCount != actual.SketchSampleCount
+                || expected.Frequency(hash) != actual.Frequency(hash)
                 || expected.Adjustment != actual.Adjustment
             )
                 throw new InvalidOperationException($"Admission diverged at key {i}.");
@@ -156,7 +252,12 @@ public sealed class PolicyDequeRegressionTests
     [Arguments(1024, 256)]
     public void SizeOnlyBatchesMatchTheGeneralAdmissionOrder(int capacity, int batchSize)
     {
-        var general = new WindowTinyLfuPolicy<int>(capacity, seed: 1337, maximumCount: capacity);
+        var general = new WindowTinyLfuPolicy<int>(
+            capacity,
+            seed: 1337,
+            maximumCount: capacity,
+            unitWeight: true
+        );
         var sized = new WindowTinyLfuPolicy<int>(
             capacity,
             seed: 1337,
@@ -227,7 +328,8 @@ public sealed class PolicyDequeRegressionTests
         {
             generalVictims.Clear();
             sizeVictims.Clear();
-            general.EvictEntries(generalVictims);
+            // Only the destination overload has the size-only shortcut.
+            generalVictims.AddRange(general.EvictEntries());
             sized.EvictEntries(sizeVictims);
             sizeVictims.Select(n => n.Value).Should().Equal(generalVictims.Select(n => n.Value));
             if (sizeVictims.Count != 0)
@@ -236,20 +338,29 @@ public sealed class PolicyDequeRegressionTests
     }
 
     [Test]
-    [Arguments(2, false)]
-    [Arguments(31, true)]
-    [Arguments(513, true)]
-    public void SizeOnlyIndexesPreserveFullPolicyVictimsAndRecency(int initial, bool lazy)
+    [Arguments(2, false, true)]
+    [Arguments(31, true, true)]
+    [Arguments(513, true, true)]
+    [Arguments(1024, false, false)]
+    public void SizeOnlyIndexesPreserveFullPolicyVictimsAndRecency(
+        int initial,
+        bool lazy,
+        bool adaptive
+    )
     {
+        // At a large limit compare weighted and size-only indexes with
+        // fixed geometry, independently of their different sample periods.
         WindowTinyLfuPolicy<int> general = new(
             initial,
             seed: 47,
+            adaptive: adaptive,
             maximumCount: initial,
             lazySketch: lazy
         );
         WindowTinyLfuPolicy<int> sized = new(
             initial,
             seed: 47,
+            adaptive: adaptive,
             maximumCount: initial,
             lazySketch: lazy,
             unitWeight: true
@@ -619,6 +730,43 @@ public sealed class PolicyDequeRegressionTests
         policy.Snapshot(hottest: false, limit: 4).Should().Equal(nodes[1], nodes[2], nodes[3]);
         AssertRetired(nodes[0]);
         AssertRepresentation(policy);
+    }
+
+    [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public void ADelayedReadCannotRecordAnAccessAfterReuse(bool trackingHits)
+    {
+        using WindowTinyLfuEnginePolicy policy = new(
+            maximum: 5,
+            maximumResidentCount: 5,
+            static _ => { },
+            requestMaintenance: static () => false,
+            beforeMaintenance: null,
+            beforeMaintenanceSignalClear: null,
+            readStripeCount: 1,
+            readStripeCapacity: 8
+        );
+        var token = new PolicyEntry(1) { Generation = 2 };
+        if (trackingHits)
+            token.BeginObserving();
+        int before = token.Observed;
+        policy.OnAccess(token, 1);
+        token.Observed.Should().Be(before);
+        token.Generation.Should().Be(2);
+        policy.ReadBufferForTesting.HasPublished.Should().BeFalse();
+
+        policy.OnAccess(token, 2);
+        if (trackingHits)
+        {
+            PolicyEntry.Hits(token.Observed).Should().Be(1);
+            token.Generation.Should().Be(2);
+        }
+        else
+        {
+            policy.ReadBufferForTesting.HasPublished.Should().BeTrue();
+            token.Generation.Should().Be(0);
+        }
     }
 
     [Test]

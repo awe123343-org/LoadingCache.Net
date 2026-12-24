@@ -3,8 +3,7 @@
 This diagnostic runs one public-API workload per process. It emits JSON
 with the cache and driver SHA-256 hashes, runtime, architecture, GC mode,
 parameters and every sample. Use the same Release driver for compatible
-revisions. For 67ae5c7, [build a second copy](#reproduce-a-reference-comparison)
-with the same workload and the earlier public API.
+revisions. Use `--reference-driver` for a matching workload built against an incompatible API.
 
 ```sh
 dotnet build tools/LoadingCache.ScalingProbe -c Release -f net10.0
@@ -48,15 +47,16 @@ and all warmup samples in a new JSONL file. It does not modify either build.
 ```sh
 set -eu
 root=$(mktemp -d)
-bash docs/benchmarks/redesign-20261219/reference.sh "$root/reference" Scaling
-old="$root/reference/tools/LoadingCache.ScalingProbe/bin/Release/net10.0/LoadingCache.ScalingProbe.dll"
+mkdir "$root/reference"
+git archive v0.6.0 | tar -x -C "$root/reference"
+dotnet build "$root/reference/src/LoadingCache" -c Release
 dotnet build tools/LoadingCache.ScalingProbe -c Release -f net10.0
 base="$root/reference/src/LoadingCache/bin/Release/net8.0/LoadingCache.dll"
 now=tools/LoadingCache.ScalingProbe/bin/Release/net10.0/LoadingCache.dll
 runner=tools/LoadingCache.ScalingProbe/compare.py
-uv run --no-project python "$runner" --reference-driver "$old" --output "$root/ordinary.jsonl" "$base" "$now" get 4096 7 5 300
-uv run --no-project python "$runner" --reference-driver "$old" --output "$root/observed.jsonl" "$base" "$now" observed 131072 7 5 320
-uv run --no-project python "$runner" --reference-driver "$old" --output "$root/nested.jsonl" "$base" "$now" nested 32768 3 5 4 warm on
+uv run --no-project python "$runner" --output "$root/ordinary.jsonl" "$base" "$now" get 4096 7 5 300
+uv run --no-project python "$runner" --output "$root/observed.jsonl" "$base" "$now" observed 131072 7 5 320
+uv run --no-project python "$runner" --output "$root/nested.jsonl" "$base" "$now" nested 32768 3 5 4 warm on
 ```
 
 Use `--pairs 1` and `nested 512 1 2 1 warm on` for a quick wiring check.
@@ -66,8 +66,8 @@ and reports key survival, so it runs directly through the probe.
 
 ## Capacity pressure and misses
 
-`stream-get|stream-put capacity warmups runs workers additions [readsPerAddition]` visits
-preallocated, distinct reference keys. Each sample starts with a new
+`stream-get|stream-put capacity warmups runs workers additions [readsPerAddition [ttl|tti|weight|eviction|shared]]` visits
+preallocated, distinct reference keys. By default each sample starts with a new
 size-bounded cache and twice its capacity in seed insertions, followed by
 cleanup and an exact occupancy check. Workers start together and receive
 disjoint contiguous ranges. Each timed key triggers exactly one synchronous
@@ -85,6 +85,24 @@ Use bits starting at bit 20 to select a distance in the largest power of
 two up to 32 that fits the worker's history, including the current key.
 The JVM uses the identical sequence with `getIfPresent`. A lookup miss
 never runs the loader.
+
+The optional final argument enables one feature in both LoadingCache and Caffeine.
+`ttl` and `tti` set a one-hour lifetime on the production clock so churn exercises
+timer maintenance without expiring the working set. `weight` assigns weight two
+to every mapping with a budget of twice the capacity and checks the final weight.
+The LoadingCache count limit is twice the capacity and cannot bind first.
+`eviction` checks one synchronous atomic counter increment for every eviction,
+including the seed insertions. Guava accepts only the original streams.
+
+`shared` directs lookups to the same hot set for every worker. Supply
+at least one read and a power-of-two capacity of at least eight. Fill to
+capacity once and touch the first eighth of the seed keys twice, draining
+every 16 accesses and at the end. A larger batch can lose observations
+in Caffeine's read buffer before timing. Both runtimes check every seed hit.
+The timed sequence uses the same state update as above. The index is
+`(state >> 8) & (hotCount - 1)` with an unsigned shift. A miss leaves
+the key absent. This makes any loss of the hot set visible in the hit
+fraction. Seed accesses are excluded from counters reported for the run.
 
 Every statistics-enabled sample compares the observed requests with cache
 counters, requires one eviction per addition after cleanup and checks

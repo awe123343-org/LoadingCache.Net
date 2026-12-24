@@ -70,7 +70,7 @@ internal sealed partial class CacheEngine<TKey, TValue> : IDisposable
 
     // Logical call chains may outlive the engine. The opaque token
     // identifies this cache without retaining it or its key comparer.
-    internal object LoadChainIdentity { get; } = new();
+    internal LoadChainContext<TKey> LoadChain { get; }
     private readonly WeakReference<CacheEngine<TKey, TValue>> _observationOwner;
 
     private long _nextEpoch;
@@ -103,6 +103,7 @@ internal sealed partial class CacheEngine<TKey, TValue> : IDisposable
         Comparer = _weakKeys
             ? ReferenceIdentityComparer<TKey>.Instance
             : options.Comparer ?? EqualityComparer<TKey>.Default;
+        LoadChain = new LoadChainContext<TKey>(Comparer);
         _observationOwner = new WeakReference<CacheEngine<TKey, TValue>>(this);
 
         if (_weakKeys && typeof(TKey).IsValueType)
@@ -235,17 +236,6 @@ internal sealed partial class CacheEngine<TKey, TValue> : IDisposable
             !_requiresReadTime
             && options is { WeakKeys: false, WeakValues: false, OnValueRetired: null }
             && Entry.SupportsAtomicStrongValue;
-        _useConcurrentResidentWrites =
-            !options.SupportsBulkLoading
-            && !_requiresReadTime
-            && options
-                is {
-                    WeakKeys: false,
-                    WeakValues: false,
-                    OnValueRetired: null,
-                    RemovalListener: null,
-                    EvictionListener: null,
-                };
         _useFixedResidentReads =
             (
                 _hasAutomaticRefresh
@@ -314,22 +304,41 @@ internal sealed partial class CacheEngine<TKey, TValue> : IDisposable
             bufferCapacity >= 4 * StripeCount
             && System.Numerics.BitOperations.IsPow2(bufferCapacity);
         int stripes = independent ? StripeCount : 1;
+        int maximum = options.MaximumSize ?? options.MaximumResidentCount!.Value;
         _stripeCapacity = independent
-            ? (
-                options.MaintenanceWriteBufferCapacity
-                ?? ConcurrentWriteCapacity(
-                    options.MaximumSize ?? options.MaximumResidentCount!.Value
-                )
-            ) / stripes
+            ? (options.MaintenanceWriteBufferCapacity ?? ConcurrentWriteCapacity(maximum)) / stripes
             : 0;
         _singleLoadLimit = independent
             ? Math.Min(_maxConcurrentLoads, _bulkPendingKeyLimit)
             : int.MaxValue;
         _stripes = new KeyStripe[stripes];
+        // An eviction listener observes the value at retirement. A
+        // replacement itself is visible only to a removal listener.
+        _useConcurrentResidentWrites =
+            !options.SupportsBulkLoading
+            && !_requiresReadTime
+            && (independent || options.EvictionListener is null)
+            && options
+                is {
+                    WeakKeys: false,
+                    WeakValues: false,
+                    OnValueRetired: null,
+                    RemovalListener: null,
+                };
+        // Workstation collects the surviving window frequently during churn.
+        // Server GC amortizes allocation across heaps and measured faster with
+        // fresh identities. Keep the process's own collector and settings.
+        if (independent && _useAtomicResidentReads && Atomic<TKey>.Supported)
+        {
+            // The journal floor covers concurrent publishers even on a tiny
+            // cache. Spare storage needs no floor. Budget at most N/8 in all.
+            int budget = System.Runtime.GCSettings.IsServerGC ? 0 : maximum / (8 * stripes);
+            _spareCapacity = Math.Min(_stripeCapacity, _testHooks?.SpareCapacity ?? budget);
+        }
         int cursor = options.TestHooks?.InitialWriteCursor ?? 0;
         for (int i = 0; i < stripes; i++)
             _stripes[i] = new KeyStripe(cursor);
-        _entries = new EntryStore(_weakKeys, Comparer, _stripes);
+        _entries = new EntryStore(_weakKeys, Comparer, _stripes, _spareCapacity != 0);
         _policy = new WindowTinyLfuEnginePolicy(
             options.MaximumWeight ?? options.MaximumSize!.Value,
             options.MaximumResidentCount ?? options.MaximumSize,
@@ -565,6 +574,10 @@ internal sealed partial class CacheEngine<TKey, TValue> : IDisposable
             int executing = 0;
             foreach (Entry entry in _entries.Snapshot())
             {
+                if (entry.Generation < 0 || entry.Retired)
+                    throw new InvalidOperationException(
+                        "A retired entry remained in the directory."
+                    );
                 if (entry.Epoch != _epoch)
                 {
                     throw new InvalidOperationException(
@@ -622,6 +635,22 @@ internal sealed partial class CacheEngine<TKey, TValue> : IDisposable
 
             foreach (var stripe in _stripes)
             {
+                int spares = 0;
+                for (var spare = stripe.Spare; spare is not null; spare = (Entry?)spare.Next)
+                {
+                    if (
+                        ++spares > _spareCapacity
+                        || spare.Epoch != _epoch
+                        || !ReferenceEquals(ForHash(spare.Hash), stripe)
+                        || !spare.IsEmptySpare
+                    )
+                        throw new InvalidOperationException("Invalid spare entry.");
+                }
+                if (spares != stripe.SpareCount)
+                    throw new InvalidOperationException(
+                        "Spare count differs from the stripe list."
+                    );
+
                 int index = 0;
                 foreach (Flight flight in stripe.Active)
                 {

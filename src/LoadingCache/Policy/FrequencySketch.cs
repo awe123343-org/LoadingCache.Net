@@ -1,4 +1,5 @@
 using System.Numerics;
+using System.Runtime.CompilerServices;
 
 namespace LoadingCache.Policy;
 
@@ -14,19 +15,26 @@ internal sealed class FrequencySketch
     private const ulong ResetMask = 0x7777777777777777UL;
     private const ulong OneMask = 0x1111111111111111UL;
     private const int CounterMask = 0xF;
-    private const int MinimumTableLength = 8;
+    private const int WordsPerBlock = 8;
     private const int MaximumTableLength = 1 << 20;
 
+    // Keep the four word pairs together. One indexed block lookup
+    // establishes the bounds of all four constant lane offsets.
+    [InlineArray(WordsPerBlock)]
+    private struct Block
+    {
+        private ulong _first;
+    }
+
     private readonly uint _seed;
-    private ulong[]? _table;
-    private int _blockMask;
+    private Block[]? _table;
 
     internal FrequencySketch(uint seed)
     {
         _seed = seed;
     }
 
-    internal int Capacity => _table?.Length ?? 0;
+    internal int Capacity => (_table?.Length ?? 0) * WordsPerBlock;
 
     internal bool IsInitialized => Volatile.Read(ref _table) is not null;
 
@@ -44,15 +52,14 @@ internal sealed class FrequencySketch
                 : Math.Max(10L, estimatedEntries * 10L);
         int tableLength = TableLengthFor(estimatedEntries);
 
-        if (_table is not null && _table.Length >= tableLength)
+        if (Capacity >= tableLength)
         {
             SampleSize = sampleSize;
             SampleCount = Math.Min(SampleCount, Math.Max(0, SampleSize - 1));
             return;
         }
 
-        ulong[] table = new ulong[tableLength];
-        _blockMask = (tableLength >> 3) - 1;
+        Block[] table = new Block[tableLength / WordsPerBlock];
         SampleSize = sampleSize;
         SampleCount = 0;
         Volatile.Write(ref _table, table);
@@ -63,9 +70,10 @@ internal sealed class FrequencySketch
         SampleCount = 0;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal int Frequency(uint hash)
     {
-        ulong[]? table = _table;
+        Block[]? table = _table;
         if (table is null)
         {
             return 0;
@@ -73,26 +81,25 @@ internal sealed class FrequencySketch
 
         uint blockHash = Spread(hash ^ _seed);
         uint counterHash = Rehash(blockHash);
-        int block = checked((int)(blockHash & (uint)_blockMask)) << 3;
+        ref Block block = ref table[blockHash & (uint)(table.Length - 1)];
         // Each of four byte lanes picks one word from an adjacent
         // pair and a four-bit counter within it, all in a single block.
-        int a = Math.Min(
-            ReadAt(table, block, counterHash),
-            ReadAt(table, block + 2, counterHash >> 8)
-        );
+        int a = Math.Min(ReadAt(ref block, 0, counterHash), ReadAt(ref block, 2, counterHash >> 8));
         int b = Math.Min(
-            ReadAt(table, block + 4, counterHash >> 16),
-            ReadAt(table, block + 6, counterHash >> 24)
+            ReadAt(ref block, 4, counterHash >> 16),
+            ReadAt(ref block, 6, counterHash >> 24)
         );
         return Math.Min(a, b);
     }
 
-    private static int ReadAt(ulong[] table, int pair, uint lane) =>
-        (int)((table[pair + (int)(lane & 1)] >> (int)((lane << 1) & 60)) & CounterMask);
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static int ReadAt(ref Block block, int pair, uint lane) =>
+        (int)((block[pair + (int)(lane & 1)] >> (int)((lane << 1) & 60)) & CounterMask);
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal void Increment(uint hash)
     {
-        ulong[]? table = _table;
+        Block[]? table = _table;
         if (table is null)
         {
             return;
@@ -100,14 +107,14 @@ internal sealed class FrequencySketch
 
         uint blockHash = Spread(hash ^ _seed);
         uint counterHash = Rehash(blockHash);
-        int block = checked((int)(blockHash & (uint)_blockMask)) << 3;
+        ref Block block = ref table[blockHash & (uint)(table.Length - 1)];
 
         // Update every lane even when one of its neighbours is saturated.
         bool incremented =
-            IncrementAt(table, block, counterHash)
-            | IncrementAt(table, block + 2, counterHash >> 8)
-            | IncrementAt(table, block + 4, counterHash >> 16)
-            | IncrementAt(table, block + 6, counterHash >> 24);
+            IncrementAt(ref block, 0, counterHash)
+            | IncrementAt(ref block, 2, counterHash >> 8)
+            | IncrementAt(ref block, 4, counterHash >> 16)
+            | IncrementAt(ref block, 6, counterHash >> 24);
 
         if (incremented && ++SampleCount >= SampleSize)
         {
@@ -118,9 +125,10 @@ internal sealed class FrequencySketch
     // A replay performs one recency move but counts every hit. Each lane
     // saturates independently, so the largest delta is exactly the number
     // of increments that changed at least one counter.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal void IncrementMany(uint hash, int hits)
     {
-        ulong[]? table = _table;
+        Block[]? table = _table;
         if (table is null)
             return;
         if (SampleCount + hits >= SampleSize)
@@ -133,31 +141,32 @@ internal sealed class FrequencySketch
 
         uint blockHash = Spread(hash ^ _seed);
         uint counterHash = Rehash(blockHash);
-        int block = checked((int)(blockHash & (uint)_blockMask)) << 3;
+        ref Block block = ref table[blockHash & (uint)(table.Length - 1)];
         int a = Math.Max(
-            IncreaseAt(table, block, counterHash, hits),
-            IncreaseAt(table, block + 2, counterHash >> 8, hits)
+            IncreaseAt(ref block, 0, counterHash, hits),
+            IncreaseAt(ref block, 2, counterHash >> 8, hits)
         );
         int b = Math.Max(
-            IncreaseAt(table, block + 4, counterHash >> 16, hits),
-            IncreaseAt(table, block + 6, counterHash >> 24, hits)
+            IncreaseAt(ref block, 4, counterHash >> 16, hits),
+            IncreaseAt(ref block, 6, counterHash >> 24, hits)
         );
         SampleCount += Math.Max(a, b);
     }
 
-    private static int IncreaseAt(ulong[] table, int pair, uint lane, int hits)
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static int IncreaseAt(ref Block block, int pair, uint lane, int hits)
     {
         int slot = pair + (int)(lane & 1);
         int offset = (int)((lane << 1) & 60);
-        int current = (int)((table[slot] >> offset) & CounterMask);
+        int current = (int)((block[slot] >> offset) & CounterMask);
         int delta = Math.Min(hits, CounterMask - current);
-        table[slot] += (ulong)delta << offset;
+        block[slot] += (ulong)delta << offset;
         return delta;
     }
 
     private void Reset()
     {
-        ulong[]? table = _table;
+        Block[]? table = _table;
         if (table is null)
         {
             return;
@@ -166,9 +175,13 @@ internal sealed class FrequencySketch
         long oddCounters = 0;
         for (int i = 0; i < table.Length; i++)
         {
-            ulong value = table[i];
-            oddCounters += BitOperations.PopCount(value & OneMask);
-            table[i] = (value >> 1) & ResetMask;
+            ref Block block = ref table[i];
+            for (int j = 0; j < WordsPerBlock; j++)
+            {
+                ulong value = block[j];
+                oddCounters += BitOperations.PopCount(value & OneMask);
+                block[j] = (value >> 1) & ResetMask;
+            }
         }
 
         SampleCount = Math.Max(0, (SampleCount - (oddCounters >> 2)) >> 1);
@@ -176,13 +189,13 @@ internal sealed class FrequencySketch
 
     private static int TableLengthFor(long estimatedEntries)
     {
-        if (estimatedEntries <= MinimumTableLength)
+        if (estimatedEntries <= WordsPerBlock)
         {
-            return MinimumTableLength;
+            return WordsPerBlock;
         }
 
         long target = Math.Min(estimatedEntries, MaximumTableLength);
-        int length = MinimumTableLength;
+        int length = WordsPerBlock;
         while (length < target)
         {
             length <<= 1;
@@ -191,17 +204,18 @@ internal sealed class FrequencySketch
         return length;
     }
 
-    private static bool IncrementAt(ulong[] table, int pair, uint lane)
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool IncrementAt(ref Block block, int pair, uint lane)
     {
         int slot = pair + (int)(lane & 1);
         int offset = (int)((lane << 1) & 60);
         ulong mask = (ulong)CounterMask << offset;
-        if ((table[slot] & mask) == mask)
+        if ((block[slot] & mask) == mask)
         {
             return false;
         }
 
-        table[slot] += 1UL << offset;
+        block[slot] += 1UL << offset;
         return true;
     }
 

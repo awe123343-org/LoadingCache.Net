@@ -1,0 +1,146 @@
+--- a/src/LoadingCache/CacheEngine.cs
++++ b/src/LoadingCache/CacheEngine.cs
+@@ -525,6 +525,7 @@
+
+         _maintenanceCoordinator.Dispose();
+         _policy.Dispose();
++        PrintStats();
+         _memoryPressureController?.Dispose();
+         StopExpirationTimer();
+         DisposeDiagnostics();
+--- a/src/LoadingCache/EngineMutations.cs
++++ b/src/LoadingCache/EngineMutations.cs
+@@ -212,12 +212,30 @@
+                 return new(this, index, stripe.Tail);
+             if (stripe.Full < long.MaxValue)
+                 stripe.Full++;
++            long stamp = Stopwatch.GetTimestamp();
+             Monitor.Exit(stripe);
+             _testHooks?.OnWriteStripeFull?.Invoke();
+             lock (_gate)
+             {
+-                if (_disposed == 0 && !stripe.HasRoom(required))
+-                    DrainChanges();
++                long owner=Stopwatch.GetTimestamp();
++                _fullWaits++;
++                _waitTicks+=owner-stamp;
++                int at=Array.BinarySearch(_history,0,_seq,stamp);
++                if (at<0) at=~at;
++                if (at<_seq)
++                {
++                    _passed++;
++                    if (at+1<_seq) _multiple++;
++                    if(!stripe.HasRoom(required)) _noRoomAfter++;
++                    _later+=owner-_history[at];
++                }
++                if (_disposed == 0 && !stripe.HasRoom(required)) {
++                    _stillFull++;
++                    _stillWaitTicks+=owner-stamp;
++                    DrainChanges(1);
++                } else {
++                    _roomTicks+=owner-Math.Clamp(_capturedAt,stamp,owner);
++                }
+             }
+             Monitor.Enter(stripe);
+         }
+@@ -291,7 +309,7 @@
+             {
+                 _assisting = true;
+                 if (_disposed == 0)
+-                    DrainChanges();
++                    DrainChanges(0);
+             }
+             finally
+             {
+@@ -318,15 +336,39 @@
+     // Capture at most one batch per stripe, even under unending writes.
+     // Changes for a key stay ordered. Admission is global and can pick
+     // a victim from any stripe. No capacity is partitioned by hash.
+-    private void DrainChanges()
+-    {
++    private readonly long[] _history=new long[65536];
++    private int _seq;
++    private long _later, _multiple, _passed, _noRoomAfter;
++    private long _fullWaits, _waitTicks, _roomTicks, _stillFull, _stillWaitTicks, _capturedAt;
++    private readonly long[,] _durations=new long[5,8];
++    private long _extraTicks, _extraCalls, _extraWork;
++    private void PrintStats()
++    {
++        Console.Error.WriteLine($"Wake,{_seq},{_later},{_multiple},{_passed},{_noRoomAfter}");
++        Console.Error.WriteLine($"Pressure,{Stopwatch.Frequency},{_fullWaits},{_stillFull},{_waitTicks},{_stillWaitTicks},{_roomTicks},{_extraCalls},{_extraWork},{_extraTicks}");
++        for(int i=0;i<5;i++)
++            Console.Error.WriteLine($"Batch,{i},{_durations[i,0]},{_durations[i,1]},{_durations[i,2]},{_durations[i,3]},{_durations[i,4]},{_durations[i,5]},{_durations[i,6]},{_durations[i,7]}");
++    }
++    private void DrainChanges(int source = 4)
++    {
++        _durations[source,0]++;
++        long t0=Stopwatch.GetTimestamp();
+         Debug.Assert(Monitor.IsEntered(_gate));
+         bool work = false;
+         foreach (var stripe in _stripes)
+             work |= stripe.Capture();
+         if (!work)
+             return;
++        long t1=Stopwatch.GetTimestamp();
++        _capturedAt=t1;
++        _history[_seq++]=t1;
++        int amount=0;
++        foreach(var stripe in _stripes) amount+=unchecked(stripe.Cut-stripe.Head);
++        long t2=Stopwatch.GetTimestamp();
+         _policy.BeginChanges();
++        long t3=Stopwatch.GetTimestamp();
++        long t4=t3;
++        long t5=t3;
+         // Producers keep updating their stripe while this batch replays.
+         // Touch it once to release the batch and once to retire victims.
+         _batchVictims = true;
+@@ -335,7 +377,9 @@
+             AdvanceExpirationForChangesLocked();
+             foreach (var stripe in _stripes)
+                 Replay(stripe);
++            t4=Stopwatch.GetTimestamp();
+             _policy.FinishChanges();
++            t5=Stopwatch.GetTimestamp();
+         }
+         finally
+         {
+@@ -344,6 +388,14 @@
+                 if (stripe.Victims is not null)
+                     RetireVictims(stripe);
+         }
++        long t6=Stopwatch.GetTimestamp();
++        _durations[source,1]++;
++        _durations[source,2]+=amount;
++        _durations[source,3]+=t1-t0;
++        _durations[source,4]+=t3-t2;
++        _durations[source,5]+=t4-t3;
++        _durations[source,6]+=t5-t4;
++        _durations[source,7]+=t6-t5;
+     }
+
+     private void Replay(KeyStripe stripe)
+--- a/src/LoadingCache/EngineWriteMaintenance.cs
++++ b/src/LoadingCache/EngineWriteMaintenance.cs
+@@ -172,9 +172,12 @@
+         lock (_gate)
+         {
+             if (HasKeyStripes && _disposed == 0)
+-                DrainChanges();
++                DrainChanges(2);
++            long t=System.Diagnostics.Stopwatch.GetTimestamp();
+             defer = _disposed == 0 && _policy.ShouldPaceReadsLocked();
+             moreWork = !defer && _disposed == 0 && _policy.CleanUp();
++            _extraTicks+=System.Diagnostics.Stopwatch.GetTimestamp()-t;
++            _extraCalls++; if(moreWork) _extraWork++;
+         }
+
+         if (defer)
+@@ -319,7 +322,7 @@
+                         Interlocked.CompareExchange(ref _state, Idle, Armed) == Armed
+                         && cache._disposed == 0
+                     )
+-                        cache.DrainChanges();
++                        cache.DrainChanges(3);
+                 }
+                 return;
+             }

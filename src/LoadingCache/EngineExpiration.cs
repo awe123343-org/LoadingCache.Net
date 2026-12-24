@@ -170,7 +170,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
                         var timed = (TimedEntry)entry;
                         timed.VariableTimestamp = now;
                         timed.VariableDuration = duration;
-                        timed.VariableRevision++;
+                        timed.DeadlineVersion++;
                         if (duration <= TimeSpan.Zero)
                         {
                             RemoveExpiredEntryLocked(entry);
@@ -227,22 +227,59 @@ internal sealed partial class CacheEngine<TKey, TValue>
         for (int attempt = 0; ; ++attempt)
         {
             CheckExpiryAttempt(attempt);
-            MutationSnapshot snapshot = CaptureMutationSnapshot(key);
+            MutationSnapshot snapshot = CaptureMutationSnapshot(key, requireMissingHistory: false);
             TimeSpan duration =
                 snapshot.State == DictionaryTransformState.Present
                     ? ComputeUpdateDuration(key, value, snapshot.Duration)
                     : ComputeCreateDuration(key, value);
-            if (
-                TryApplyMutation(
-                    key,
-                    snapshot,
-                    CacheMutation.Set(value),
-                    weight,
-                    duration,
-                    requireMissingHistory: false
-                )
-            )
+            if (TryApplyMutation(key, snapshot, CacheMutation.Set(value), weight, duration))
                 return;
+        }
+    }
+
+    // The transform still owns the validated key and entry. Keep the
+    // existing schedule on extension: the old deadline rechecks the
+    // current publication. A selected victim needs a new identity.
+    private bool TryRenewVariableEntryLocked(
+        Entry entry,
+        TKey key,
+        TValue value,
+        long weight,
+        TimeSpan duration
+    )
+    {
+        if (
+            !HasKeyStripes
+            || _hasAutomaticRefresh
+            || entry.Flight is not null
+            || entry.PolicyDetached
+            || entry.PublicationPending
+            || entry.ResidentWeight != weight
+            || !Monitor.TryEnter(_gate)
+        )
+            return false;
+
+        try
+        {
+            if (entry.IsEvicted)
+                return false;
+
+            MarkDictionaryTransformMutation(key, entry.Hash);
+            TValue old = entry.ImmutableStrongValue;
+            long now = GetPublicationTimestamp();
+            bool reschedule =
+                duration == TimeSpan.MaxValue
+                || duration < GetRemainingDuration(entry, now, ExpirationKind.Variable);
+            entry.SharedTask = null;
+            entry.SetPublication(value, weak: false, weight, now, duration);
+            QueueReplacementNotificationLocked(entry.StrongKey, old, weight);
+            if (reschedule)
+                RescheduleEntryLocked(entry);
+            return true;
+        }
+        finally
+        {
+            Monitor.Exit(_gate);
         }
     }
 
@@ -917,9 +954,10 @@ internal sealed partial class CacheEngine<TKey, TValue>
 
     // Advances access time for a validated lock-free hit. A writer changes access time only
     // after replacing the publication with a full fence, so retry only while it is unchanged.
-    private static void TouchPublished(
+    private void TouchPublished(
         TimedEntry timed,
         FixedWritePublication? publication,
+        long revision,
         long observed,
         long now
     )
@@ -927,10 +965,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
         while (unchecked(now - observed) > 0)
         {
             long current = Interlocked.CompareExchange(ref timed.AccessTimestamp, now, observed);
-            if (
-                current == observed
-                || !ReferenceEquals(publication, Volatile.Read(ref timed.PublishedWrite))
-            )
+            if (current == observed || !IsCurrentFixedWrite(timed, publication, revision))
             {
                 return;
             }

@@ -162,7 +162,7 @@ also weaken the global size, weight and eviction order for a partial gain.
 Garbage collection explains more. Workstation collection took about 40% of
 that workload. Server collection, without any code change, brought it to 33 ns.
 Every survivor must be marked and moved while the policy owner and all writers
-are stopped. See the [measurements](../benchmarks/parity-20261221/README.md#garbage-collection).
+are stopped. See the [measurements](https://github.com/awe123343-org/LoadingCache.Net/blob/v0.6.0/docs/benchmarks/parity-20261221/README.md#garbage-collection).
 
 ## Consequences
 
@@ -172,4 +172,4 @@ in batches. One writer that only inserts, on a custom clock, is about 25% slower
 than on the shared writer it used before. Policy work follows a system-clock timer, independent of an
 injected `TimeProvider`. See [resource bounds](../resource-model.md),
 [tests](../../tests/LoadingCache.Tests/StripedPolicyStateTests.cs) and
-[measurements](../benchmarks/parity-20261221/README.md).
+[measurements](https://github.com/awe123343-org/LoadingCache.Net/blob/v0.6.0/docs/benchmarks/parity-20261221/README.md).

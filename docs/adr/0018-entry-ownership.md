@@ -8,7 +8,7 @@ loads. The following describes the original 0.5 decision and its evidence.
 
 ## Why change the boundary?
 
-In the [intermediate measurements](../benchmarks/scaling-20261219/README.md)
+In the [intermediate measurements](https://github.com/awe123343-org/LoadingCache.Net/blob/v0.6.0/docs/benchmarks/scaling-20261219/README.md)
 one capacity-churn cycle took 225 ns against 75 ns in Caffeine. A synchronous
 miss took 416 ns against 209 ns. The size-only cache retained 353 managed
 bytes per integer entry. A resident hit performed none of the installation,

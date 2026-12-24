@@ -2,17 +2,8 @@
 
 The four cache personalities share one engine and policy implementation. This document defines observable behaviour; [release readiness](release-readiness.md) records verification separately. A successful load need not still be resident when its waiter receives the result. Mapping visibility, flight ownership, maintenance and statistics are not one globally linearizable transaction.
 
-## Migration from published 0.1.0 packages
-
-The old non-generic factory and options are gone. Since 0.5 use a typed
-capacity factory, resolve the resulting cache through its interface and
-rebuild consumers. The [migration guide](migration-0.5.md) also covers
-the changes since 0.2, including task publication and batch invalidation.
-
-```csharp
-await using var cache = CacheBuilder.Create<string, string>(1_000)
-    .BuildAsyncLoading(static (key, _) => Task.FromResult(key));
-```
+For source changes when upgrading from 0.2 or earlier, see the
+[migration guide](migration-0.5.md).
 
 ## Inputs and failures
 
@@ -50,7 +41,7 @@ A synchronous loader exception, null task, null result, fault or loader cancella
 
 Operations that overlap invalidation may return an already acquired old value or flight result. An operation beginning after invalidation returns must not read/join that retired slot. All deferred removal, expiry, eviction and failure handling checks the exact entry/epoch and, where values can change in-place, the publication revision.
 
-Stable resident replacement may reuse an entry/node only with the built-in policy, strong references, no expiry or automatic refresh, no flight and unchanged weight. Every replacement still advances publication/variable revisions and creates a new task view on demand, even for the same object reference. The original resident key remains the representative for comparer-equal keys. Without bulk capability, listeners or owned values, a revalidated entry-only commit is permitted; other combinations use engine coordination. This does not weaken conditional mutation, notification or capacity semantics.
+An eligible live strong mapping can keep its entry and policy position across replacement. Each replacement advances its publication revision, resets any applicable deadlines and creates a new task view on demand, even for the same object reference. A stable replacement keeps the original resident key for comparer-equal keys. A changed weight requires policy reconciliation. An in-place renewal requires an unchanged weight, no automatic refresh or outstanding flight, and a validated deadline. An expired version cannot be renewed by that path. Previously returned tasks and removal notifications keep their original values. See [replacement and rollback](concurrency.md#replacement-conditional-mutation-and-rollback).
 
 Synchronous `Put` defers task creation. A `TryGetTask` reader can reuse a completed task for the current publication directly on the strong atomic path. A reader that needs to create the task first validates the version under entry ownership. A later replacement preserves previously returned tasks. Untimed resident replacement leaves unused timestamps alone.
 
@@ -101,7 +92,7 @@ using var cache = CacheBuilder.Create<string, string>(1_000)
     .Build();
 ```
 
-It is off by default and requires `TimeProvider.System`; every Build variant rejects a custom provider. The cached time is monotonic and never ahead of precise time, so a hit can detect expiration late, with **no maximum delay guarantee**. The ticker requests a one-millisecond sleep between updates, but scheduling, GC and system suspension can freeze it arbitrarily long. In the [macOS measurements](benchmarks/coarse-ttl-20261001/README.md), typical observed lag was about 0.63 ms (median), with p99 about 1.25 ms. Sleep cadence depends on the platform; these observations and nominal timer-granularity estimates are not upper bounds. Windows/Linux lag was not measured.
+It is off by default and requires `TimeProvider.System`; every Build variant rejects a custom provider. The cached time is monotonic and never ahead of precise time, so a hit can detect expiration late, with **no maximum delay guarantee**. The ticker requests a one-millisecond sleep between updates, but scheduling, GC and system suspension can freeze it arbitrarily long. In the [macOS measurements](https://github.com/awe123343-org/LoadingCache.Net/blob/v0.6.0/docs/benchmarks/coarse-ttl-20261001/README.md), typical observed lag was about 0.63 ms (median), with p99 about 1.25 ms. Sleep cadence depends on the platform; these observations and nominal timer-granularity estimates are not upper bounds. Windows/Linux lag was not measured.
 
 The option has no effect on TTI or TTL+TTI, variable expiry, weak/owned values, automatic-refresh configurations or task lookups. Their current precise-clock behaviour, including bounded TTI access coalescing, remains unchanged. Writes and refresh publication timestamps, load timeout, explicit cleanup, quiet/policy views and the expiration scheduler always use precise time. A quiet lookup can therefore miss while a coarse value lookup still hits; physical cleanup or removal wins over the cached timestamp. The option neither revives removed entries nor changes publication/epoch checks. See [ADR-0017](adr/0017-coarse-ttl-checks.md).
 
@@ -158,9 +149,10 @@ report that their comparison or snapshot no longer holds.
 
 ## Independent mutations and eviction
 
-On a strong, unowned size cache with default scheduling and clock, no
-time policy, load timeout, listeners or bulk loader, distinct key stripes
-can publish concurrently from the first write. Equal keys still share the
+Strong, unowned caches with default maintenance, no prompt expiration
+scheduler and no bulk loader can publish on distinct key stripes from
+the first write. This includes weight, expiry, refresh, listeners, load
+timeouts and custom clocks. Equal keys still share the
 same installation and publication boundary. Colliding keys, growth, a
 full write journal or victim selection can delay an operation. A configured
 bulk loader uses the coordinated path even for requests of one key.
@@ -195,7 +187,7 @@ Weak keys require reference types and use identity, not value equality. Stored h
 
 A resident value version generates at most one removal event. Causes distinguish explicit removal, replacement, expiry, size, weight, collection, clear and memory pressure. Eviction listeners receive automatic causes (expiry, collection, size, weight, memory pressure), not explicit/replaced/cleared events. They run reliably outside all cache locks, on the thread whose maintenance pass evicted the entry and before that operation returns. It need not be the operation that inserted the new entry. That thread's `ExecutionContext` flows to the listener, so waiting for a load that it runs under raises the recursion error instead of deadlocking. A listener of an asynchronous cache must not block on a task from `TryGetTask` for the key whose load is running it: that task completes after the listener returns. `GetAsync` is safe there. Slow callbacks delay it; shutdown does not wait for another operation's slow callback. Caffeine chooses the thread the same way but runs the callback under its eviction lock.
 
-Removal listeners use bounded asynchronous capture and dispatch. They may drop events under pressure, on scheduler rejection or during shutdown. Neither listener owns value disposal. Read `NotificationStatistics` after disposal to inspect shutdown drops. This snapshot does not reopen admission or wait for callbacks.
+Removal listeners run asynchronously. Full queues, rejected schedules and shutdown can drop events. `NotificationStatistics` samples the inbox, delivery batch and active handler together. `Enqueued` counts accepted events, including those later dropped on rejection or shutdown. A full inbox drops the new event before admission. `Queued` excludes the callback reported by `HandlerRunning`. The snapshot is available after disposal and never waits for a callback to finish. Neither listener owns value disposal.
 
 Statistics default off. Enabled counters are bounded, striped and saturating; gauges reflect real ownership. Pre-cancelled/invalid/disposed calls do not count. Fresh `Get`/`TryGet` count hits; absent/pending/expired reads count misses. One hundred callers sharing a new flight can produce 100 misses, one load and 99 coalesced waiters. Caller cancellation is not loader cancellation. Successful invalidated work remains a load success. Clear does not reset lifetime counters.
 

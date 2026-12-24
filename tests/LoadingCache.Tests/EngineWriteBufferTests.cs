@@ -119,16 +119,24 @@ public sealed class EngineWriteBufferTests
         engine.GetStatistics().ClearedRemovals.Should().Be(304);
     }
 
+    public enum SampleBoundary
+    {
+        None,
+        Turnover,
+        NextMiss,
+    }
+
     [Test]
-    [Arguments(3, false, false, 3)]
-    [Arguments(256, false, false, 256)]
-    [Arguments(300, false, false, 256)]
-    [Arguments(3, true, false, 0)]
-    [Arguments(3, false, true, 3)]
+    [Arguments(3, false, SampleBoundary.None, 3)]
+    [Arguments(256, false, SampleBoundary.None, 256)]
+    [Arguments(300, false, SampleBoundary.None, 256)]
+    [Arguments(3, true, SampleBoundary.None, 0)]
+    [Arguments(3, false, SampleBoundary.Turnover, 3)]
+    [Arguments(3, false, SampleBoundary.NextMiss, 3)]
     public void IsolatedAdmissionReplaysOnlyAnAvailableBoundedReadBatch(
         int reads,
         bool explicitDrain,
-        bool atSampleBoundary,
+        SampleBoundary boundary,
         int expectedReplays
     )
     {
@@ -158,8 +166,21 @@ public sealed class EngineWriteBufferTests
         policy.OnPublish(recent, 1);
         policy.CleanUp();
         observations.Should().Equal(0);
-        // Leave exactly this batch and the next miss in the sample.
-        int priorReads = atSampleBoundary ? 10 * capacity - (capacity + 1) - reads - 1 : 0;
+        // The fill already supplied enough misses for turnover. Either
+        // finish its hit quota during replay, or settle it first and leave
+        // exactly this batch and the next miss in a read-heavy sample.
+        int window = checked((int)policy.WindowMaximum);
+        int priorReads = 0;
+        if (boundary == SampleBoundary.NextMiss)
+        {
+            for (int i = 0; i < window; i++)
+                policy.OnAccess(recent);
+            policy.CleanUp();
+            policy.WindowMaximum.Should().BeGreaterThan(window);
+            priorReads = 10 * capacity - reads - 1;
+        }
+        else if (boundary == SampleBoundary.Turnover)
+            priorReads = window - reads;
         for (int remaining = priorReads; remaining > 0; remaining -= 256)
         {
             for (int i = 0; i < Math.Min(256, remaining); i++)
@@ -173,9 +194,10 @@ public sealed class EngineWriteBufferTests
 
         policy.OnPublish(new PolicyEntry(capacity + 1), 1);
         var snapshot = policy.GetReadBufferStatistics();
-        snapshot.Dequeued.Should().Be(priorReads + expectedReplays);
+        int primingReads = boundary == SampleBoundary.NextMiss ? window : 0;
+        snapshot.Dequeued.Should().Be(primingReads + priorReads + expectedReplays);
         snapshot.Queued.Should().Be(reads - expectedReplays);
-        bool deferred = explicitDrain || reads >= 256 || atSampleBoundary;
+        bool deferred = explicitDrain || reads >= 256 || boundary != SampleBoundary.None;
         policy.HasPendingWrites.Should().Be(deferred);
         observations.Count.Should().Be(deferred ? 1 : 2);
 

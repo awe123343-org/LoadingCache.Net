@@ -6,16 +6,17 @@
 [![pre-commit: prek](https://img.shields.io/badge/pre--commit-prek-white?logo=precommit&logoColor=FAB040&labelColor=white)](https://github.com/j178/prek)
 
 A typed, in-process cache for **.NET 8+** with adaptive Window TinyLFU eviction,
-single-flight loading, expiration and refresh. The core uses only the BCL.
+single-flight loading, expiration and refresh. The core uses only the BCL. LoadingCache is an independent .NET implementation inspired by Caffeine.
 
 One managed package targets `net8.0` and can be used by .NET 8, .NET 10 and .NET 11
 applications. DI integration is an optional separate package.
 
-**0.6.0 · Experimental.** The API matches 0.5. A few timing
-contracts changed. [Read the changelog](https://github.com/awe123343-org/LoadingCache.Net/blob/v0.6.0/CHANGELOG.md) before upgrading. From 0.2 or
-earlier, [migrate your code](https://github.com/awe123343-org/LoadingCache.Net/blob/v0.6.0/docs/migration-0.5.md) and rebuild consumers.
-The full 1.0 release gates remain open. LoadingCache is an independent
-.NET implementation inspired by Caffeine.
+**0.7.0 · Experimental.** The public API matches 0.6.0. This version
+reduces allocation under capacity pressure and fixes a race in asynchronous
+removal statistics. See the [changelog](https://github.com/awe123343-org/LoadingCache.Net/blob/v0.7.0/CHANGELOG.md)
+for behaviour changes. When upgrading from 0.2 or earlier, follow the
+[migration guide](https://github.com/awe123343-org/LoadingCache.Net/blob/v0.7.0/docs/migration-0.5.md)
+and rebuild your application.
 
 [Quick start](#quick-start) · [Features](#features) ·
 [Benchmarks](docs/benchmark-methodology.md) ·
@@ -23,14 +24,14 @@ The full 1.0 release gates remain open. LoadingCache is an independent
 
 ## Quick start
 
-Install the [core package](https://www.nuget.org/packages/LoadingCache.Net/0.6.0).
+Install the [core package](https://www.nuget.org/packages/LoadingCache.Net/0.7.0).
 
 ```sh
-dotnet add package LoadingCache.Net --version 0.6.0
+dotnet add package LoadingCache.Net --version 0.7.0
 ```
 
-For [DI integration](https://github.com/awe123343-org/LoadingCache.Net/blob/v0.6.0/docs/dependency-injection.md),
-install [LoadingCache.Net.Extensions.DependencyInjection](https://www.nuget.org/packages/LoadingCache.Net.Extensions.DependencyInjection/0.6.0)
+For [DI integration](https://github.com/awe123343-org/LoadingCache.Net/blob/v0.7.0/docs/dependency-injection.md),
+install [LoadingCache.Net.Extensions.DependencyInjection](https://www.nuget.org/packages/LoadingCache.Net.Extensions.DependencyInjection/0.7.0)
 at the same version.
 
 ```csharp
@@ -112,8 +113,7 @@ combinations and verification gaps.
   cache-owned resource bound; resident capacity is not a process memory limit.
 - **Callbacks have different delivery contracts.** Eviction listeners run
   synchronously outside cache locks, on the thread that performs the eviction,
-  and can delay its operation. Removal
-  listeners use a bounded asynchronous queue and can drop notifications under
+  and can delay its operation. Removal listeners use a bounded asynchronous queue and can drop notifications under
   pressure or shutdown. Neither is a value-disposal protocol.
 - **Values belong to their callers too.** Regular caches do not dispose cached
   values. Use the separate manual `OwnedCache` API and caller leases when the
@@ -133,16 +133,15 @@ eviction is a separate policy, not an OOM guarantee. See
 
 ## Benchmarks and release status
 
-Caches with strong references update independent keys concurrently, with
-expiry, refresh, weights and listeners included. Bulk loaders, weak
-references, owned values and prompt expiration still share one writer. One policy decides
-which entries to evict across all keys.
-See [the design and its limits](docs/adr/0020-latest-state-policy.md),
-[0.6 measurements](docs/benchmarks/parity-20261221/README.md), including
-where Caffeine is still faster, and [benchmark methodology](docs/benchmark-methodology.md) for comparisons
-with Caffeine, Guava and MemoryCache.
-[Release status](docs/release-readiness.md) tracks validation coverage, known
-limitations and the remaining 1.0 requirements.
+One adaptive policy selects victims across the cache. Most configurations
+update independent keys concurrently. Bulk loaders, weak references,
+owned values and prompt expiration still share a writer.
+
+The [0.7 measurements](docs/benchmarks/foundation-0.7/candidate.md)
+compare churn, expiry and concurrent loads with 0.6.0 and Caffeine.
+The [paired tests](docs/benchmarks/foundation-0.7/self.md) also show the
+cost on resident reads and .NET 8. See [release status](docs/release-readiness.md)
+for platform coverage and open 1.0 requirements.
 
 ## Development
 

@@ -159,10 +159,29 @@ internal sealed partial class CacheEngine<TKey, TValue>
 
     // Capture an exact input for callbacks. The user code runs after both
     // locks are released. A pending load is distinct from an absent key.
-    private MutationSnapshot CaptureMutationSnapshot(TKey key)
+    private MutationSnapshot CaptureMutationSnapshot(TKey key, bool requireMissingHistory = true)
     {
         ThrowIfDisposed();
         uint hash = _entries.Hash(key);
+        if (!requireMissingHistory)
+        {
+            // A create duration depends on the proposed value. A directory
+            // miss is enough to start its callback. Commit still checks the
+            // epoch and absence under key ownership, including a racing load.
+            long epoch = Volatile.Read(ref _epoch);
+            if (!_entries.TryGetValue(key, hash, out _))
+                return new(
+                    DictionaryTransformState.Missing,
+                    null,
+                    epoch,
+                    0,
+                    0,
+                    hash,
+                    null,
+                    default,
+                    TimeSpan.MaxValue
+                );
+        }
         using (EnterKey(hash, 1))
         {
             ThrowIfDisposedLocked();
@@ -215,7 +234,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
                 entry?.PublicationRevision ?? 0,
                 entry?.DeadlineRevision ?? 0,
                 hash,
-                state == DictionaryTransformState.Missing
+                requireMissingHistory && state == DictionaryTransformState.Missing
                     ? ForHash(hash).MissingObservation ??= new object()
                     : null,
                 value,
@@ -228,11 +247,11 @@ internal sealed partial class CacheEngine<TKey, TValue>
         in MutationSnapshot snapshot,
         CacheMutation<TValue> mutation,
         long weight,
-        TimeSpan duration,
-        bool requireMissingHistory = true
+        TimeSpan duration
     )
     {
         bool scheduleExpiration = false;
+        Entry? renewed = null;
         uint hash = snapshot.Hash;
         using (EnterKey(hash, 2))
         {
@@ -246,11 +265,8 @@ internal sealed partial class CacheEngine<TKey, TValue>
                 // A map transform may depend on a missing key staying absent.
                 // A create duration is independent of unrelated key history.
                 if (
-                    requireMissingHistory
-                    && !ReferenceEquals(
-                        ForHash(hash).MissingObservation,
-                        snapshot.MissingObservation
-                    )
+                    snapshot.MissingObservation is { } receipt
+                    && !ReferenceEquals(ForHash(hash).MissingObservation, receipt)
                 )
                     return false;
                 if (_entries.TryGetValue(key, hash, out _))
@@ -286,6 +302,21 @@ internal sealed partial class CacheEngine<TKey, TValue>
                     case CacheMutationKind.Keep:
                         return true;
                     case CacheMutationKind.Set:
+                        if (
+                            snapshot.State == DictionaryTransformState.Present
+                            && _expiry is not null
+                            && TryRenewVariableEntryLocked(
+                                current!,
+                                key,
+                                mutation.Value,
+                                weight,
+                                duration
+                            )
+                        )
+                        {
+                            renewed = current;
+                            break;
+                        }
                         PublishDictionaryEntryLocked(
                             key,
                             hash,
@@ -318,6 +349,8 @@ internal sealed partial class CacheEngine<TKey, TValue>
             }
         }
 
+        if (renewed is not null)
+            _policy.OnAccess(renewed);
         if (scheduleExpiration)
         {
             RequestExpirationTimer();

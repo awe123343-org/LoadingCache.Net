@@ -46,8 +46,6 @@ internal sealed record CacheEngineOptions<TKey, TValue>
     internal IMaintenanceScheduler? MaintenanceScheduler { get; init; }
     internal int MaintenanceMaxPasses { get; init; } = 32;
 
-    // Null selects the production default: a lazily allocated first stripe, up to a bounded
-    // power-of-two table derived from the processor count. Tests can set both values explicitly.
     internal int? MaintenanceReadStripeCount { get; init; }
     internal int? MaintenanceReadStripeCapacity { get; init; }
 
@@ -55,8 +53,6 @@ internal sealed record CacheEngineOptions<TKey, TValue>
     // concurrent batches combined.
     internal int? MaintenanceWriteBufferCapacity { get; init; }
 
-    // M5 diagnostics. Public builder methods map directly to these fields;
-    // the engine keeps callbacks behind a bounded, lock-outside dispatcher.
     internal Action<RemovalNotification<TKey, TValue>>? RemovalListener { get; set; }
     internal Action<RemovalNotification<TKey, TValue>>? EvictionListener { get; set; }
     internal int NotificationCapacity { get; set; } = 1024;

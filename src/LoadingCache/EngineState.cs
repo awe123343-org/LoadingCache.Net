@@ -61,13 +61,14 @@ internal sealed partial class CacheEngine<TKey, TValue>
         Task<TValue>? suppliedTask = null
     ) : Flight(key, epoch)
     {
-        internal Func<TKey, CancellationToken, Task<TValue>>? Factory { get; } = factory;
         internal Task<TValue>? SuppliedTask { get; } = suppliedTask;
+
+        internal virtual Task<TValue> Load(CancellationToken token) => factory!(Key, token);
     }
 
     private class SyncFlight(TKey key, long epoch, Func<TKey, TValue>? factory) : Flight(key, epoch)
     {
-        internal Func<TKey, TValue>? Factory { get; } = factory;
+        internal virtual TValue Load() => factory!(Key);
     }
 
     private sealed class FixedWritePublication(TValue value, long timestamp, bool updating = false)
@@ -78,6 +79,26 @@ internal sealed partial class CacheEngine<TKey, TValue>
         // Installed while a locked writer mutates the entry: value/write time stay valid,
         // but mutable access time may be torn, so access-expiring readers must lock.
         internal readonly bool Updating = updating;
+    }
+
+    // Only untimed strong mappings can start here. A shared flight
+    // gets a permanent entry from the outset. A private caller can still
+    // hand off its identity before a waiter joins.
+    private readonly int _spareCapacity;
+
+    private Entry RentEntry(TKey key, uint hash)
+    {
+        if (_spareCapacity == 0)
+            return CreateEntry(key);
+
+        KeyStripe stripe = ForHash(hash);
+        if (stripe.Spare is not { } entry)
+            return new Entry(key, _epoch) { Generation = 1 };
+
+        stripe.Spare = (Entry?)entry.Next;
+        stripe.SpareCount--;
+        entry.Reuse(key);
+        return entry;
     }
 
     private Entry CreateEntry(TKey key)
@@ -107,7 +128,12 @@ internal sealed partial class CacheEngine<TKey, TValue>
         internal long WriteTimestamp;
         internal long AccessTimestamp;
         internal long VariableTimestamp;
-        internal long VariableRevision;
+
+        // Zero until the ready release and after retirement. A variable
+        // deadline can change independently of the value. A manual fixed
+        // deadline changes only with the value, so its positive version
+        // also identifies the publication. A negative version is updating.
+        internal long DeadlineVersion;
         internal TimeSpan VariableDuration = TimeSpan.MaxValue;
         internal long RefreshFailureTimestamp;
         internal volatile bool HasRefreshFailure;
@@ -123,6 +149,28 @@ internal sealed partial class CacheEngine<TKey, TValue>
             {
                 PublishWriteSnapshot(value, timestamp);
             }
+        }
+
+        internal void RenewFixed(TValue value, long timestamp, bool useSnapshot)
+        {
+            SharedTask = null;
+            if (useSnapshot)
+            {
+                PrepareWriteSnapshotUpdate();
+                SetPublication(value, false, ResidentWeight, timestamp, TimeSpan.MaxValue);
+                PublishWriteSnapshot(value, timestamp);
+                return;
+            }
+
+            // Atomic manual values have no refresh or rollback. Close the
+            // current revision with a full fence before changing any field.
+            // Readers that see a conflict take the entry monitor. The next
+            // positive revision publishes all three fields together.
+            Interlocked.Exchange(ref DeadlineVersion, -1);
+            SetValue(value, weak: false);
+            Volatile.Write(ref WriteTimestamp, timestamp);
+            Volatile.Write(ref AccessTimestamp, timestamp);
+            Volatile.Write(ref DeadlineVersion, ++PublicationRevision);
         }
 
         internal void PrepareWriteSnapshotUpdate()
@@ -156,6 +204,84 @@ internal sealed partial class CacheEngine<TKey, TValue>
         internal override ReferenceValue<TValue>? WeakValue { get; set; }
     }
 
+    // Only CLR primitives and enums use a matching-width integer operation.
+    // Structs containing references are never reinterpreted or recycled.
+    private static class Atomic<T>
+        where T : notnull
+    {
+        internal static bool Supported =>
+            !typeof(T).IsValueType || typeof(T).IsPrimitive || typeof(T).IsEnum;
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal static void Write(ref T location, T value)
+        {
+            if (!typeof(T).IsValueType)
+            {
+                Volatile.Write(ref Unsafe.As<T, object>(ref location), value);
+            }
+            else if (!Supported)
+            {
+                location = value;
+            }
+            else if (Unsafe.SizeOf<T>() == sizeof(int))
+            {
+                Volatile.Write(ref Unsafe.As<T, int>(ref location), Unsafe.As<T, int>(ref value));
+            }
+            else if (Unsafe.SizeOf<T>() == sizeof(long))
+            {
+                Volatile.Write(ref Unsafe.As<T, long>(ref location), Unsafe.As<T, long>(ref value));
+            }
+            else if (Unsafe.SizeOf<T>() == sizeof(short))
+            {
+                Volatile.Write(
+                    ref Unsafe.As<T, short>(ref location),
+                    Unsafe.As<T, short>(ref value)
+                );
+            }
+            else
+            {
+                Volatile.Write(ref Unsafe.As<T, byte>(ref location), Unsafe.As<T, byte>(ref value));
+            }
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal static T Read(ref T location)
+        {
+            if (!typeof(T).IsValueType)
+            {
+                // The slot is a T reference throughout. Only its acquire
+                // load needs the object overload, with no downcast per hit.
+                object? reference = Volatile.Read(ref Unsafe.As<T, object?>(ref location));
+                return Unsafe.As<object?, T>(ref reference);
+            }
+
+            if (!Supported)
+            {
+                throw new InvalidOperationException(
+                    "The value type requires a locked resident read."
+                );
+            }
+            if (Unsafe.SizeOf<T>() == sizeof(int))
+            {
+                int value = Volatile.Read(ref Unsafe.As<T, int>(ref location));
+                return Unsafe.As<int, T>(ref value);
+            }
+
+            if (Unsafe.SizeOf<T>() == sizeof(long))
+            {
+                long value = Volatile.Read(ref Unsafe.As<T, long>(ref location));
+                return Unsafe.As<long, T>(ref value);
+            }
+            if (Unsafe.SizeOf<T>() == sizeof(short))
+            {
+                short value = Volatile.Read(ref Unsafe.As<T, short>(ref location));
+                return Unsafe.As<short, T>(ref value);
+            }
+            byte singleByte = Volatile.Read(ref Unsafe.As<T, byte>(ref location));
+            return Unsafe.As<byte, T>(ref singleByte);
+        }
+    }
+
     private class Entry(TKey? key, long epoch) : PolicyEntry
     {
         private protected TValue _strongValue = default!;
@@ -168,8 +294,63 @@ internal sealed partial class CacheEngine<TKey, TValue>
         // Called once before publishing a ready mapping or a ready flag.
         internal void InitializePolicyHash(uint hash) => Hash = hash;
 
-        private readonly TKey? _strongKey = key;
-        internal TKey StrongKey => _strongKey!;
+        private TKey _strongKey = key!;
+        internal TKey StrongKey => _strongKey;
+
+        internal TKey ReadKey(int generation) =>
+            generation == 0 ? _strongKey : Atomic<TKey>.Read(ref _strongKey);
+
+        // Both owners have removed the victim. Only its publishing write
+        // could name an unretained entry, and replay has consumed that write.
+        // Outstanding recent slots keep their negative observation until replay.
+        internal void ReturnToStripe(KeyStripe stripe, int limit)
+        {
+            int generation = Generation;
+            if (
+                generation <= 0
+                || generation >= MaxGeneration
+                || stripe.SpareCount >= limit
+                || PublicationPending
+                || Observed < 0
+                || !TryReserveNextGeneration(generation)
+            )
+                return;
+
+            // The CAS invalidates snapshots before either payload is cleared.
+            // No user references may survive in a spare, even for a quiet cache.
+            System.Diagnostics.Debug.Assert(
+                Retired && IsEvicted && SharedTask is null && _load is null
+            );
+            Atomic<TKey>.Write(ref _strongKey, default!);
+            Atomic<TValue>.Write(ref _strongValue, default!);
+            Next = stripe.Spare;
+            stripe.Spare = this;
+            stripe.SpareCount++;
+        }
+
+        internal bool IsEmptySpare =>
+            Generation < 0
+            && Retired
+            && !IsAlive
+            && IsEvicted
+            && SharedTask is null
+            && _load is null
+            && (typeof(TKey).IsValueType || _strongKey is null)
+            && (typeof(TValue).IsValueType || _strongValue is null);
+
+        internal void Reuse(TKey key)
+        {
+            // Generation stays negative until the new directory link is visible.
+            ResetForReuse();
+            Node = null;
+            Atomic<TKey>.Write(ref _strongKey, key);
+            PublicationRevision = 0;
+            Observed = 0;
+            Retired = false;
+            IsReady = false;
+            RemovalNotified = false;
+        }
+
         private protected virtual ReferenceKey<TKey>? WeakKey => null;
         internal readonly long Epoch = epoch;
 
@@ -183,10 +364,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
         internal bool PublicationPending;
         internal bool RemovalNotified;
 
-        // Only CLR primitives and enums use a matching-width volatile integer operation.
-        // This preserves floating-point bits and never aliases a struct containing a reference.
-        internal static bool SupportsAtomicStrongValue =>
-            !typeof(TValue).IsValueType || typeof(TValue).IsPrimitive || typeof(TValue).IsEnum;
+        internal static bool SupportsAtomicStrongValue => Atomic<TValue>.Supported;
         internal virtual ReferenceValue<TValue>? WeakValue
         {
             get => null;
@@ -200,7 +378,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
         }
 
         // Monotonic identity for a value publication on this entry.  Unlike
-        // VariableRevision it is not advanced by read-side expiry callbacks;
+        // DeadlineVersion it is not advanced by read-side expiry callbacks;
         // claimed terminal rollback uses it to distinguish a newer value or
         // refresh publication from the flight that is being completed.
         internal long PublicationRevision;
@@ -221,6 +399,20 @@ internal sealed partial class CacheEngine<TKey, TValue>
             set => _load = value;
         }
 
+        internal void MarkReady()
+        {
+            Volatile.Write(ref IsReady, true);
+            if (this is TimedEntry timed)
+                Volatile.Write(ref timed.DeadlineVersion, PublicationRevision);
+        }
+
+        internal void MarkRetired()
+        {
+            if (this is TimedEntry timed)
+                Volatile.Write(ref timed.DeadlineVersion, 0);
+            Volatile.Write(ref Retired, true);
+        }
+
         // A task reader that missed the ready write can still acquire
         // the original flight. Observing its release to null instead
         // publishes the complete ready snapshot to that reader.
@@ -228,7 +420,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
 
         internal void PublishReady()
         {
-            Volatile.Write(ref IsReady, true);
+            MarkReady();
             Volatile.Write(ref _load, null);
         }
 
@@ -240,7 +432,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
 
         // Dictionary transforms also compare PublicationRevision, so untimed
         // entries need no separate mutable deadline revision.
-        internal long DeadlineRevision => (this as TimedEntry)?.VariableRevision ?? 0;
+        internal long DeadlineRevision => (this as TimedEntry)?.DeadlineVersion ?? 0;
         internal long DeadlineTimestamp => (this as TimedEntry)?.VariableTimestamp ?? 0;
 
         internal void RecordRefreshFailure(long timestamp)
@@ -252,7 +444,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
             }
         }
 
-        // The immutable directory hash keeps the private monitor header
+        // The hash for this directory membership keeps the private monitor header
         // free of CLR identity hashes. Equality is still reference identity.
         public override int GetHashCode() => (int)Hash;
 
@@ -273,7 +465,9 @@ internal sealed partial class CacheEngine<TKey, TValue>
                 timed.AccessTimestamp = timestamp;
                 timed.VariableTimestamp = timestamp;
                 timed.VariableDuration = duration;
-                timed.VariableRevision++;
+                // An initial publication is still pending until MarkReady.
+                if (IsReady)
+                    timed.DeadlineVersion++;
                 timed.HasRefreshFailure = false;
             }
         }
@@ -309,81 +503,13 @@ internal sealed partial class CacheEngine<TKey, TValue>
                 _strongValue = default!;
             }
             else
-            {
-                if (!typeof(TValue).IsValueType)
-                {
-                    Volatile.Write(ref Unsafe.As<TValue, object>(ref _strongValue), value);
-                }
-                else if (!SupportsAtomicStrongValue)
-                {
-                    _strongValue = value;
-                }
-                else if (Unsafe.SizeOf<TValue>() == sizeof(int))
-                {
-                    Volatile.Write(
-                        ref Unsafe.As<TValue, int>(ref _strongValue),
-                        Unsafe.As<TValue, int>(ref value)
-                    );
-                }
-                else if (Unsafe.SizeOf<TValue>() == sizeof(long))
-                {
-                    Volatile.Write(
-                        ref Unsafe.As<TValue, long>(ref _strongValue),
-                        Unsafe.As<TValue, long>(ref value)
-                    );
-                }
-                else if (Unsafe.SizeOf<TValue>() == sizeof(short))
-                {
-                    Volatile.Write(
-                        ref Unsafe.As<TValue, short>(ref _strongValue),
-                        Unsafe.As<TValue, short>(ref value)
-                    );
-                }
-                else
-                {
-                    Volatile.Write(
-                        ref Unsafe.As<TValue, byte>(ref _strongValue),
-                        Unsafe.As<TValue, byte>(ref value)
-                    );
-                }
-            }
+                Atomic<TValue>.Write(ref _strongValue, value);
         }
 
         internal TValue ImmutableStrongValue => _strongValue;
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        internal TValue ReadStrongValueAtomic()
-        {
-            if (!typeof(TValue).IsValueType)
-            {
-                return (TValue)Volatile.Read(ref Unsafe.As<TValue, object>(ref _strongValue));
-            }
-
-            if (!SupportsAtomicStrongValue)
-            {
-                throw new InvalidOperationException(
-                    "The value type requires a locked resident read."
-                );
-            }
-            if (Unsafe.SizeOf<TValue>() == sizeof(int))
-            {
-                int value = Volatile.Read(ref Unsafe.As<TValue, int>(ref _strongValue));
-                return Unsafe.As<int, TValue>(ref value);
-            }
-
-            if (Unsafe.SizeOf<TValue>() == sizeof(long))
-            {
-                long value = Volatile.Read(ref Unsafe.As<TValue, long>(ref _strongValue));
-                return Unsafe.As<long, TValue>(ref value);
-            }
-            if (Unsafe.SizeOf<TValue>() == sizeof(short))
-            {
-                short value = Volatile.Read(ref Unsafe.As<TValue, short>(ref _strongValue));
-                return Unsafe.As<short, TValue>(ref value);
-            }
-            byte singleByte = Volatile.Read(ref Unsafe.As<TValue, byte>(ref _strongValue));
-            return Unsafe.As<byte, TValue>(ref singleByte);
-        }
+        internal TValue ReadStrongValueAtomic() => Atomic<TValue>.Read(ref _strongValue);
 
         /// <summary>
         /// Returns the stable task view for a strong resident value, creating it only when an

@@ -271,7 +271,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
 
             if (flight is not null)
             {
-                if (LoadChainContext.Contains(this, key))
+                if (LoadChain.Contains(key))
                     throw new LoadingCacheReentrancyException(
                         "A loading delegate attempted to join a flight in its own logical load chain."
                     );
@@ -294,7 +294,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
                             && !evictionScope.HasPending
                         )
                         {
-                            installed = CreateEntry(key);
+                            installed = RentEntry(key, hash);
                             installed.InitializePolicyHash(hash);
                             _entries.Insert(installed);
                             StartPrivateLoadLocked(installed);

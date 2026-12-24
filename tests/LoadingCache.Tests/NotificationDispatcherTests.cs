@@ -31,7 +31,7 @@ public sealed class NotificationDispatcherTests
         scheduler.Pending.Should().Be(1);
         scheduler.RunNext();
         observed.Should().Equal(1, 2, 3);
-        NotificationDispatchStatistics statistics = dispatcher.GetStatistics();
+        CacheNotificationStatistics statistics = dispatcher.GetStatistics();
         statistics.Enqueued.Should().Be(3);
         statistics.Invoked.Should().Be(3);
         statistics.Delivered.Should().Be(3);
@@ -49,7 +49,7 @@ public sealed class NotificationDispatcherTests
         dispatcher.TryEnqueue(1).Should().BeTrue();
         dispatcher.TryEnqueue(2).Should().BeTrue();
         dispatcher.TryEnqueue(3).Should().BeFalse();
-        NotificationDispatchStatistics beforeDrain = dispatcher.GetStatistics();
+        CacheNotificationStatistics beforeDrain = dispatcher.GetStatistics();
         beforeDrain.Queued.Should().Be(2);
         beforeDrain.DroppedFull.Should().Be(1);
         scheduler.RunNext();
@@ -79,7 +79,7 @@ public sealed class NotificationDispatcherTests
         Action action = scheduler.RunNext;
         action.Should().NotThrow();
         observed.Should().Equal(1, 2);
-        NotificationDispatchStatistics statistics = dispatcher.GetStatistics();
+        CacheNotificationStatistics statistics = dispatcher.GetStatistics();
         statistics.Invoked.Should().Be(2);
         statistics.Delivered.Should().Be(1);
         statistics.HandlerFailures.Should().Be(1);
@@ -111,7 +111,7 @@ public sealed class NotificationDispatcherTests
         List<int> observed = [];
         using BoundedNotificationDispatcher<int> dispatcher = new(4, observed.Add, scheduler);
         dispatcher.TryEnqueue(1).Should().BeFalse();
-        NotificationDispatchStatistics rejected = dispatcher.GetStatistics();
+        CacheNotificationStatistics rejected = dispatcher.GetStatistics();
         rejected.ScheduleRejections.Should().Be(1);
         rejected.DroppedSchedule.Should().Be(1);
         rejected.Queued.Should().Be(0);
@@ -145,7 +145,7 @@ public sealed class NotificationDispatcherTests
             dispatcher.TryEnqueue(2).Should().BeTrue();
             Task dispose = Task.Run(dispatcher.Dispose);
             dispose.Wait(TestTimeout).Should().BeTrue();
-            NotificationDispatchStatistics disposed = dispatcher.GetStatistics();
+            CacheNotificationStatistics disposed = dispatcher.GetStatistics();
             disposed.IsDisposed.Should().BeTrue();
             disposed.DroppedShutdown.Should().Be(1);
             dispatcher.TryEnqueue(3).Should().BeFalse();
@@ -241,6 +241,66 @@ public sealed class NotificationDispatcherTests
         firstDrainCompleted.Should().BeTrue();
         observed.Should().Equal(1, 2);
         dispatcher.GetStatistics().Queued.Should().Be(0);
+    }
+
+    [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task SnapshotAndShutdownAccountForBothSidesOfABatch(bool dispose)
+    {
+        ManualNotificationScheduler scheduler = new();
+        var entered = NewCompletionSource<bool>();
+        var release = NewCompletionSource<bool>();
+        List<int> observed = [];
+        using BoundedNotificationDispatcher<int> dispatcher = new(
+            2,
+            value =>
+            {
+                observed.Add(value);
+                if (value != 1)
+                    return;
+                entered.TrySetResult(true);
+                release.Task.WaitAsync(TestTimeout).GetAwaiter().GetResult();
+            },
+            scheduler
+        );
+        dispatcher.TryEnqueue(1).Should().BeTrue();
+        dispatcher.TryEnqueue(2).Should().BeTrue();
+        Task drain = Task.Run(scheduler.RunNext);
+        try
+        {
+            await entered.Task.WaitAsync(TestTimeout);
+            dispatcher.TryEnqueue(3).Should().BeTrue();
+            dispatcher.TryEnqueue(4).Should().BeTrue();
+            dispatcher.TryEnqueue(5).Should().BeFalse();
+            var active = dispatcher.GetStatistics();
+            active.HandlerRunning.Should().BeTrue();
+            active.Enqueued.Should().Be(4);
+            active.Invoked.Should().Be(1);
+            active.Queued.Should().Be(3);
+            active.DroppedFull.Should().Be(1);
+            if (dispose)
+            {
+                dispatcher.Dispose();
+                var stopped = dispatcher.GetStatistics();
+                stopped.HandlerRunning.Should().BeTrue();
+                stopped.Queued.Should().Be(0);
+                stopped.DroppedShutdown.Should().Be(3);
+            }
+        }
+        finally
+        {
+            release.TrySetResult(true);
+            await drain.WaitAsync(TestTimeout);
+        }
+
+        var final = dispatcher.GetStatistics();
+        final.Queued.Should().Be(0);
+        final.HandlerRunning.Should().BeFalse();
+        final.HandlerFailures.Should().Be(0);
+        (final.Delivered + final.Dropped).Should().Be(5);
+        observed.Should().Equal(dispose ? [1] : [1, 2, 3, 4]);
+        scheduler.ScheduleCalls.Should().Be(1);
     }
 
     [Test]

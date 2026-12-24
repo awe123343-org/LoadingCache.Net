@@ -1,6 +1,6 @@
 # V1 stability and endurance profile
 
-Profile `v1-endurance-1`, frozen on 16 September 2026 before formal measurement. The profile defines acceptance; [results](v1-stability-results-20260918.md) separately identify executed source/runtime evidence.
+Profile `v1-endurance-1`, frozen on 16 September 2026 before formal measurement. The profile defines acceptance; [results](benchmarks/foundation-0.7/qualification.md#stability-on-the-notification-build) separately identify executed source/runtime evidence.
 
 ## Workload
 

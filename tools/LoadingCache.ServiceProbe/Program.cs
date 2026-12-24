@@ -133,6 +133,7 @@ app.MapPost("/end", async () =>
             loaderServiceTimeMilliseconds = 0,
             expectedLoads = 0,
             actualLoads = Interlocked.Read(ref loads),
+            requestsBeforeMeasurement = requestsAtStart,
             measuredRequests = Interlocked.Read(ref requestCount) - requestsAtStart,
             cpuSeconds,
             wallSecondsIncludingDrain = Stopwatch.GetElapsedTime(wallStart).TotalSeconds,
@@ -177,10 +178,14 @@ async Task RunClient()
     using var client = new HttpClient(handler);
     client.BaseAddress = new Uri(Read("--url", "http://127.0.0.1:5000"), UriKind.Absolute);
     client.Timeout = Timeout.InfiniteTimeSpan;
-    Phase warmup = await RunPhase(client, warmupSeconds).ConfigureAwait(false);
+    // A bound port does not establish that the first complete HTTP/JSON
+    // exchange can finish before a full arrival window. Validate one request
+    // on this connection pool, then start the entire fixed warmup schedule.
+    Phase readiness = await RunPhase(client, 1).ConfigureAwait(false);
+    Phase warmup = await RunPhase(client, checked(rate * warmupSeconds)).ConfigureAwait(false);
     using (HttpResponseMessage begin = await client.PostAsync("/begin", null).ConfigureAwait(false))
         begin.EnsureSuccessStatusCode();
-    Phase measured = await RunPhase(client, seconds).ConfigureAwait(false);
+    Phase measured = await RunPhase(client, checked(rate * seconds)).ConfigureAwait(false);
     using HttpResponseMessage end = await client.PostAsync("/end", null).ConfigureAwait(false);
     end.EnsureSuccessStatusCode();
     JsonElement server = await end.Content.ReadFromJsonAsync<JsonElement>().ConfigureAwait(false);
@@ -198,6 +203,7 @@ async Task RunClient()
                     timeoutMilliseconds,
                     stopwatchFrequency = Stopwatch.Frequency,
                     model = "fixed open-loop arrival; latency from scheduled arrival through complete response validation; failed outcomes retained",
+                    readiness,
                     warmup,
                     measured,
                     server,
@@ -207,9 +213,8 @@ async Task RunClient()
         .ConfigureAwait(false);
 }
 
-async Task<Phase> RunPhase(HttpClient client, int durationSeconds)
+async Task<Phase> RunPhase(HttpClient client, int offered)
 {
-    int offered = checked(rate * durationSeconds);
     long[] elapsedTicks = new long[offered];
     string[] outcomes = new string[offered];
     Task[] requests = new Task[offered];

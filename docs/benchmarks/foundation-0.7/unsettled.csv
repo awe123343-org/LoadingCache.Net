@@ -1,0 +1,3 @@
+event,cycle,mode,elapsedSeconds,listenerCalls,Queued,IsDisposed,HandlerRunning,Enqueued,Invoked,Delivered,HandlerFailures,DroppedFull,DroppedSchedule,DroppedShutdown,ScheduleRejections,Dropped,rawSha256
+progress,38,3,11540.1378,31968280,0,False,False,31968291,31968291,31968291,0,665991,0,0,0,665991,d8fa90e8c1443743e4454d7368728c1927195228cb1877e9c546faca554333d7
+progress,76,3,22880.2169754,18585086,4,False,False,18585090,18585086,18585086,0,436617,0,0,0,436617,d8fa90e8c1443743e4454d7368728c1927195228cb1877e9c546faca554333d7

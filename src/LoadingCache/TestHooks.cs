@@ -24,6 +24,9 @@ internal sealed class LoadingCacheTestHooks
     internal Action<object>? BeforeVictimRetirement { get; init; }
     internal int InitialWriteCursor { get; init; }
 
+    // Exercise the Workstation GC lifetime protocol under either collector.
+    internal int? SpareCapacity { get; init; }
+
     internal Action? AfterFlightInstalled { get; init; }
 
     internal Action? BeforePublish { get; init; }

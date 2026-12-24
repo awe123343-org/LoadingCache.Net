@@ -126,7 +126,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
                 RecordFlightStarted(flight);
                 load = flight is BulkAsyncFlight bulk
                     ? InvokeAsyncBulk(bulk, loadCancellationToken)
-                    : InvokeAsyncFactory(flight.Factory!, flight.Key, loadCancellationToken);
+                    : InvokeAsyncFactory(flight, loadCancellationToken);
             }
             catch (OperationCanceledException exception)
             {
@@ -154,7 +154,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
             RecordFlightStarted(flight);
             TValue value = flight is BulkSyncFlight bulk
                 ? InvokeSyncBulk(bulk)
-                : InvokeSyncFactory(flight.Factory!, flight.Key);
+                : InvokeSyncFactory(flight);
             if (value is null)
             {
                 throw new InvalidOperationException("The loading delegate returned a null value.");
@@ -172,34 +172,17 @@ internal sealed partial class CacheEngine<TKey, TValue>
         }
     }
 
-    private Task<TValue> InvokeAsyncFactory(
-        Func<TKey, CancellationToken, Task<TValue>> factory,
-        TKey key,
-        CancellationToken cancellationToken
-    )
+    private Task<TValue> InvokeAsyncFactory(AsyncFlight flight, CancellationToken cancellationToken)
     {
-        using var scope = LoadChainContext.Enter(CreateLoadChainNode(key));
-        return factory(key, cancellationToken)
+        using var scope = LoadChain.Enter(flight.Key);
+        return flight.Load(cancellationToken)
             ?? throw new InvalidOperationException("The loading delegate returned a null Task.");
     }
 
-    private TValue InvokeSyncFactory(Func<TKey, TValue> factory, TKey key)
+    private TValue InvokeSyncFactory(SyncFlight flight)
     {
-        using var scope = LoadChainContext.Enter(CreateLoadChainNode(key));
-        return factory(key);
-    }
-
-    private LoadChainContext.SingleNode<TKey> CreateLoadChainNode(TKey key)
-    {
-        var parent = LoadChainContext.Current;
-        if (parent is not null && LoadChainContext.Contains(this, key, parent))
-        {
-            throw new LoadingCacheReentrancyException(
-                "A loading delegate attempted to start an equivalent key in its own logical load chain."
-            );
-        }
-
-        return new LoadChainContext.SingleNode<TKey>(LoadChainIdentity, key, parent);
+        using var scope = LoadChain.Enter(flight.Key);
+        return flight.Load();
     }
 
     private void ScheduleObservation(AsyncFlight flight, Task<TValue> load)

@@ -1,6 +1,8 @@
 # V1 HTTP service admission profile
 
-Frozen design: 2026-09-16. Implementation and execution results are separate: this profile is **Not run** until a source-bound summary is attached. It checks the initial 5% CPU/p99 budget in [v1-performance-gates.md](v1-performance-gates.md); it does not replace miss/burst, retention, endurance, platform, or package gates.
+The design frozen on 16 September 2026 measures the [5% CPU and p99 budget](v1-performance-gates.md)
+for resident lookups. See the [0.7 comparison](benchmarks/foundation-0.7/service.md)
+for the precision limits of the controls.
 
 ## Workload fixed before measurement
 
@@ -25,6 +27,8 @@ The existing ASP.NET Core sample returns a tenant configuration using an async l
 The rate is a modest backend configuration endpoint load, not a saturation claim. The payload models a small configuration document, not arbitrary work. There is no real production trace: this sample is an initial admission workload only. A service doing hundreds of lookups per request needs its own budget. TTL/TTI are active metadata costs here, not expiry correctness or reload stress.
 
 ## Measurement and decision
+
+For the 0.7.0 rerun, establish readiness with one validated `GET /config/0` in each fresh client before starting the fixed warmup. A bound port alone leaves first-use HTTP and JSON work in the offered stream. In the local no-cache diagnostic the first completion took 100–126 ms. At 2,000/s the 257th arrival is due at 128 ms. The readiness request uses the same handler, response validation and 5 s deadline. It is recorded separately and must succeed, with zero loader calls across all phases. The server must see exactly 20,001 requests before measurement (2,001 in smoke). No timed arrival is replaced, deferred or retried. The warmup, measured schedule, concurrency limit, outcome rules and 5% thresholds remain unchanged. Earlier results used a cold client.
 
 One client starts its fixed arrival schedule after `/begin`. Each raw latency is measured from the intended arrival through response-body read and validation; scheduler/HTTP connection queues are included. The driver uses asynchronous 1 ms pacing and dispatches every due arrival, so local timer granularity can create small bursts; these are retained in the latency, never subtracted. The raw outcome arrays include completed/rejected/timeout/failed requests. Success p99 is labelled separately; any incomplete request prevents admission.
 

@@ -22,7 +22,7 @@ internal enum PolicyQueue : byte
     Probation,
     Protected,
 
-    // Terminal. A retired node can never join a queue again.
+    // Terminal for this admission identity.
     Retired,
 }
 
@@ -155,6 +155,27 @@ internal abstract class PolicyNode<T>
 
         if (weight != 1 || _weights is not null)
             Weights.Applied = weight;
+    }
+
+    // Only the engine can reclaim the storage of an unobserved
+    // victim after its generation has closed. Standalone nodes stay retired.
+    private protected void ResetForReuse()
+    {
+        System.Diagnostics.Debug.Assert(
+            Queue == PolicyQueue.Retired
+                && Previous is null
+                && _weights?.Previous is null
+                && _weights?.Next is null
+                && _weights?.Readmitted is null
+        );
+        if (_weights is not null)
+        {
+            _weights.Published = 1;
+            _weights.Applied = 1;
+        }
+        Next = null;
+        Queue = PolicyQueue.None;
+        OwnerId = 0;
     }
 
     internal void Retire()

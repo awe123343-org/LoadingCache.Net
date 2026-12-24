@@ -54,6 +54,8 @@ launcher=benchmarks/jvm/build/install/jvm-benchmarks/bin/jvm-benchmarks
 "$launcher" scaling caffeine stream-get 65536 4 5 10 131072 7
 "$launcher" scaling caffeine-direct stream-get 65536 4 5 10 131072 7
 "$launcher" scaling caffeine stream-put 65536 4 5 10 131072 7
+"$launcher" scaling caffeine stream-put 65536 4 5 10 131072 0 eviction
+"$launcher" scaling caffeine stream-get 65536 4 5 10 131072 7 shared
 ```
 
 The first three numbers are the parent count or trace capacity, warmup
@@ -65,13 +67,13 @@ Use `inclusiveNs` for a complete parent batch. Guava uses one segment here
 so capacity can be fully occupied.
 
 Stream runs take capacity, warmups, runs, worker count and total additions.
-They use the default segmentation for Guava. Each sample fills a fresh cache
+They use the default segmentation for Guava. The original stream fills a fresh cache
 with twice its capacity of keys and checks full occupancy. Each worker then
 visits a disjoint range of new keys exactly once. Use `inclusiveNs / operations`
 for the drained cost. The [matching .NET workload](../../tools/LoadingCache.ScalingProbe/README.md#capacity-pressure-and-misses)
 also checks loader calls, values and occupancy. These are custom probes.
 
-An optional last argument from 0 to 1,024 enables statistics and inserts
+An optional read count from 0 to 1,024 enables statistics and inserts
 that many `getIfPresent` calls after every addition. It uses the same
 per-worker recent-key sequence as the .NET probe. This form checks
 request and eviction counts and appends `evictions` to the CSV. Divide
@@ -79,6 +81,10 @@ by `operations` including lookups. Compute the lookup hit ratio from
 `hits / (hits + misses − backendCalls)` when lookups are present.
 For this form, `caffeine-direct` is an additional inline-executor control.
 Use `caffeine` for the ordinary asynchronous maintenance comparison.
+On Caffeine, the optional mode after the read count selects `ttl`, `tti`,
+`eviction`, `weight` or `shared` as in the .NET stream. The shared mode
+fills to capacity and warms the first eighth of those keys for all workers.
+Both drivers drain every 16 accesses during warmup to fit the read buffers.
 
 Resident runs take the population, warmups, runs, operation and milliseconds
 per window. They use manual caches with statistics off and preboxed keys.
@@ -101,8 +107,8 @@ with fresh measurements. `maintenanceBacklog` remains null for Caffeine because
 it has no equivalent public counter. Write batches include worker coordination
 and cleanup until quiescent, rather than only enqueue time.
 
-See the [read methodology](../../docs/benchmarks/caffeine-read-20260913/methodology.md)
-and [scenario methodology](../../docs/benchmarks/caffeine-comprehensive-20260913/methodology.md).
+See the [read methodology](https://github.com/awe123343-org/LoadingCache.Net/blob/v0.6.0/docs/benchmarks/caffeine-read-20260913/methodology.md)
+and [scenario methodology](https://github.com/awe123343-org/LoadingCache.Net/blob/v0.6.0/docs/benchmarks/caffeine-comprehensive-20260913/methodology.md).
 To update dependencies, edit `gradle/libs.versions.toml`, run
 `./gradlew :jvm-benchmarks:build :jvm-benchmarks:installDist --write-locks`, and review
 the lockfile diff. Formatting uses the existing ktfmt/ktlint hook.

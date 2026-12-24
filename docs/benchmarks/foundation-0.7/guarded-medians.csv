@@ -1,0 +1,7 @@
+family,case,workers,reads,capacity,engine,minNs,medianNs,maxNs,allocB,cpuNs,gcPauseNs,callbacks,residents,evictions,lookupHitPct,traceHitPct
+trace,uniform,1,,65536,previous,234.6518,237.2223,240.227,16.4213,,,,65536.0,,,24.1292
+trace,uniform,1,,65536,guarded,238.0619,240.2338,249.9835,16.3938,,,,65536.0,,,24.1284
+trace,switch,1,,65536,previous,167.7518,174.8867,176.615,21.3828,,,,65536.0,,,35.8853
+trace,switch,1,,65536,guarded,172.2323,174.7722,186.1268,26.2617,,,,65536.0,,,50.717
+trace,promote,1,,65536,previous,98.3689,99.3981,108.0743,13.3586,,,,65536.0,,,68.1929
+trace,promote,1,,65536,guarded,104.9428,106.4502,113.9845,17.1411,,,,65536.0,,,70.4926
