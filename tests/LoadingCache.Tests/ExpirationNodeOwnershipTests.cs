@@ -18,7 +18,8 @@ public sealed class ExpirationNodeOwnershipTests
     )
     {
         var clock = new FakeTimeProvider(DateTimeOffset.UnixEpoch);
-        var engine = CreateEngine(clock, "write");
+        // Only per-entry deadlines are scheduled on the wheel.
+        var engine = CreateEngine(clock, "variable");
         using var cache = new Cache<int, string>(engine);
         cache.Put(1, "old");
         cache.CleanUp();
@@ -106,6 +107,47 @@ public sealed class ExpirationNodeOwnershipTests
             cache.CleanUp();
             cache.EstimatedCount.Should().Be(0);
             engine.AssertInvariants();
+        }
+    }
+
+    [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public void LateFixedScheduleCannotAttachAnOrphanToANewGeneration(bool dispose)
+    {
+        var clock = new FakeTimeProvider();
+        var engine = CreateEngine(clock, "both");
+        using var cache = new Cache<int, string>(engine);
+        cache.Put(1, "old");
+        cache.CleanUp();
+        object gate = ReadField(engine, "_gate")!;
+        object entry;
+        lock (gate)
+        {
+            object entries = ReadField(engine, "_entries")!;
+            entry = ((IEnumerable)Invoke(entries, "Snapshot")!).Cast<object>().Single();
+            Invoke(entries, "TryExchangeExact", entry, null).Should().Be(true);
+        }
+
+        if (dispose)
+            cache.Dispose();
+        else
+        {
+            cache.Clear();
+            cache.Put(1, "new");
+            cache.CleanUp();
+        }
+
+        lock (gate)
+            Invoke(engine, "ScheduleExpirationNodeLocked", entry, 0UL);
+        engine.AssertInvariants();
+        if (!dispose)
+        {
+            cache.Policy.TryGetQuietly(1, out string? value).Should().BeTrue();
+            value.Should().Be("new");
+            clock.Advance(Duration);
+            cache.CleanUp();
+            cache.EstimatedCount.Should().Be(0);
         }
     }
 

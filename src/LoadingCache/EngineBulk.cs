@@ -812,7 +812,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
                 RecordFlightResult(group.Owner, CacheCounterKind.LoadSuccesses);
             }
 
-            RequestExpirationTimer();
+            RequestExpirationTimer(committingFlight: true);
             evictionScope.Dispatch();
             CompleteBulkResults(group, leaderValue);
             CompletePromise(group.Owner, leaderValue);

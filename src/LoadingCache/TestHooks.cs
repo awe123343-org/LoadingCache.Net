@@ -69,8 +69,7 @@ internal sealed class LoadingCacheTestHooks
     // committed before this callback is invoked.
     internal Action? AfterReadExpiryUpdate { get; init; }
 
-    // Internal race-test seam. The timer gate is held and the current arm
-    // revision has been captured, immediately before ITimer.Change.
+    // The timer gate is held immediately before ITimer.Change.
     internal Action? BeforeExpirationTimerArm { get; init; }
 
     // Internal race-test seam. The engine gate and policy gate are held while

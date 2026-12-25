@@ -1,0 +1,83 @@
+# ADR 0023 — Change fixed expiry without rescheduling entries
+
+Experimental 0.8.0 candidate. Narrows [ADR 0003](0003-timer-wheel.md)
+to variable expiry. [Measurements and controls](../benchmarks/churn-0.8/fixed-expiration.md).
+
+## Decision
+
+Store ages in the index and limits in one immutable configuration.
+Changing a fixed limit leaves the order of the timestamps unchanged.
+With both TTL and TTI enabled, the next deadline is the earlier of
+the oldest write plus TTL and the oldest access plus TTI. Each clock
+needs its own minimum. Per-entry expiry still uses the wheel because
+its deadlines can move independently.
+
+The [previous implementation](https://github.com/awe123343-org/LoadingCache.Net/blob/86e62d43d4bf787ff2fa107f723c2d2a2525e4c6/src/LoadingCache/EngineExpiration.cs)
+took all stripes, copied the directory and rebuilt absolute deadlines
+on every change. The [original control](../benchmarks/churn-0.8/server-controls.md#updating-a-global-duration)
+spent almost 7 ms changing TTL with 65,536 live entries and no due work.
+
+Caffeine 3.3.1 [publishes a duration and requests maintenance](https://github.com/ben-manes/caffeine/blob/v3.3.1/caffeine/src/main/java/com/github/benmanes/caffeine/cache/BoundedLocalCache.java#L4601-L4650).
+It [visits the heads of its write and access queues](https://github.com/ben-manes/caffeine/blob/v3.3.1/caffeine/src/main/java/com/github/benmanes/caffeine/cache/BoundedLocalCache.java#L877-L1049)
+and uses the wheel for variable expiry. Adopt the separation. Our
+stripe journals can arrive out of order, policy reads can be dropped,
+and a failed refresh can restore an earlier timestamp. Appending
+arrivals to a FIFO could hide an expired key behind a newer head.
+
+## Publication and removal
+
+The setter replaces one reference with compare/exchange. It retries
+against the winning configuration on a conflict. This preserves concurrent
+changes to the other clocks and pairs the raw read bounds with the exact
+durations. Refresh eligibility shares the write timestamp and needs no
+cleanup index. An edit takes constant work per attempt regardless of
+population. Concurrent setters can retry. No edit takes a key, policy
+or directory lock.
+
+Reads check the recorded ages against the active limits. Fixed TTI
+readers recheck the configuration after sampling time before using
+the fast touch path. A shorter duration can hide a retained entry
+immediately. A longer duration can rescue it while it still belongs
+to the cache. A removal closes the publication under its key and
+entry, then rechecks the limits and any racing touch. An extension
+before that decision can reopen the publication. An extension after
+it cannot expose a value committed to removal. An active refresh can
+still detach and remain joinable. Failure or timeout rechecks the
+original ages before reattaching or retiring it.
+
+## Physical cleanup
+
+Each configured clock has a compact array of entries and raw timestamps.
+A tree tracks lower bounds for groups of 16 slots. Out-of-order insertions
+and rollback lower the affected path immediately. Renewal, read touches
+and removal can leave an earlier bound behind. That can wake maintenance
+early. It cannot postpone checking an older timestamp. Removal fills a
+hole from the last slot and changes at most one other entry's index.
+Timestamp comparisons use signed differences across clock wrap.
+
+The policy owner tests the roots in constant time. Only a due bound
+causes a descent. A pass budgets 128 candidates, including work spent
+repairing stale bounds. The owner verifies the mapping and current
+deadlines under the key and entry before removal. A writer doing
+opportunistic maintenance leaves a busy key for a later pass.
+Explicit cleanup and the optional scheduler can wait for that key.
+Reclaiming thousands of expired entries still takes multiple passes.
+
+Only caches with prompt scheduling copy the two bounds to an alarm.
+An edit can rearm from that copy. Other edits and ordinary writes can
+mark a request pending while another thread submits a timer. The owner
+rechecks pending work before relinquishing the alarm. A committing load
+or refresh must observe timer failure so it can roll back. An overdue
+batch gets a separate timer tick to avoid synchronous cleanup in the
+setter on a custom clock.
+
+## Costs
+
+One small configuration object per changed duration and linear index
+space per configured clock. Growing an array copies slots. Lowering or
+repairing a bound costs at most a tree path. These costs belong to
+publication and maintenance. The common hit performs no index update.
+An indexed heap moved too many entries under capacity churn. Maintaining
+exact minima eagerly also charged writers for deadlines they might
+never reach. See the [resource model](../resource-model.md) and
+[concurrency contract](../concurrency.md) for ownership and limits.

@@ -79,6 +79,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
         ITimer? timer;
         CancellationTokenSource? cancellation;
         bool removeExpired = false;
+        bool reattached = false;
         using SynchronousEvictionScope evictionScope = BeginSynchronousEvictionScope();
 
         using (EnterFlight(flight, 1))
@@ -131,7 +132,10 @@ internal sealed partial class CacheEngine<TKey, TValue>
                     {
                         refreshEntry.RefreshFlight = null;
                         refreshEntry.RecordRefreshFailure(_timeProvider.GetTimestamp());
-                        removeExpired = IsExpired(refreshEntry, _timeProvider.GetTimestamp());
+                        removeExpired = IsExpiredForRemovalLocked(
+                            refreshEntry,
+                            _timeProvider.GetTimestamp()
+                        );
                     }
                 }
 
@@ -141,7 +145,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
                 }
                 else
                 {
-                    ReattachPolicyLocked(refreshEntry);
+                    reattached = ReattachPolicyLocked(refreshEntry);
                 }
             }
             else if (!flight.IsRefresh)
@@ -164,6 +168,8 @@ internal sealed partial class CacheEngine<TKey, TValue>
         }
 
         evictionScope.Dispatch();
+        if (reattached)
+            RearmAfterRefreshFailure();
 
         DisposeFlightTimeoutTimer(timer);
 

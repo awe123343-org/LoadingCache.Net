@@ -20,14 +20,8 @@ internal sealed partial class CacheEngine<TKey, TValue> : IDisposable
     private readonly Action<TValue>? _onValueRetired;
     private readonly int _maxConcurrentLoads;
     private readonly bool _supportsBulkLoading;
-    private long _expireAfterWriteTicks;
-    private long _expireAfterAccessTicks;
-
-    // Raw timestamp deltas below these bounds are certainly fresh; -1 means disabled.
-    private long _writeFreshBound;
-    private long _expireAfterAccessFreshBound;
+    private Durations _durations;
     private readonly long _accessTouchToleranceCap;
-    private long _refreshAfterWriteTicks;
     private readonly long _loadTimeoutTicks;
     private readonly long _refreshFailureBackoffTicks;
     private readonly IExpiry<TKey, TValue>? _expiry;
@@ -44,20 +38,21 @@ internal sealed partial class CacheEngine<TKey, TValue> : IDisposable
     // Every write of these configurations is due for maintenance at once.
     private readonly bool _assistImmediateWrites;
     private readonly bool _recordStatistics;
-    private readonly bool _enableExpirationScheduler;
     private readonly ITimer? _expirationTimer;
     private readonly MemoryPressureController<TKey, TValue>? _memoryPressureController;
     private readonly object _expirationTimerGate = new();
+    private readonly FixedExpirationQueue? _writeOrder;
+    private readonly FixedExpirationQueue? _accessOrder;
+    private readonly bool _hasExpiration;
     private TimerWheel<Entry>? _expirationWheel;
-    private long _expirationOriginTimestamp;
+    private readonly long _expirationOriginTimestamp;
     private ulong _expirationNow;
 
     // The clock sample behind _expirationNow. One policy pass uses it throughout.
     private long _expirationTimestamp;
-    private bool _expirationClockInitialized;
     private int _expirationTimerRunning;
     private int _expirationTimerRearmRequested;
-    private long _expirationArmRevision;
+    private readonly FixedAlarm? _fixedAlarm;
     private const int ExpirationAdvanceBudget = 128;
     private const long NormalizedExpirationTickMilliseconds = 1;
     private readonly LoadingCacheTestHooks? _testHooks;
@@ -215,23 +210,23 @@ internal sealed partial class CacheEngine<TKey, TValue> : IDisposable
             options.MaxPendingLoadKeys,
             options.MaximumBulkKeys
         );
-        _expireAfterWriteTicks = options.ExpireAfterWrite?.Ticks ?? -1;
-        _expireAfterAccessTicks = options.ExpireAfterAccess?.Ticks ?? -1;
-        _refreshAfterWriteTicks = options.RefreshAfterWrite?.Ticks ?? -1;
         _loadTimeoutTicks = options.LoadTimeout?.Ticks ?? -1;
         _refreshFailureBackoffTicks = options.RefreshFailureBackoff.Ticks;
         _expiry = options.Expiry;
         _timeProvider = options.TimeProvider;
         _hasAutomaticRefresh = options.RefreshAfterWrite.HasValue;
-        _writeFreshBound = WriteFreshBound(_expireAfterWriteTicks, _refreshAfterWriteTicks);
-        _expireAfterAccessFreshBound = ToFreshTimestampBound(_expireAfterAccessTicks);
+        _durations = CreateDurations(
+            options.ExpireAfterWrite?.Ticks ?? -1,
+            options.ExpireAfterAccess?.Ticks ?? -1,
+            options.RefreshAfterWrite?.Ticks ?? -1
+        );
         // The policy view exposes only features enabled at construction, so a cache without
         // these policies cannot acquire a read-side clock dependency through policy mutation.
-        _requiresReadTime =
+        _hasExpiration =
             options.Expiry is not null
             || options.ExpireAfterWrite.HasValue
-            || options.ExpireAfterAccess.HasValue
-            || options.RefreshAfterWrite.HasValue;
+            || options.ExpireAfterAccess.HasValue;
+        _requiresReadTime = _hasExpiration || _hasAutomaticRefresh;
         _useAtomicResidentReads =
             !_requiresReadTime
             && options is { WeakKeys: false, WeakValues: false, OnValueRetired: null }
@@ -262,7 +257,6 @@ internal sealed partial class CacheEngine<TKey, TValue> : IDisposable
                 ? options.TestHooks?.CoarseExpirationClock ?? CoarseExpirationClock.Shared
                 : null;
         _recordStatistics = options.RecordStatistics;
-        _enableExpirationScheduler = options.EnableExpirationScheduler;
         _testHooks = options.TestHooks;
         int processorStripes = ProcessorStripeCount();
         int maintenanceReadStripeCount = options.MaintenanceReadStripeCount ?? processorStripes;
@@ -376,19 +370,21 @@ internal sealed partial class CacheEngine<TKey, TValue> : IDisposable
         Policy = new CachePolicyView(this, options.MaximumWeight.HasValue);
         _epoch = _nextEpoch = 1;
 
-        if (
-            options.Expiry is not null
-            || options.ExpireAfterWrite.HasValue
-            || options.ExpireAfterAccess.HasValue
-        )
+        if (_hasExpiration)
         {
             _expirationOriginTimestamp = _timeProvider.GetTimestamp();
             _oldestDictionaryWrite = _oldestDictionaryAccess = _expirationOriginTimestamp;
             _expirationTimestamp = _expirationOriginTimestamp;
-            _expirationClockInitialized = true;
-            _expirationWheel = new TimerWheel<Entry>();
-            if (_enableExpirationScheduler)
+            if (options.ExpireAfterWrite.HasValue)
+                _writeOrder = new FixedExpirationQueue(access: false);
+            if (options.ExpireAfterAccess.HasValue)
+                _accessOrder = new FixedExpirationQueue(access: true);
+            if (_expiry is not null)
+                _expirationWheel = new TimerWheel<Entry>();
+            if (options.EnableExpirationScheduler)
             {
+                if (_expiry is null)
+                    _fixedAlarm = new FixedAlarm();
                 _expirationTimer = CreateExpirationTimer();
             }
         }

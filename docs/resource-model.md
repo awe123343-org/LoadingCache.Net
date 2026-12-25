@@ -15,7 +15,7 @@ Let N be the size bound or the resident-count limit for a weighted cache, W the 
 | Refresh         | One flight per current generation; reserve before scheduling. Configured C/F bound accepted work; full admission skips automatic refresh but can reject explicit refresh.                                       |
 | Notifications   | The inbox and delivery batch each hold up to Q events. At most 2Q events can wait and one callback can be running. Payloads can retain values until delivery or drop.                                           |
 | Policy          | Intrusive resident nodes and a capped sketch sized by entry estimates, not weight bytes or historical keys.                                                                                                     |
-| Expiration      | Constant wheel buckets and one link set per timed node; bounded pending work. One optional prompt timer per cache, no per-entry timer.                                                                          |
+| Expiration      | One array and minimum tree per fixed clock, or a wheel for variable expiry. At most one optional prompt timer per cache.                                                                                       |
 | Statistics      | At most 64 × `CacheCounterKind.Count` long slots; fixed-size snapshot allocation on demand, no historical thread/key registry.                                                                                  |
 | Weak wrappers   | Counted with node/transport metadata; collection alone does not remove wrappers. Cleanup removes exact collected versions.                                                                                      |
 
@@ -129,7 +129,7 @@ On Workstation GC, each eligible stripe can retain up to
 `min(B/D, floor(N/(8*D)))` empty entries after eviction. The initial count
 limit sets this budget. It stays zero below 128 entries and the aggregate
 is at most one eighth of N. These entries carry no key, value, task
-or flight. A fixed-expiry spare may carry its unscheduled timer node.
+or flight. A fixed-expiry spare has no write or access slot.
 Clear and disposal drop the lists. The generation shares the
 word used for pending writes in the coordinated FIFO. A task, deferred
 trim, shared flight or ordinary read ring can force permanent identity.
@@ -145,11 +145,24 @@ The opt-in coarse TTL check adds one shared clock and one process-wide backgroun
 
 ## Expiration, pressure, bulk and ownership
 
-A hard-expiry cache owns one TimerWheel; each pass visits at most 128 due nodes and preserves remaining work. Without a prompt scheduler, idle expired references remain until activity/cleanup/clear/disposal. Lookup freshness never depends on physical removal.
+Each configured TTL or TTI clock has one slot per indexed entry. Each
+slot stores a reference and a timestamp. Arrays start at 16 slots on
+first use and double when full. Each array of capacity S has a companion
+tree of 2 × S / 16 nullable timestamps. Removal clears the vacated slot.
+Arrays retain their high-water capacity until clear or disposal. One
+immutable object holds the three fixed limits and fast read bounds.
+Changing a limit allocates a replacement for each publication attempt
+without allocating per entry. See [ADR 0023](adr/0023-fixed-expiration.md).
+
+Each expiration pass budgets 128 candidates. A fixed index examines at
+most 16 slots per group and charges even a stale group against the
+budget. Variable expiry spends the budget on wheel nodes. Without a
+prompt scheduler, idle expired references can remain until activity,
+cleanup, clear or disposal. Lookup freshness is independent of removal.
 
 Timer buckets live in a single struct array. Each level holds one 64-bit mask for occupied slots and one for queued work. Finding the nearest occupied slot scans levels, including wraparound at each level's own width. An advance with no due nodes shares the empty result array. Each nonempty result owns its list.
 
-Only entries with time-dependent behaviour carry timing state. A scheduled entry holds its current `IdentityTimerNode` directly. Retirement unlinks the node. A capacity victim eligible for reuse can keep a successfully descheduled node. A detached due node cannot follow a recycled entry. Clear and disposal retire the remaining bucket nodes and discard wheel continuations. Retaining an old entry or node cannot retain its former neighbours through timer links. The [earlier per-insert measurements](https://github.com/awe123343-org/LoadingCache.Net/blob/v0.6.0/docs/benchmarks/entry-owned-expiration-20261001/README.md) predate the split between timed and untimed entries.
+Only entries with time-dependent behaviour carry timing state. A variable-expiry entry holds its scheduled `IdentityTimerNode` directly. Retirement unlinks the node. A detached due node cannot follow a recycled entry. Clear and disposal retire the remaining bucket nodes and discard wheel continuations. Retaining an old entry or node cannot retain its former neighbours through timer links. The [earlier per-insert measurements](https://github.com/awe123343-org/LoadingCache.Net/blob/v0.6.0/docs/benchmarks/entry-owned-expiration-20261001/README.md) predate the split between timed and untimed entries.
 
 Memory pressure uses one timer and one concurrent sample, at most `maximumTrimCount` candidates, and no per-tick accumulating work queue. The source callback runs outside locks. Hot/cold policy snapshots visit O(limit) candidates; caller-requested dictionary snapshots visit O(slots) and their copies belong to callers.
 

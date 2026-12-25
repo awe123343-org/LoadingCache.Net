@@ -95,8 +95,9 @@ internal sealed partial class CacheEngine<TKey, TValue>
         FixedWritePublication? publication = _useFixedWriteSnapshots
             ? Volatile.Read(ref timed.PublishedWrite)
             : null;
-        long writeBound = Volatile.Read(ref _writeFreshBound);
-        long accessBound = Volatile.Read(ref _expireAfterAccessFreshBound);
+        Durations durations = Volatile.Read(ref _durations);
+        long writeBound = durations.WriteBound;
+        long accessBound = durations.AccessBound;
         TValue snapshotValue;
         long writeTimestamp;
         if (!_useFixedWriteSnapshots && !Entry.SupportsAtomicStrongValue)
@@ -132,6 +133,9 @@ internal sealed partial class CacheEngine<TKey, TValue>
                 accessBound >= 0
                 && (
                     publication is { Updating: true }
+                    // A delayed sample must not touch under an old TTI
+                    // once a shorter duration has already taken effect.
+                    || durations != Volatile.Read(ref _durations)
                     || unchecked(now - accessTimestamp) >= accessBound
                 )
             )
@@ -146,7 +150,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
                 !_hasAutomaticRefresh
                 && publication is not { Updating: true }
                 && _coarseExpirationClock is null
-                && IsFixedExpired(in writeTimestamp, in timed.AccessTimestamp, now)
+                && IsFixedExpired(in writeTimestamp, in timed.AccessTimestamp, now, durations)
                 && IsCurrentFixedWrite(timed, publication, revision)
                 && (!_useFixedWriteSnapshots || entry.ReadPendingFlight() is null)
             )
@@ -200,7 +204,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
     ) =>
         _useFixedWriteSnapshots
             ? ReferenceEquals(publication, Volatile.Read(ref entry.PublishedWrite))
-                && !Volatile.Read(ref entry.Retired)
+                && Volatile.Read(ref entry.DeadlineVersion) > 0
             : revision > 0 && revision == Volatile.Read(ref entry.DeadlineVersion);
 
     private bool TryReadReadyLocked(
@@ -258,7 +262,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
                 }
                 else
                 {
-                    if (Volatile.Read(ref _expireAfterAccessTicks) >= 0)
+                    if (_accessOrder is not null)
                     {
                         TouchWithoutLock(entry, now);
                     }
@@ -346,16 +350,19 @@ internal sealed partial class CacheEngine<TKey, TValue>
             )
                 return;
 
-            notification = valueCollected switch
+            lock (entry.Sync)
             {
-                true when !entry.TryGetValue(out _) => RemoveCurrentEntryLocked(
-                    entry,
-                    collected: true
-                ),
-                false when IsExpired(entry, _timeProvider.GetTimestamp()) =>
-                    RemoveExpiredEntryLocked(entry),
-                _ => null,
-            };
+                notification = valueCollected switch
+                {
+                    true when !entry.TryGetValue(out _) => RemoveCurrentEntryLocked(
+                        entry,
+                        collected: true
+                    ),
+                    false when IsExpiredForRemovalLocked(entry, _timeProvider.GetTimestamp()) =>
+                        RemoveExpiredEntryLocked(entry),
+                    _ => null,
+                };
+            }
         }
         if (notification is { } eviction)
             DispatchSynchronousEviction(eviction);

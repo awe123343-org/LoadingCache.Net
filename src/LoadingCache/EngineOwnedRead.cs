@@ -36,7 +36,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
             lock (entry.Sync)
             {
                 long now = _timeProvider.GetTimestamp();
-                if (!Volatile.Read(ref entry.IsReady) || IsExpired(entry, now))
+                if (!Volatile.Read(ref entry.IsReady) || IsExpiredForRemovalLocked(entry, now))
                 {
                     pendingEviction = RemoveCurrentEntryLocked(entry, RemovalCause.Expired);
                     RecordMiss();

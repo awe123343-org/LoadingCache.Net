@@ -357,9 +357,9 @@ internal sealed partial class CacheEngine<TKey, TValue>
         lock (entry.Sync)
         {
             long now = _timeProvider.GetTimestamp();
-            if (!IsExpired(entry, now) && entry.TryGetValue(out TValue? value))
+            if (!IsExpiredForRemovalLocked(entry, now) && entry.TryGetValue(out TValue? value))
             {
-                if (Volatile.Read(ref _expireAfterAccessTicks) >= 0)
+                if (_accessOrder is not null)
                     TouchWithoutLock(entry, now);
                 read = new ReadyRead(
                     key,

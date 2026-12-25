@@ -1,0 +1,589 @@
+using FluentAssertions;
+using Microsoft.Extensions.Time.Testing;
+
+namespace LoadingCache.Tests;
+
+public sealed class DynamicExpirationTests
+{
+    private static readonly TimeSpan Watchdog = TimeSpan.FromSeconds(10);
+    private static readonly TimeSpan Second = TimeSpan.FromSeconds(1);
+
+    [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task ADelayedWriterCannotBlockAnEditOrHideAnOlderDeadline(bool access)
+    {
+        var clock = new FakeTimeProvider();
+        await using var paused = new BlockingTestHook(Watchdog);
+        int changes = 0;
+        await using var engine = Create(
+            clock,
+            new LoadingCacheTestHooks
+            {
+                BeforePolicyChange = () =>
+                {
+                    if (Interlocked.Increment(ref changes) == 1)
+                        paused.Invoke();
+                },
+            }
+        );
+
+        Task first = Task.Run(() => engine.Put(1, 1));
+        try
+        {
+            await paused.Entered.WaitAsync(Watchdog);
+            clock.Advance(Second);
+            await Task.Run(() =>
+                {
+                    Policy(engine, access).SetDuration(Second + Second);
+                    engine.Put(2, 2);
+                })
+                .WaitAsync(Watchdog);
+            first.IsCompleted.Should().BeFalse();
+        }
+        finally
+        {
+            paused.Release();
+            await first.WaitAsync(Watchdog);
+        }
+        paused.TimedOut.Should().BeFalse();
+        clock.Advance(Second);
+        engine.CleanUp();
+        engine.EstimatedCount.Should().Be(1);
+        engine.Policy.TryGetQuietly(2, out _).Should().BeTrue();
+        Policy(engine, access).SetDuration(TimeSpan.MaxValue);
+        engine.TryGet(1, out _).Should().BeFalse();
+        engine.AssertInvariants();
+    }
+
+    [Test]
+    public async Task AWriterCanPublishWhileAnotherExpiredKeyIsBusy()
+    {
+        var clock = new FakeTimeProvider();
+        await using var paused = new BlockingTestHook(Watchdog);
+        await using var engine = Create(
+            clock,
+            new LoadingCacheTestHooks { BeforeEntryMutationCommit = _ => paused.Invoke() }
+        );
+        engine.Put(1, 1);
+        engine.CleanUp();
+        clock.Advance(Second);
+        var invalidate = Task.Run(() => engine.Invalidate(1));
+        try
+        {
+            await paused.Entered.WaitAsync(Watchdog);
+            await Task.Run(() =>
+                {
+                    engine.Policy.ExpireAfterWrite!.SetDuration(Second);
+                    engine.Put(2, 2);
+                })
+                .WaitAsync(Watchdog);
+            engine.TryGet(2, out _).Should().BeTrue();
+            invalidate.IsCompleted.Should().BeFalse();
+        }
+        finally
+        {
+            paused.Release();
+            await invalidate.WaitAsync(Watchdog);
+        }
+        paused.TimedOut.Should().BeFalse();
+        engine.CleanUp();
+        engine.EstimatedCount.Should().Be(1);
+        engine.AssertInvariants();
+    }
+
+    [Test]
+    public async Task ConcurrentDurationChangesPreserveBothClocksAndRefresh()
+    {
+        var clock = new CheckClock();
+        await using var engine = new CacheEngine<int, int>(
+            new CacheEngineOptions<int, int>
+            {
+                MaximumSize = 128,
+                TimeProvider = clock,
+                ExpireAfterWrite = Second * 10,
+                ExpireAfterAccess = Second * 10,
+                RefreshAfterWrite = Second * 10,
+            }
+        );
+        engine.Put(1, 1);
+        await using var paused = new BlockingTestHook(Watchdog);
+        // The writer of TTL has read the old policy and is computing the
+        // guard band. Both other changes must survive its publication.
+        clock.OnElapsed = paused.Invoke;
+        var change = Task.Run(() => engine.Policy.ExpireAfterWrite!.SetDuration(Second * 4));
+        try
+        {
+            await paused.Entered.WaitAsync(Watchdog);
+            engine.Policy.ExpireAfterAccess!.SetDuration(Second * 2);
+            engine.Policy.RefreshAfterWrite!.SetDuration(Second);
+        }
+        finally
+        {
+            paused.Release();
+            await change.WaitAsync(Watchdog);
+        }
+        paused.TimedOut.Should().BeFalse();
+        engine.Policy.ExpireAfterWrite!.Duration.Should().Be(Second * 4);
+        engine.Policy.ExpireAfterAccess!.Duration.Should().Be(Second * 2);
+        engine.Policy.RefreshAfterWrite!.Duration.Should().Be(Second);
+        clock.Now = Second.Ticks * 2;
+        engine.Policy.TryGetQuietly(1, out _).Should().BeFalse();
+    }
+
+    [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task ChangingDurationDoesNotWaitForPolicyMaintenance(bool scheduler)
+    {
+        var clock = new FakeTimeProvider();
+        await using var paused = new BlockingTestHook(Watchdog);
+        await using var engine = Create(
+            clock,
+            new LoadingCacheTestHooks { BeforePolicyMaintenance = paused.Invoke },
+            scheduler
+        );
+        engine.Put(1, 1);
+        clock.Advance(Second);
+        Task cleanup = Task.Run(engine.CleanUp);
+        try
+        {
+            await paused.Entered.WaitAsync(Watchdog);
+            await Task.Run(() => engine.Policy.ExpireAfterWrite!.SetDuration(Second))
+                .WaitAsync(Watchdog);
+            engine.Policy.TryGetQuietly(1, out _).Should().BeFalse();
+            cleanup.IsCompleted.Should().BeFalse();
+        }
+        finally
+        {
+            paused.Release();
+            await cleanup.WaitAsync(Watchdog);
+        }
+        paused.TimedOut.Should().BeFalse();
+        engine.CleanUp();
+        engine.EstimatedCount.Should().Be(0);
+    }
+
+    [Test]
+    public async Task ADelayedAccessCannotReviveAKeyAfterShortening()
+    {
+        var clock = new CheckClock();
+        await using var engine = Create(clock);
+        var policy = engine.Policy.ExpireAfterAccess!;
+        policy.SetDuration(Second * 10);
+        engine.Put(1, 1);
+        engine.CleanUp();
+        await using var paused = new BlockingTestHook(Watchdog);
+        clock.OnTimestamp = paused.Invoke;
+        var read = Task.Run(() => engine.TryGet(1, out _));
+        try
+        {
+            await paused.Entered.WaitAsync(Watchdog);
+            clock.Now = Second.Ticks;
+            policy.SetDuration(Second);
+            engine.Policy.TryGetQuietly(1, out _).Should().BeFalse();
+        }
+        finally
+        {
+            paused.Release();
+        }
+        (await read.WaitAsync(Watchdog)).Should().BeFalse();
+        paused.TimedOut.Should().BeFalse();
+        engine.Policy.TryGetQuietly(1, out _).Should().BeFalse();
+        engine.CleanUp();
+        engine.EstimatedCount.Should().Be(0);
+    }
+
+    [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task ExtensionDuringTheExpiryCheckRescuesTheCurrentValue(bool access)
+    {
+        var clock = new CheckClock();
+        await using var engine = Create(clock);
+        var policy = Policy(engine, access);
+        policy.SetDuration(Second);
+        engine.Put(1, 1);
+        engine.CleanUp();
+        clock.Now = Second.Ticks;
+
+        // Stop in GetElapsedTime after acquiring the old duration, with
+        // the key and entry both owned by the conditional insert.
+        await using var paused = new BlockingTestHook(Watchdog);
+        clock.OnElapsed = paused.Invoke;
+        Task<bool> insert = Task.Run(() => engine.DictionaryTryAdd(1, 2));
+        try
+        {
+            await paused.Entered.WaitAsync(Watchdog);
+            await Task.Run(() => policy.SetDuration(Second + Second)).WaitAsync(Watchdog);
+        }
+        finally
+        {
+            paused.Release();
+        }
+        (await insert.WaitAsync(Watchdog)).Should().BeFalse();
+        paused.TimedOut.Should().BeFalse();
+        engine.TryGet(1, out int value).Should().BeTrue();
+        value.Should().Be(1);
+        engine.AssertInvariants();
+    }
+
+    [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public void ExtensionAfterTheExpiryClaimCannotExposeTheRetiringValue(bool supportsRefresh)
+    {
+        var clock = new FakeTimeProvider();
+        Action? atCommit = null;
+        using var engine = Create(
+            clock,
+            new LoadingCacheTestHooks
+            {
+                BeforeEntryMutationCommit = _ => Interlocked.Exchange(ref atCommit, null)?.Invoke(),
+            },
+            supportsRefresh: supportsRefresh
+        );
+        engine.Put(1, 1);
+        engine.CleanUp();
+        engine.Policy.ExpireAfterWrite!.SetDuration(Second);
+        clock.Advance(Second);
+        bool? hit = null;
+        atCommit = () =>
+        {
+            engine.Policy.ExpireAfterWrite.SetDuration(Second + Second);
+            hit = engine.TryGet(1, out _);
+        };
+        engine.CleanUp();
+        hit.Should().BeFalse();
+        engine.EstimatedCount.Should().Be(0);
+        engine.GetStatistics().ExpiredRemovals.Should().Be(1);
+        engine.AssertInvariants();
+    }
+
+    [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public void SchedulerTracksShorteningAndExtensionFromRecordedTime(bool access)
+    {
+        var clock = new FakeTimeProvider();
+        using var engine = Create(clock, scheduler: true);
+        engine.Put(1, 1);
+        var policy = Policy(engine, access);
+        clock.Advance(Second);
+        policy.SetDuration(Second + Second);
+        policy.SetDuration(TimeSpan.MaxValue);
+        clock.Advance(Second);
+        engine.EstimatedCount.Should().Be(1);
+        policy.SetDuration(Second * 3);
+        clock.Advance(Second - TimeSpan.FromTicks(1));
+        engine.Policy.TryGetQuietly(1, out _).Should().BeTrue();
+        clock.Advance(TimeSpan.FromTicks(1));
+        engine.EstimatedCount.Should().Be(0);
+        engine.AssertInvariants();
+    }
+
+    [Test]
+    public void RetryingTheSameDurationRearmsAfterATimerFailure()
+    {
+        var clock = new FakeTimeProvider();
+        Action? beforeArm = null;
+        using var engine = Create(
+            clock,
+            new LoadingCacheTestHooks
+            {
+                BeforeExpirationTimerArm = () =>
+                    Interlocked.Exchange(ref beforeArm, null)?.Invoke(),
+            },
+            scheduler: true
+        );
+        engine.Put(1, 1);
+        var policy = engine.Policy.ExpireAfterWrite!;
+        beforeArm = () => throw new InvalidOperationException("Timer rejected");
+        Action set = () => policy.SetDuration(Second);
+        set.Should().ThrowExactly<InvalidOperationException>().WithMessage("Timer rejected");
+        policy.Duration.Should().Be(Second);
+        set();
+        clock.Advance(Second);
+        engine.EstimatedCount.Should().Be(0);
+        engine.GetStatistics().ExpiredRemovals.Should().Be(1);
+    }
+
+    [Test]
+    public async Task ABusyTimerCannotHoldAnotherWriterOrOverwriteTheNewDeadline()
+    {
+        var clock = new FakeTimeProvider();
+        await using var paused = new BlockingTestHook(Watchdog);
+        Action? beforeArm = null;
+        await using var engine = Create(
+            clock,
+            new LoadingCacheTestHooks
+            {
+                BeforeExpirationTimerArm = () =>
+                    Interlocked.Exchange(ref beforeArm, null)?.Invoke(),
+            },
+            scheduler: true
+        );
+        engine.Put(1, 1);
+        beforeArm = paused.Invoke;
+        var oldArm = Task.Run(() => engine.Policy.ExpireAfterWrite!.SetDuration(Second * 3));
+        try
+        {
+            await paused.Entered.WaitAsync(Watchdog);
+            clock.Advance(Second);
+            await Task.Run(() =>
+                {
+                    engine.Put(2, 2);
+                    engine.Policy.ExpireAfterWrite!.SetDuration(Second * 2);
+                })
+                .WaitAsync(Watchdog);
+            oldArm.IsCompleted.Should().BeFalse();
+        }
+        finally
+        {
+            paused.Release();
+            await oldArm.WaitAsync(Watchdog);
+        }
+        paused.TimedOut.Should().BeFalse();
+        clock.Advance(Second);
+        engine.EstimatedCount.Should().Be(1);
+        engine.Policy.TryGetQuietly(2, out _).Should().BeTrue();
+        clock.Advance(Second);
+        engine.EstimatedCount.Should().Be(0);
+    }
+
+    [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task RestoringAnExpiredRefreshRearmsTheScheduler(bool timeout)
+    {
+        var clock = new FakeTimeProvider();
+        await using var engine = new CacheEngine<int, int>(
+            new CacheEngineOptions<int, int>
+            {
+                MaximumSize = 8,
+                TimeProvider = clock,
+                ExpireAfterWrite = Second,
+                EnableExpirationScheduler = true,
+                LoadTimeout = timeout ? Second * 2 : null,
+            }
+        );
+        engine.Put(1, 1);
+        var reload = new TaskCompletionSource<int>(
+            TaskCreationOptions.RunContinuationsAsynchronously
+        );
+        var refresh = engine
+            .RefreshAsync(1, (_, _) => Task.FromResult(-1), (_, _, _) => reload.Task)
+            .AsTask();
+        try
+        {
+            clock.Advance(Second);
+            engine.EstimatedCount.Should().Be(0);
+            engine.Policy.ExpireAfterWrite!.SetDuration(Second * 4);
+            if (timeout)
+                clock.Advance(Second);
+            else
+                reload.SetException(new IOException());
+            await Task.WhenAny(refresh).WaitAsync(Watchdog);
+            refresh
+                .Exception!.InnerException.Should()
+                .BeOfType(timeout ? typeof(TimeoutException) : typeof(IOException));
+            engine.EstimatedCount.Should().Be(1);
+            clock.Advance(timeout ? Second * 2 : Second * 3);
+            engine.EstimatedCount.Should().Be(0);
+            engine.AssertInvariants();
+        }
+        finally
+        {
+            reload.TrySetResult(2);
+        }
+    }
+
+    [Test]
+    public void SchedulerDrainsAnOverdueBatchWithoutRunningItOnTheSetter()
+    {
+        var clock = new FakeTimeProvider();
+        using var engine = Create(clock, scheduler: true);
+        for (int i = 0; i < 512; i++)
+            engine.Put(i, i);
+        clock.Advance(Second);
+        engine.Policy.ExpireAfterWrite!.SetDuration(Second);
+        engine.EstimatedCount.Should().Be(512);
+        for (int i = 0; i < 4; i++)
+            clock.Advance(TimeSpan.FromMilliseconds(1));
+        engine.EstimatedCount.Should().Be(0);
+        engine.AssertInvariants();
+    }
+
+    [Test]
+    public void ShorteningBothClocksMakesMissesImmediateAndRetirementBounded()
+    {
+        var clock = new FakeTimeProvider();
+        using var engine = Create(clock);
+        const int count = 512;
+        for (int i = 0; i < count; i++)
+            engine.Put(i, i);
+        engine.CleanUp();
+        clock.Advance(Second);
+        engine.Policy.ExpireAfterAccess!.SetDuration(Second);
+        engine.Policy.ExpireAfterWrite!.SetDuration(Second);
+        engine.EstimatedCount.Should().Be(count);
+        engine.DictionaryCount().Should().Be(0);
+        engine.CleanUp();
+        long retained = engine.EstimatedCount;
+        retained.Should().BeInRange(1, count - 1);
+        engine.Policy.ExpireAfterAccess.SetDuration(TimeSpan.MaxValue);
+        engine.DictionaryCount().Should().Be(0);
+        engine.Policy.ExpireAfterWrite.SetDuration(TimeSpan.MaxValue);
+        engine.DictionaryCount().Should().Be((int)retained);
+        engine.CleanUp();
+        engine.EstimatedCount.Should().Be(retained);
+        engine.GetStatistics().ExpiredRemovals.Should().Be(count - retained);
+        engine.AssertInvariants();
+    }
+
+    [Test]
+    public void RenewedNeighboursCannotHideIdleKeysAfterAShrink()
+    {
+        var clock = new FakeTimeProvider();
+        using var engine = Create(clock);
+        const int count = 1024;
+        for (int i = 0; i < count; i++)
+            engine.Put(i, i);
+        engine.CleanUp();
+        clock.Advance(Second * 4);
+        for (int i = 1; i < count; i += 2)
+            engine.TryGet(i, out _).Should().BeTrue();
+
+        var access = engine.Policy.ExpireAfterAccess!;
+        access.SetDuration(Second * 2);
+        engine.DictionaryCount().Should().Be(count / 2);
+        for (int pass = 0; pass < 12 && engine.EstimatedCount > count / 2; pass++)
+            engine.CleanUp();
+
+        engine.EstimatedCount.Should().Be(count / 2);
+        engine.GetStatistics().ExpiredRemovals.Should().Be(count / 2);
+        access.SetDuration(TimeSpan.MaxValue);
+        for (int i = 0; i < count; i++)
+        {
+            bool found = engine.Policy.TryGetQuietly(i, out var value);
+            found.Should().Be((i & 1) != 0);
+            if (found)
+                value.Should().Be(i);
+        }
+        engine.AssertInvariants();
+    }
+
+    [Test]
+    public void ChurnAndEditsMatchRecordedAgesAcrossSignedTimestampWrap()
+    {
+        var clock = new CheckClock { Now = long.MaxValue - 2000 };
+        using var engine = Create(clock);
+        var random = new Random(419);
+        var model = new Dictionary<int, (int Value, long Write, long Access)>();
+        const int keys = 513;
+        for (int round = 0; round < 80; round++)
+        {
+            // No coalescing or expiry during the burst. The model records
+            // each access exactly and applies the shorter limits below.
+            engine.Policy.ExpireAfterWrite!.SetDuration(TimeSpan.FromTicks(50_000));
+            engine.Policy.ExpireAfterAccess!.SetDuration(TimeSpan.FromTicks(50_000));
+            // Write bursts cross multiple growth boundaries. Invalidation
+            // and renewal change the two orders independently.
+            for (int step = 0; step < (round == 0 ? keys : 96); step++)
+            {
+                int key = round == 0 ? step : random.Next(keys);
+                int action = round == 0 ? 0 : random.Next(5);
+                if (action == 4)
+                {
+                    engine.Invalidate(key).Should().Be(model.Remove(key));
+                }
+                else if (action == 3)
+                {
+                    bool hit = model.TryGetValue(key, out var old);
+                    engine.TryGet(key, out int value).Should().Be(hit);
+                    if (hit)
+                    {
+                        value.Should().Be(old.Value);
+                        model[key] = (value, old.Write, clock.Now);
+                    }
+                }
+                else
+                {
+                    int value = random.Next();
+                    engine.Put(key, value);
+                    model[key] = (value, clock.Now, clock.Now);
+                }
+                clock.Now = unchecked(clock.Now + random.Next(6));
+            }
+            int ttl = random.Next(500, 4500);
+            int tti = random.Next(500, 4500);
+            engine.Policy.ExpireAfterWrite!.SetDuration(TimeSpan.FromTicks(ttl));
+            engine.Policy.ExpireAfterAccess!.SetDuration(TimeSpan.FromTicks(tti));
+            foreach (var (key, item) in model.ToArray())
+            {
+                if (
+                    unchecked(clock.Now - item.Write) >= ttl
+                    || unchecked(clock.Now - item.Access) >= tti
+                )
+                    model.Remove(key);
+            }
+            engine.DictionaryCount().Should().Be(model.Count);
+            for (int pass = 0; pass < 6; pass++)
+                engine.CleanUp();
+            engine.Policy.ExpireAfterWrite.SetDuration(TimeSpan.MaxValue);
+            engine.Policy.ExpireAfterAccess.SetDuration(TimeSpan.MaxValue);
+            engine.EstimatedCount.Should().Be(model.Count);
+            foreach (var (key, item) in model)
+            {
+                engine.Policy.TryGetQuietly(key, out var value).Should().BeTrue();
+                value.Should().Be(item.Value);
+            }
+            engine.AssertInvariants();
+        }
+    }
+
+    private static IFixedExpirationPolicy<int> Policy(CacheEngine<int, int> engine, bool access) =>
+        (access ? engine.Policy.ExpireAfterAccess : engine.Policy.ExpireAfterWrite)!;
+
+    private static CacheEngine<int, int> Create(
+        TimeProvider clock,
+        LoadingCacheTestHooks? hooks = null,
+        bool scheduler = false,
+        bool supportsRefresh = false
+    ) =>
+        new(
+            new CacheEngineOptions<int, int>
+            {
+                MaximumSize = 1024,
+                TimeProvider = clock,
+                ExpireAfterWrite = TimeSpan.MaxValue,
+                ExpireAfterAccess = TimeSpan.MaxValue,
+                EnableExpirationScheduler = scheduler,
+                RecordStatistics = true,
+                SupportsRefresh = supportsRefresh,
+                TestHooks = hooks,
+            }
+        );
+
+    private sealed class CheckClock : TimeProvider
+    {
+        internal long Now;
+        internal Action? OnElapsed;
+        internal Action? OnTimestamp;
+
+        public override long GetTimestamp()
+        {
+            Interlocked.Exchange(ref OnTimestamp, null)?.Invoke();
+            return Now;
+        }
+
+        public override long TimestampFrequency
+        {
+            get
+            {
+                Interlocked.Exchange(ref OnElapsed, null)?.Invoke();
+                return TimeSpan.TicksPerSecond;
+            }
+        }
+    }
+}

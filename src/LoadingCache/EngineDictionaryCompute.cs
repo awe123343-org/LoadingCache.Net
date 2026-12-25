@@ -194,7 +194,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
                     return Snapshot(DictionaryTransformState.Pending, entry);
 
                 long now = _timeProvider.GetTimestamp();
-                if (IsExpired(entry, now))
+                if (IsExpiredForRemovalLocked(entry, now))
                 {
                     if (
                         entry.RefreshFlight is { } refresh

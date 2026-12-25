@@ -20,6 +20,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
             if (_useAtomicResidentReads && ReferenceEquals(_timeProvider, TimeProvider.System))
                 return _entries.SnapshotAtomicResidents(_epoch);
 
+            var durations = Volatile.Read(ref _durations);
             var entries = _entries.Snapshot();
             var snapshot = new List<KeyValuePair<TKey, TValue>>(entries.Length);
             foreach (Entry entry in entries)
@@ -29,7 +30,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
                     if (
                         entry.Epoch == _epoch
                         && Volatile.Read(ref entry.IsReady)
-                        && !IsExpired(entry, _timeProvider.GetTimestamp())
+                        && !IsExpired(entry, _timeProvider.GetTimestamp(), durations)
                         && entry.TryGetKey(out TKey? key)
                         && entry.TryGetValue(out TValue? value)
                     )
@@ -51,7 +52,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
             ThrowIfDisposedLocked();
             if (!_weakKeys && !_weakValues)
             {
-                if (_expirationWheel is null)
+                if (!_hasExpiration)
                     return _entries.ResidentCount;
 
                 // A published refresh can still roll back its timestamps until
@@ -69,6 +70,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
                     return CountFixedResidentsLocked();
             }
 
+            var durations = Volatile.Read(ref _durations);
             int count = 0;
             foreach (Entry entry in _entries.Snapshot())
             {
@@ -77,7 +79,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
                     if (
                         entry.Epoch == _epoch
                         && Volatile.Read(ref entry.IsReady)
-                        && !IsExpired(entry, _timeProvider.GetTimestamp())
+                        && !IsExpired(entry, _timeProvider.GetTimestamp(), durations)
                         && entry.TryGetKey(out _)
                         && entry.TryGetValue(out _)
                     )
@@ -97,8 +99,9 @@ internal sealed partial class CacheEngine<TKey, TValue>
 
     private int CountFixedResidentsLocked()
     {
+        var durations = Volatile.Read(ref _durations);
         long now = _timeProvider.GetTimestamp();
-        if (!IsFixedExpired(_oldestDictionaryWrite, _oldestDictionaryAccess, now))
+        if (!IsFixedExpired(_oldestDictionaryWrite, _oldestDictionaryAccess, now, durations))
             return _entries.ResidentCount;
 
         int count = 0;
@@ -109,7 +112,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
             var timed = (TimedEntry)entry;
             long write = timed.WriteTimestamp;
             long access = Volatile.Read(ref timed.AccessTimestamp);
-            if (!IsFixedExpired(write, access, now))
+            if (!IsFixedExpired(write, access, now, durations))
                 count++;
 
             // Include physically retained expired entries. An extension of
@@ -175,7 +178,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
                     (
                         current.RefreshFlight is { } refresh
                         && IsCurrentRefreshFlightLocked(current, refresh)
-                    ) || !IsExpired(current, _timeProvider.GetTimestamp())
+                    ) || !IsExpiredForRemovalLocked(current, _timeProvider.GetTimestamp())
                 )
             )
                 return false;
@@ -296,7 +299,10 @@ internal sealed partial class CacheEngine<TKey, TValue>
                         return false;
                     }
 
-                    bool expired = IsExpired(expectedEntry, _timeProvider.GetTimestamp());
+                    bool expired = IsExpiredForRemovalLocked(
+                        expectedEntry,
+                        _timeProvider.GetTimestamp()
+                    );
                     if (expired)
                     {
                         if (

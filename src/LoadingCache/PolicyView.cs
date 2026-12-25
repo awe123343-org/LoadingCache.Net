@@ -15,17 +15,17 @@ internal sealed partial class CacheEngine<TKey, TValue>
             new EngineEvictionView(engine, weighted);
 
         public IFixedExpirationPolicy<TKey>? ExpireAfterAccess { get; } =
-            engine._expireAfterAccessTicks < 0
+            engine._durations.Access < 0
                 ? null
                 : new FixedExpirationView(engine, ExpirationKind.Access);
 
         public IFixedExpirationPolicy<TKey>? ExpireAfterWrite { get; } =
-            engine._expireAfterWriteTicks < 0
+            engine._durations.Write < 0
                 ? null
                 : new FixedExpirationView(engine, ExpirationKind.Write);
 
         public IFixedExpirationPolicy<TKey>? RefreshAfterWrite { get; } =
-            engine._refreshAfterWriteTicks < 0
+            engine._durations.Refresh < 0
                 ? null
                 : new FixedExpirationView(engine, ExpirationKind.Refresh);
 
@@ -43,23 +43,9 @@ internal sealed partial class CacheEngine<TKey, TValue>
         : IFixedExpirationPolicy<TKey>
     {
         public TimeSpan Duration =>
-            TimeSpan.FromTicks(
-                kind switch
-                {
-                    ExpirationKind.Access => Volatile.Read(ref engine._expireAfterAccessTicks),
-                    ExpirationKind.Write => Volatile.Read(ref engine._expireAfterWriteTicks),
-                    ExpirationKind.Refresh => Volatile.Read(ref engine._refreshAfterWriteTicks),
-                    _ => throw new InvalidOperationException(),
-                }
-            );
+            TimeSpan.FromTicks(Volatile.Read(ref engine._durations).Ticks(kind));
 
-        public void SetDuration(TimeSpan duration)
-        {
-            if (kind == ExpirationKind.Refresh)
-                engine.SetRefreshAfterWrite(duration);
-            else
-                engine.SetFixedDuration(kind, duration);
-        }
+        public void SetDuration(TimeSpan duration) => engine.SetFixedDuration(kind, duration);
 
         public TimeSpan? GetExpiresAfter(TKey key) => engine.GetExpiresAfter(key, kind);
 

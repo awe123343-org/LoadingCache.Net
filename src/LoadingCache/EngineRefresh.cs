@@ -8,7 +8,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
 {
     private bool IsRefreshEligibleLocked(Entry entry, long now)
     {
-        long refreshTicks = Volatile.Read(ref _refreshAfterWriteTicks);
+        long refreshTicks = Volatile.Read(ref _durations).Refresh;
         if (
             refreshTicks < 0
             || !Volatile.Read(ref entry.IsReady)
@@ -608,7 +608,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
                 // ReSharper disable once InconsistentlySynchronizedField
                 InvokeHook(_testHooks?.AfterRefreshPublished);
             }
-            RequestExpirationTimer();
+            RequestExpirationTimer(committingFlight: true);
 
             if (published && publishedEntry is not null && previousSnapshotCaptured)
             {
@@ -726,7 +726,10 @@ internal sealed partial class CacheEngine<TKey, TValue>
                         }
                         try
                         {
-                            bool expired = IsExpired(entry, _timeProvider.GetTimestamp());
+                            bool expired = IsExpiredForRemovalLocked(
+                                entry,
+                                _timeProvider.GetTimestamp()
+                            );
 
                             if (!expired && policyRestored)
                                 ReattachPolicyLocked(entry);
@@ -734,11 +737,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
                             {
                                 RemoveExpiredEntryLocked(entry);
                             }
-                            else if (
-                                policyRestored
-                                && _expirationWheel is not null
-                                && _entries.IsCurrent(entry)
-                            )
+                            else if (policyRestored && _hasExpiration && _entries.IsCurrent(entry))
                             {
                                 ScheduleDeadlineLocked(entry);
                                 requestTimer = true;
@@ -760,17 +759,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
 
         evictionScope.Dispatch();
         if (requestTimer)
-        {
-            try
-            {
-                RequestExpirationTimer();
-            }
-            catch
-            {
-                // The original claimed failure is the shared terminal result.
-                // A secondary timer-arm failure must not strand it.
-            }
-        }
+            RearmAfterRefreshFailure();
 
         if (RecordFlightResult(flight, CacheCounterKind.RefreshFailures))
         {
@@ -791,13 +780,27 @@ internal sealed partial class CacheEngine<TKey, TValue>
 
     // The refresh kept an expired entry in the directory but not in the policy.
     // A longer duration can revive the old value before that refresh fails.
-    private void ReattachPolicyLocked(Entry entry)
+    private bool ReattachPolicyLocked(Entry entry)
     {
         if (!entry.PolicyDetached)
-            return;
+            return false;
         _entries.SetPolicyDetached(entry, false);
         PublishPolicyWriteLocked(entry, entry.ResidentWeight);
         ScheduleDeadlineLocked(entry);
+        return true;
+    }
+
+    private void RearmAfterRefreshFailure()
+    {
+        try
+        {
+            RequestExpirationTimer();
+        }
+        catch
+        {
+            // The original failure is the shared terminal result. A
+            // secondary timer-arm failure must not strand the promise.
+        }
     }
 
     private bool RestoreRefreshPolicyLocked(
@@ -846,6 +849,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
         using SynchronousEvictionScope evictionScope = BeginSynchronousEvictionScope();
         bool claimed;
         bool removeExpired = false;
+        bool reattached = false;
         using (EnterFlight(flight, 1))
         {
             claimed = Interlocked.CompareExchange(ref flight.TerminalClaimed, 1, 0) == 0;
@@ -860,7 +864,10 @@ internal sealed partial class CacheEngine<TKey, TValue>
                         {
                             entry.RefreshFlight = null;
                             entry.RecordRefreshFailure(_timeProvider.GetTimestamp());
-                            removeExpired = IsExpired(entry, _timeProvider.GetTimestamp());
+                            removeExpired = IsExpiredForRemovalLocked(
+                                entry,
+                                _timeProvider.GetTimestamp()
+                            );
                         }
                     }
 
@@ -870,13 +877,15 @@ internal sealed partial class CacheEngine<TKey, TValue>
                     }
                     else
                     {
-                        ReattachPolicyLocked(entry);
+                        reattached = ReattachPolicyLocked(entry);
                     }
                 }
             }
         }
 
         evictionScope.Dispatch();
+        if (reattached)
+            RearmAfterRefreshFailure();
         if (!claimed)
         {
             RetireFlight(flight, underlyingCompleted: true);

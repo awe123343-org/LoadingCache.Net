@@ -81,6 +81,9 @@ public interface IFixedExpirationPolicy<in TKey>
 
     /// <summary>Changes the configured duration for subsequent freshness checks.</summary>
     /// <remarks>
+    /// The change applies to recorded timestamps without visiting resident entries.
+    /// Shortening a deadline can hide a value immediately. Extending it can make
+    /// a retained value visible again until expiration commits its removal.
     /// Does not recover previously coalesced accesses. After shrinking expire-after-access,
     /// the old tolerance's error can exceed the new tolerance, but remains at most one millisecond,
     /// until an actual touch or value replacement. An entry may therefore expire immediately.

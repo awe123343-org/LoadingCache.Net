@@ -431,8 +431,8 @@ internal sealed partial class CacheEngine<TKey, TValue>
                     )
                         return false;
 
-                    // A fixed renewal only advances deadlines. The wheel
-                    // rechecks them under this key at the old due time.
+                    // The previous timestamps remain safe lower bounds.
+                    // Maintenance checks the renewed ages under this key.
                     ((TimedEntry)entry).RenewFixed(value, now, _useFixedWriteSnapshots);
                 }
                 else

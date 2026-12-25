@@ -28,8 +28,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
                     {
                         _policy.BeginPublication(token);
                         AdvanceExpirationForChangesLocked(token);
-                        // Advancing can expire this entry when a change
-                        // shortened a deadline that the wheel already passed.
+                        // An edit may already have made this entry due.
                         ReconcileLatestLocked(token, inline: true);
                         _policy.FinishChanges();
                     }
@@ -64,7 +63,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
     private void ReconcileLocked(Entry entry, bool retired, bool inline = false)
     {
         _policy.Reconcile(entry, retired);
-        if (_expirationWheel is null)
+        if (!_hasExpiration)
             return;
         if (retired)
             RetireExpirationNodeLocked(entry);
@@ -72,12 +71,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
         {
             // Both owners still hold this initial, strong publication.
             // A concurrent access can only move its deadline later.
-            ScheduleDeadlineLocked(
-                _expirationWheel,
-                entry,
-                _expirationNow,
-                GetEntryExpirationDuration(entry)
-            );
+            ScheduleFixedLocked((TimedEntry)entry);
         }
         else
             ScheduleExpirationNodeLocked(entry, _expirationNow);

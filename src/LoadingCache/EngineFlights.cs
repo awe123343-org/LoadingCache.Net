@@ -373,7 +373,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
 
             if (_expirationTimer is not null)
             {
-                RequestExpirationTimer();
+                RequestExpirationTimer(committingFlight: true);
             }
         }
         catch (Exception exception)

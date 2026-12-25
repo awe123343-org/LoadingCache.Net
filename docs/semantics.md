@@ -177,7 +177,14 @@ freshness is independent of TimerWheel progress. Scheduling, rescheduling
 and removal use exact nodes, including on wrap, large jumps and bounded
 continuations. One optional prompt timer schedules the next wake-up.
 
-Runtime fixed-duration changes affect later freshness checks without rewriting original write/access age. Explicit variable-duration changes affect only the validated value version. Old queued observations cannot revive expired/replaced versions.
+Runtime edits to TTL, TTI and refresh apply to subsequent checks against
+the original recorded times. A shorter limit can hide a value immediately,
+including at equality. A longer limit can make a retained value fresh again
+until removal commits. It cannot restore a removed mapping or undo a
+replacement. Changing a limit never traverses the directory. Expired entries
+can still count towards estimated occupancy until bounded maintenance
+reclaims them. Explicit variable-duration changes apply only to the
+validated value version. See [ADR 0023](adr/0023-fixed-expiration.md).
 
 `SetDuration` cannot recover accesses already coalesced under an earlier duration. The timestamp error can therefore remain as large as the old tolerance (still at most one millisecond), even if the new duration allows less, until an actual touch or value replacement. Shrinking TTI can expire an entry whose most recent successful access would otherwise keep it fresh. For example, with a one-day TTI, a hit one millisecond after insertion may be coalesced; immediately shortening TTI to one millisecond then expires the entry. A later actual touch uses the new duration's tolerance. Duration changes never increase the absolute one-millisecond error bound.
 

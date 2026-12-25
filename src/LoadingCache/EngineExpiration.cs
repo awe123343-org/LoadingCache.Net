@@ -8,53 +8,71 @@ internal sealed partial class CacheEngine<TKey, TValue>
     where TKey : notnull
     where TValue : notnull
 {
-    private void SetRefreshAfterWrite(TimeSpan duration)
+    // A read needs a single version of both hard deadlines and the guard
+    // bands derived from them. The refresh threshold shares the write clock.
+    private sealed class Durations(
+        long write,
+        long access,
+        long refresh,
+        long writeBound,
+        long accessBound
+    )
     {
-        ValidateDuration(duration, nameof(duration));
-        ThrowIfDisposed();
-        lock (_gate)
-        {
-            ThrowIfDisposedLocked();
-            long bound = WriteFreshBound(_expireAfterWriteTicks, duration.Ticks);
-            Volatile.Write(ref _refreshAfterWriteTicks, duration.Ticks);
-            Volatile.Write(ref _writeFreshBound, bound);
-        }
+        internal static readonly Durations Disabled = new(-1, -1, -1, -1, -1);
+
+        internal readonly long Write = write;
+        internal readonly long Access = access;
+        internal readonly long Refresh = refresh;
+        internal readonly long WriteBound = writeBound;
+        internal readonly long AccessBound = accessBound;
+
+        internal long Ticks(ExpirationKind kind) =>
+            kind switch
+            {
+                ExpirationKind.Write => Write,
+                ExpirationKind.Access => Access,
+                ExpirationKind.Refresh => Refresh,
+                _ => throw new ArgumentOutOfRangeException(nameof(kind)),
+            };
     }
 
-    // Publish a single limit for the value/write-time snapshot. Crossing either
-    // deadline returns to the exact locked expiry and refresh decisions.
-    private long WriteFreshBound(long write, long refresh) =>
-        ToFreshTimestampBound(
+    private Durations CreateDurations(long write, long access, long refresh)
+    {
+        if (write < 0 && access < 0 && refresh < 0)
+            return Durations.Disabled;
+        long firstWrite =
             write < 0 ? refresh
             : refresh < 0 ? write
-            : Math.Min(write, refresh)
+            : Math.Min(write, refresh);
+        return new Durations(
+            write,
+            access,
+            refresh,
+            ToFreshTimestampBound(firstWrite),
+            ToFreshTimestampBound(access)
         );
+    }
 
     private void SetFixedDuration(ExpirationKind kind, TimeSpan duration)
     {
         ValidateDuration(duration, nameof(duration));
-        ThrowIfDisposed();
-        using SynchronousEvictionScope evictionScope = BeginSynchronousEvictionScope();
-        using (EnterExclusive())
+        while (true)
         {
-            ThrowIfDisposedLocked();
-            if (kind == ExpirationKind.Write)
-            {
-                long bound = WriteFreshBound(duration.Ticks, _refreshAfterWriteTicks);
-                Volatile.Write(ref _expireAfterWriteTicks, duration.Ticks);
-                Volatile.Write(ref _writeFreshBound, bound);
-            }
-            else
-            {
-                long bound = ToFreshTimestampBound(duration.Ticks);
-                Volatile.Write(ref _expireAfterAccessTicks, duration.Ticks);
-                Volatile.Write(ref _expireAfterAccessFreshBound, bound);
-            }
-            RescheduleAllExpirationNodesLocked();
+            ThrowIfDisposed();
+            Durations current = Volatile.Read(ref _durations);
+            if (current.Ticks(kind) == duration.Ticks)
+                break; // A retry can still owe a failed timer submission.
+            Durations next = CreateDurations(
+                kind == ExpirationKind.Write ? duration.Ticks : current.Write,
+                kind == ExpirationKind.Access ? duration.Ticks : current.Access,
+                kind == ExpirationKind.Refresh ? duration.Ticks : current.Refresh
+            );
+            if (Interlocked.CompareExchange(ref _durations, next, current) == current)
+                break;
         }
 
-        evictionScope.Dispatch();
-        RequestExpirationTimer();
+        if (kind != ExpirationKind.Refresh && _fixedAlarm is { } alarm)
+            RequestFixedTimer(alarm);
     }
 
     private TimeSpan? GetExpiresAfter(TKey key, ExpirationKind kind)
@@ -82,7 +100,10 @@ internal sealed partial class CacheEngine<TKey, TValue>
             }
 
             long now = _timeProvider.GetTimestamp();
-            return IsExpired(entry, now) ? TimeSpan.Zero : GetRemainingDuration(entry, now, kind);
+            var durations = Volatile.Read(ref _durations);
+            return IsExpired(entry, now, durations)
+                ? TimeSpan.Zero
+                : GetRemainingDuration(entry, now, kind, durations);
         }
     }
 
@@ -305,9 +326,14 @@ internal sealed partial class CacheEngine<TKey, TValue>
     }
 
     private bool IsExpired(Entry entry, long now) =>
+        IsExpired(entry, now, Volatile.Read(ref _durations));
+
+    private bool IsExpired(Entry entry, long now, Durations durations) =>
         entry is TimedEntry timed
         && (
-            IsFixedExpired(in timed.WriteTimestamp, in timed.AccessTimestamp, now)
+            timed.Retired
+            || timed.DeadlineVersion < 0
+            || IsFixedExpired(in timed.WriteTimestamp, in timed.AccessTimestamp, now, durations)
             || (
                 _expiry is not null
                 && timed.VariableDuration != TimeSpan.MaxValue
@@ -315,247 +341,96 @@ internal sealed partial class CacheEngine<TKey, TValue>
             )
         );
 
-    // Keep the duration acquire before the corresponding timestamp read.
-    // A fixed access touch can advance even while a reader owns the entry.
-    private bool IsFixedExpired(in long write, in long access, long now)
+    // Called with the key and entry held, only for a decision that
+    // retires the mapping. A live refresh instead keeps the mapping and
+    // can still be joined or reattached. An extension may rescue a value
+    // right up to the final check, but cannot reopen a committed removal.
+    private bool IsExpiredForRemovalLocked(Entry entry, long now)
     {
-        long writeTicks = Volatile.Read(ref _expireAfterWriteTicks);
-        if (writeTicks >= 0 && GetElapsedTime(write, now) >= TimeSpan.FromTicks(writeTicks))
-        {
+        Debug.Assert(Monitor.IsEntered(entry.Sync));
+        Durations durations = Volatile.Read(ref _durations);
+        if (!IsExpired(entry, now, durations))
+            return false;
+        if (
+            _expiry is not null
+            || entry.Retired
+            || IsCurrentRefreshFlightSnapshot(entry, entry.RefreshFlight)
+        )
             return true;
-        }
 
-        long accessTicks = Volatile.Read(ref _expireAfterAccessTicks);
-        return accessTicks >= 0 && GetElapsedTime(access, now) >= TimeSpan.FromTicks(accessTicks);
+        var timed = (TimedEntry)entry;
+        // Close the fast read path BEFORE validating the duration again.
+        // Otherwise a reader could observe the extension as a fresh hit
+        // between the expiration decision and the directory unlink.
+        long revision = Interlocked.Exchange(ref timed.DeadlineVersion, -1);
+        bool expired = false;
+        try
+        {
+            var latest = Volatile.Read(ref _durations);
+            expired =
+                (latest == durations && latest.Access < 0)
+                || IsFixedExpired(in timed.WriteTimestamp, in timed.AccessTimestamp, now, latest);
+            return expired;
+        }
+        finally
+        {
+            if (!expired)
+                Volatile.Write(ref timed.DeadlineVersion, revision);
+        }
     }
 
-    private TimeSpan GetRemainingDuration(Entry entry, long now, ExpirationKind kind)
+    // A fixed access touch can advance even while a reader owns the entry.
+    private bool IsFixedExpired(in long write, in long access, long now, Durations durations) =>
+        (durations.Write >= 0 && GetElapsedTime(write, now).Ticks >= durations.Write)
+        || (durations.Access >= 0 && GetElapsedTime(access, now).Ticks >= durations.Access);
+
+    private TimeSpan GetRemainingDuration(
+        Entry entry,
+        long now,
+        ExpirationKind kind,
+        Durations? durations = null
+    )
     {
         var timed = (TimedEntry)entry;
-        TimeSpan duration;
-        long timestamp;
-        switch (kind)
-        {
-            case ExpirationKind.Access:
-                duration = GetConfiguredDuration(ref _expireAfterAccessTicks) ?? TimeSpan.MaxValue;
-                timestamp = timed.AccessTimestamp;
-                break;
-            case ExpirationKind.Write:
-                duration = GetConfiguredDuration(ref _expireAfterWriteTicks) ?? TimeSpan.MaxValue;
-                timestamp = timed.WriteTimestamp;
-                break;
-            case ExpirationKind.Refresh:
-                duration = GetConfiguredDuration(ref _refreshAfterWriteTicks) ?? TimeSpan.MaxValue;
-                timestamp = timed.WriteTimestamp;
-                break;
-            case ExpirationKind.Variable:
-                duration = timed.VariableDuration;
-                timestamp = timed.VariableTimestamp;
-                break;
-            default:
-                throw new ArgumentOutOfRangeException(
-                    nameof(kind),
-                    kind,
-                    "Unknown expiration kind."
-                );
-        }
+        if (kind == ExpirationKind.Variable)
+            return Remaining(timed.VariableTimestamp, now, timed.VariableDuration.Ticks);
+        long timestamp =
+            kind == ExpirationKind.Access ? timed.AccessTimestamp : timed.WriteTimestamp;
+        return Remaining(timestamp, now, (durations ?? Volatile.Read(ref _durations)).Ticks(kind));
+    }
 
-        if (duration == TimeSpan.MaxValue)
-        {
+    private TimeSpan Remaining(long timestamp, long now, long ticks)
+    {
+        if (ticks == long.MaxValue)
             return TimeSpan.MaxValue;
-        }
-
-        TimeSpan elapsed = _timeProvider.GetElapsedTime(timestamp, now);
-        if (elapsed <= TimeSpan.Zero)
-        {
-            return duration;
-        }
-
-        return elapsed >= duration ? TimeSpan.Zero : duration - elapsed;
-    }
-
-    private ITimer CreateExpirationTimer()
-    {
-        static void OnTimer(object? state)
-        {
-            ((CacheEngine<TKey, TValue>)state!).OnExpirationTimer();
-        }
-
-        if (ExecutionContext.IsFlowSuppressed())
-        {
-            // The provider reference is readonly; its thread-safe clock/timer API is used in both lock contexts.
-            // ReSharper disable once InconsistentlySynchronizedField
-            return _timeProvider.CreateTimer(
-                OnTimer,
-                this,
-                Timeout.InfiniteTimeSpan,
-                Timeout.InfiniteTimeSpan
-            );
-        }
-
-        using (ExecutionContext.SuppressFlow())
-        {
-            // The provider reference is readonly; its thread-safe clock/timer API is used in both lock contexts.
-            // ReSharper disable once InconsistentlySynchronizedField
-            return _timeProvider.CreateTimer(
-                OnTimer,
-                this,
-                Timeout.InfiniteTimeSpan,
-                Timeout.InfiniteTimeSpan
-            );
-        }
-    }
-
-    private void RequestExpirationTimer()
-    {
-        // Mutations already own an eviction scope. Only advancing the wheel
-        // during an actual rearm can create a second batch of notifications.
-        ITimer? timer = _expirationTimer;
-        if (timer is null)
-        {
-            return;
-        }
-
-        using SynchronousEvictionScope evictionScope = BeginSynchronousEvictionScope();
-        try
-        {
-            lock (_expirationTimerGate)
-            {
-                if (_disposed != 0)
-                {
-                    return;
-                }
-
-                TimeSpan delay;
-                long armRevision;
-                lock (_gate)
-                {
-                    if (_disposed != 0 || _expirationWheel is null)
-                    {
-                        return;
-                    }
-
-                    AdvanceExpirationLocked(GetExpirationNowLocked());
-                    delay = GetTimerDelay(_expirationWheel);
-                    armRevision = ++_expirationArmRevision;
-                }
-
-                if (Volatile.Read(ref _expirationTimerRunning) != 0)
-                {
-                    Volatile.Write(ref _expirationTimerRearmRequested, 1);
-                    return;
-                }
-
-                // All timer arm submissions are serialized by _expirationTimerGate.
-                // The revision is captured while holding _gate, so a later request
-                // cannot submit an older delay after a newer request has changed the
-                // wheel.
-                if (armRevision != Volatile.Read(ref _expirationArmRevision))
-                {
-                    return;
-                }
-
-                InvokeHook(_testHooks?.BeforeExpirationTimerArm);
-                if (_disposed != 0)
-                {
-                    return;
-                }
-
-                try
-                {
-                    timer.Change(delay, Timeout.InfiniteTimeSpan);
-                }
-                catch (ObjectDisposedException)
-                {
-                    // Disposal wins the race with a prompt re-arm.  The cache is
-                    // already fenced and no late timer callback may publish state.
-                }
-            }
-        }
-        finally
-        {
-            // Expiration advancement may detach entries while holding the gate;
-            // reliable eviction callbacks run only after this method has left
-            // every internal lock and before its caller observes completion.
-            evictionScope.Dispatch();
-        }
-    }
-
-    private void OnExpirationTimer()
-    {
-        if (Volatile.Read(ref _disposed) != 0)
-        {
-            return;
-        }
-
-        if (Interlocked.Exchange(ref _expirationTimerRunning, 1) != 0)
-        {
-            Volatile.Write(ref _expirationTimerRearmRequested, 1);
-            return;
-        }
-
-        try
-        {
-            // A maintenance pass can discover a new earlier deadline while a
-            // write races with the timer callback.  Re-arm at most once in the
-            // same callback; the next timer tick handles another bounded pass.
-            for (int pass = 0; pass < 2; pass++)
-            {
-                if (Volatile.Read(ref _disposed) != 0)
-                {
-                    break;
-                }
-
-                Volatile.Write(ref _expirationTimerRearmRequested, 0);
-                try
-                {
-                    CleanUp();
-                }
-                catch (ObjectDisposedException)
-                {
-                    break;
-                }
-
-                if (Volatile.Read(ref _expirationTimerRearmRequested) == 0)
-                {
-                    break;
-                }
-            }
-        }
-        finally
-        {
-            Volatile.Write(ref _expirationTimerRunning, 0);
-            if (Volatile.Read(ref _disposed) == 0)
-            {
-                RequestExpirationTimer();
-            }
-        }
+        long elapsed = GetElapsedTime(timestamp, now).Ticks;
+        return TimeSpan.FromTicks(elapsed <= 0 ? ticks : Math.Max(0, ticks - elapsed));
     }
 
     private void AdvanceExpirationLocked()
     {
-        if (_expirationWheel is not null)
-            AdvanceExpirationLocked(GetExpirationNowLocked());
+        if (_hasExpiration)
+            AdvanceExpirationLocked(_timeProvider.GetTimestamp());
     }
 
     // The changes behind this pass are already visible to readers. A custom
     // clock that throws must not keep them from the policy, so follow them at
-    // the last sample. The next pass advances the wheel.
+    // the last sample. The next pass samples the clock again.
     private void AdvanceExpirationForChangesLocked(Entry? publication = null)
     {
-        if (_expirationWheel is null)
+        if (!_hasExpiration)
             return;
         try
         {
             // An inline publication already sampled the system clock.
             // Another owner may have advanced further since that sample.
-            long? sample =
+            long sample =
                 publication is TimedEntry { PublicationPending: true } timed
                 && ReferenceEquals(_timeProvider, TimeProvider.System)
-                && timed.WriteTimestamp >= _expirationTimestamp
+                && unchecked(timed.WriteTimestamp - _expirationTimestamp) >= 0
                     ? timed.WriteTimestamp
-                    : null;
-            AdvanceExpirationLocked(GetExpirationNowLocked(sample));
+                    : _timeProvider.GetTimestamp();
+            AdvanceExpirationLocked(sample, opportunistic: true);
         }
         catch (Exception)
         {
@@ -563,14 +438,17 @@ internal sealed partial class CacheEngine<TKey, TValue>
         }
     }
 
-    private void AdvanceExpirationLocked(ulong now)
+    private void AdvanceExpirationLocked(long timestamp, bool opportunistic = false)
     {
+        _expirationTimestamp = timestamp;
         TimerWheel<Entry>? wheel = _expirationWheel;
         if (wheel is null)
         {
+            AdvanceFixedExpirationLocked(opportunistic);
             return;
         }
 
+        ulong now = GetWheelTimeLocked(timestamp);
         if (now < wheel.CurrentTime)
         {
             now = wheel.CurrentTime;
@@ -644,46 +522,15 @@ internal sealed partial class CacheEngine<TKey, TValue>
     // With key stripes the policy owner follows the recorded change instead.
     private void ScheduleDeadlineLocked(Entry entry)
     {
-        if (_expirationWheel is null || HasKeyStripes)
+        if (!_hasExpiration || HasKeyStripes)
             return;
-        ulong now = GetExpirationNowLocked();
-        AdvanceExpirationLocked(now);
-        ScheduleExpirationNodeLocked(entry, now);
+        AdvanceExpirationLocked();
+        ScheduleExpirationNodeLocked(entry, _expirationNow);
     }
 
-    private static TimeSpan GetTimerDelay(TimerWheel<Entry> wheel)
+    private ulong GetWheelTimeLocked(long timestamp)
     {
-        ulong delay = wheel.GetNextDelay();
-        if (delay == ulong.MaxValue)
-        {
-            return Timeout.InfiniteTimeSpan;
-        }
-
-        TimeSpan duration =
-            delay > long.MaxValue
-                ? TimeSpan.MaxValue
-                : TimeSpan.FromMilliseconds((long)delay * NormalizedExpirationTickMilliseconds);
-        return ClampTimerDueTime(duration);
-    }
-
-    private ulong GetExpirationNowLocked(long? sample = null)
-    {
-        if (!_expirationClockInitialized)
-        {
-            // The provider reference is readonly; its thread-safe clock/timer API is used in both lock contexts.
-            // ReSharper disable once InconsistentlySynchronizedField
-            _expirationOriginTimestamp = _timeProvider.GetTimestamp();
-            _expirationClockInitialized = true;
-            _expirationNow = 0;
-        }
-
-        // The provider reference is readonly; its thread-safe clock/timer API is used in both lock contexts.
-        // ReSharper disable once InconsistentlySynchronizedField
-        _expirationTimestamp = sample ?? _timeProvider.GetTimestamp();
-        TimeSpan elapsed = _timeProvider.GetElapsedTime(
-            _expirationOriginTimestamp,
-            _expirationTimestamp
-        );
+        TimeSpan elapsed = _timeProvider.GetElapsedTime(_expirationOriginTimestamp, timestamp);
         if (elapsed <= TimeSpan.Zero)
         {
             return _expirationNow;
@@ -700,14 +547,6 @@ internal sealed partial class CacheEngine<TKey, TValue>
 
     private void ScheduleExpirationNodeLocked(Entry entry, ulong normalizedNow)
     {
-        TimerWheel<Entry>? wheel = _expirationWheel;
-        if (wheel is null)
-        {
-            return;
-        }
-
-        ulong now = normalizedNow < wheel.CurrentTime ? wheel.CurrentTime : normalizedNow;
-
         if (!_entries.IsCurrent(entry) || !Volatile.Read(ref entry.IsReady))
         {
             RetireExpirationNodeLocked(entry);
@@ -738,7 +577,14 @@ internal sealed partial class CacheEngine<TKey, TValue>
             collected =
                 (_weakKeys && !entry.TryGetKey(out _))
                 || (_weakValues && !entry.TryGetValue(out _));
-            remaining = collected ? TimeSpan.Zero : GetEntryExpirationDuration(entry);
+            if (!collected && _expiry is null)
+            {
+                ScheduleFixedLocked((TimedEntry)entry);
+                return;
+            }
+            remaining = collected
+                ? TimeSpan.Zero
+                : GetRemainingDuration(entry, _expirationTimestamp, ExpirationKind.Variable);
         }
 
         if (collected)
@@ -748,7 +594,8 @@ internal sealed partial class CacheEngine<TKey, TValue>
             return;
         }
 
-        ScheduleDeadlineLocked(wheel, entry, now, remaining);
+        var wheel = _expirationWheel!;
+        ScheduleDeadlineLocked(wheel, entry, Math.Max(normalizedNow, wheel.CurrentTime), remaining);
     }
 
     private void ScheduleDeadlineLocked(
@@ -783,35 +630,109 @@ internal sealed partial class CacheEngine<TKey, TValue>
         }
     }
 
-    private void RescheduleAllExpirationNodesLocked()
+    private void ScheduleFixedLocked(TimedEntry entry)
     {
-        if (_expirationWheel is null)
-        {
-            return;
-        }
+        _writeOrder?.Schedule(entry, entry.WriteTimestamp);
+        _accessOrder?.Schedule(entry, Volatile.Read(ref entry.AccessTimestamp));
+    }
 
-        ulong normalizedNow = GetExpirationNowLocked();
-        AdvanceExpirationLocked(normalizedNow);
-
-        foreach (Entry entry in _entries.Snapshot())
+    // The two roots bound every deadline in the cache. A duration change
+    // only changes the comparison, even with a full backlog of older events.
+    private void AdvanceFixedExpirationLocked(bool opportunistic)
+    {
+        long now = _expirationTimestamp;
+        int budget = ExpirationAdvanceBudget;
+        while (budget > 0)
         {
-            ScheduleExpirationNodeLocked(entry, normalizedNow);
+            Durations durations = Volatile.Read(ref _durations);
+            if (
+                _writeOrder?.OldestBound is { } write
+                && GetElapsedTime(write, now).Ticks >= durations.Write
+            )
+            {
+                if (!_writeOrder.SweepBlock(this, now, durations.Write, opportunistic, ref budget))
+                    return;
+            }
+            else if (
+                _accessOrder?.OldestBound is { } access
+                && GetElapsedTime(access, now).Ticks >= durations.Access
+            )
+            {
+                if (
+                    !_accessOrder.SweepBlock(this, now, durations.Access, opportunistic, ref budget)
+                )
+                    return;
+            }
+            else
+                break;
         }
+    }
+
+    // Renewals and TTI touches can advance without updating the index.
+    // Validate the identity and both live clocks before any retirement.
+    private bool TryExpireFixedLocked(TimedEntry entry, long now, bool opportunistic)
+    {
+        // A writer can leave a busy candidate for a later pass. Explicit
+        // cleanup and the scheduler still guarantee progress.
+        object owner = KeyOwner(entry.Hash);
+        if (!EnterExpirationLock(owner, opportunistic))
+            return false;
+        try
+        {
+            if (!EnterExpirationLock(entry.Sync, opportunistic))
+                return false;
+            try
+            {
+                if (entry.Retired || entry.PolicyDetached || !_entries.IsCurrent(entry))
+                    RetireExpirationNodeLocked(entry);
+                else if (
+                    (_weakKeys && !entry.TryGetKey(out _))
+                    || (_weakValues && !entry.TryGetValue(out _))
+                )
+                    RemoveCurrentEntryLocked(entry, collected: true);
+                else if (IsExpiredForRemovalLocked(entry, now))
+                    RemoveExpiredEntryLocked(entry);
+                else
+                    ScheduleFixedLocked(entry);
+                return true;
+            }
+            finally
+            {
+                Monitor.Exit(entry.Sync);
+            }
+        }
+        finally
+        {
+            Monitor.Exit(owner);
+        }
+    }
+
+    private static bool EnterExpirationLock(object owner, bool opportunistic)
+    {
+        if (opportunistic)
+            return Monitor.TryEnter(owner);
+        Monitor.Enter(owner);
+        return true;
     }
 
     private void RetireExpirationNodeLocked(Entry entry)
     {
-        // The wheel belongs to the policy owner. A key owner has recorded, or
-        // is about to record, the change that brings it here.
-        TimerWheel<Entry>? wheel = _expirationWheel;
+        // The key owner records structural changes for policy replay.
         if (
-            wheel is null
+            !_hasExpiration
             || (HasKeyStripes && !Monitor.IsEntered(_gate))
-            || entry is not TimedEntry { TimerNode: { } node } timed
+            || entry is not TimedEntry timed
         )
+            return;
+
+        if (_expirationWheel is not { } wheel)
         {
+            _writeOrder?.Remove(timed);
+            _accessOrder?.Remove(timed);
             return;
         }
+        if (timed.TimerNode is not { } node)
+            return;
 
         // Only a linked node belongs exclusively to the wheel. An advance
         // can still hold a detached due node, which must retire for good.
@@ -827,6 +748,8 @@ internal sealed partial class CacheEngine<TKey, TValue>
 
     private void ResetExpirationStateLocked()
     {
+        _writeOrder?.Clear();
+        _accessOrder?.Clear();
         TimerWheel<Entry>? wheel = _expirationWheel;
         if (wheel is null)
         {
@@ -837,16 +760,37 @@ internal sealed partial class CacheEngine<TKey, TValue>
         // Drain any remaining bucket links and continuation work independently.
         // Due batches are consumed synchronously under this same engine gate.
         wheel.RetireAll();
-        ulong now = GetExpirationNowLocked();
+        ulong now = GetWheelTimeLocked(_timeProvider.GetTimestamp());
         _expirationWheel = new TimerWheel<Entry>(now);
     }
 
     private void AssertExpirationInvariantsLocked(bool quiescent)
     {
+        _writeOrder?.AssertInvariants();
+        _accessOrder?.AssertInvariants();
         _expirationWheel?.AssertInvariants();
+        int writes = 0;
+        int accesses = 0;
         int scheduled = 0;
         foreach (Entry entry in _entries.Snapshot())
         {
+            if (entry is TimedEntry fixedEntry)
+            {
+                if (fixedEntry.WriteIndex != 0)
+                    writes++;
+                if (fixedEntry.AccessIndex != 0)
+                    accesses++;
+                if (
+                    quiescent
+                    && entry.IsReady
+                    && !entry.PolicyDetached
+                    && (
+                        (_writeOrder is not null && fixedEntry.WriteIndex == 0)
+                        || (_accessOrder is not null && fixedEntry.AccessIndex == 0)
+                    )
+                )
+                    throw new InvalidOperationException("Missing fixed expiration index.");
+            }
             if (entry is not TimedEntry { TimerNode: { } node })
             {
                 continue;
@@ -865,40 +809,17 @@ internal sealed partial class CacheEngine<TKey, TValue>
             }
         }
 
-        if (quiescent && scheduled != (_expirationWheel?.Count ?? 0))
-        {
-            throw new InvalidOperationException("Entry and timer wheel membership differ.");
-        }
-    }
-
-    private TimeSpan GetEntryExpirationDuration(Entry entry)
-    {
-        long timestamp = _expirationTimestamp;
-        TimeSpan minimum = TimeSpan.MaxValue;
-        long writeTicks = Volatile.Read(ref _expireAfterWriteTicks);
-        if (writeTicks >= 0)
-        {
-            minimum = GetRemainingDuration(entry, timestamp, ExpirationKind.Write);
-        }
-
-        long accessTicks = Volatile.Read(ref _expireAfterAccessTicks);
-        if (accessTicks >= 0)
-        {
-            TimeSpan access = GetRemainingDuration(entry, timestamp, ExpirationKind.Access);
-            minimum = access < minimum ? access : minimum;
-        }
-
         if (
-            _expiry is not null
-            && entry is TimedEntry timed
-            && timed.VariableDuration != TimeSpan.MaxValue
+            quiescent
+            && (
+                scheduled != (_expirationWheel?.Count ?? 0)
+                || writes != (_writeOrder?.Count ?? 0)
+                || accesses != (_accessOrder?.Count ?? 0)
+            )
         )
         {
-            TimeSpan variable = GetRemainingDuration(entry, timestamp, ExpirationKind.Variable);
-            minimum = variable < minimum ? variable : minimum;
+            throw new InvalidOperationException("Entry and expiration index membership differ.");
         }
-
-        return minimum;
     }
 
     private static ulong AddExpirationTicks(ulong now, TimeSpan remaining)
@@ -917,45 +838,6 @@ internal sealed partial class CacheEngine<TKey, TValue>
         }
         ulong maximum = ulong.MaxValue - now;
         return delta > maximum ? ulong.MaxValue : now + delta;
-    }
-
-    private static TimeSpan ClampTimerDueTime(TimeSpan duration)
-    {
-        if (duration <= TimeSpan.Zero)
-        {
-            return TimeSpan.Zero;
-        }
-
-        // System.Threading.Timer and the TimeProvider timer implementations
-        // accept a finite due time only up to UInt32.MaxValue - 1 ms.
-        TimeSpan bclMaximum = TimeSpan.FromMilliseconds(uint.MaxValue - 1d);
-        return duration > bclMaximum ? bclMaximum : duration;
-    }
-
-    private void StopExpirationTimer()
-    {
-        ITimer? timer = _expirationTimer;
-        if (!_enableExpirationScheduler || timer is null)
-        {
-            return;
-        }
-
-        lock (_expirationTimerGate)
-        {
-            try
-            {
-                timer.Change(Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
-            }
-            catch (ObjectDisposedException) { }
-
-            timer.Dispose();
-        }
-    }
-
-    private static TimeSpan? GetConfiguredDuration(ref long ticks)
-    {
-        long value = Volatile.Read(ref ticks);
-        return value < 0 ? null : TimeSpan.FromTicks(value);
     }
 
     private static void TouchWithoutLock(Entry entry, long now)
