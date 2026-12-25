@@ -221,11 +221,15 @@ key owner protects the following transitions.
    current epoch, a live entry and an open engine. Set publication
    pending, initialise the value, release the ready flag, finish the
    policy write and release the pending flag. Entry-only replacements
-   cannot pass the pending check before this commit. With no waiter,
-   a striped installation can retire after recording the write. Its
-   scope handles scheduling before the installer returns. A coordinated
-   load also retains the permit through any pending FIFO handoff.
-   Errors, supersession and overlap use the shared terminal path.
+   cannot pass the pending check before this commit. A striped installer
+   without waiters can finish once the journal and any confirmed alarm
+   cover the publication. If the alarm needs submission, keep the permit
+   and pin the live identity until the call returns outside the locks.
+   Failure reclaims only the same entry, epoch and publication revision.
+   Use the original hash to release the permit even if admission rejected
+   and recycled the entry. A coordinated load retains its permit through
+   any pending FIFO handoff. Loader errors, supersession and joins use
+   the shared terminal path.
 4. Detached reservations still count. Disposal terminates shared
    promises. A private load promoted after that snapshot observes
    closure itself. Only the last retirement after cancellation may

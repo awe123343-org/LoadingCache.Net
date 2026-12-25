@@ -152,9 +152,12 @@ internal sealed partial class CacheEngine<TKey, TValue>
         }
     }
 
+    private bool IsAlarmConfirmed(FixedAlarm alarm) =>
+        Volatile.Read(ref alarm.Armed)?.Covers(Volatile.Read(ref _durations)) == true;
+
     private void RequestFixedTimer(FixedAlarm alarm, bool committingFlight = false)
     {
-        if (Volatile.Read(ref alarm.Armed)?.Covers(Volatile.Read(ref _durations)) == true)
+        if (IsAlarmConfirmed(alarm))
             return;
         lock (alarm)
         {

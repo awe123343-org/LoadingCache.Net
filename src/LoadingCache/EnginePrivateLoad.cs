@@ -99,7 +99,9 @@ internal sealed partial class CacheEngine<TKey, TValue>
         using SynchronousEvictionScope evictionScope = BeginSynchronousEvictionScope(
             completePolicyWrites: false
         );
-        using (EnterPublication(entry.Hash, out force))
+        uint hash = entry.Hash;
+        long rollbackRevision = 0;
+        using (EnterPublication(hash, out force))
         {
             // All removals retire this identity. A helper may have taken
             // over its completion, even if the mapping has since changed.
@@ -119,26 +121,42 @@ internal sealed partial class CacheEngine<TKey, TValue>
             {
                 // The same release stores as a ready Put guard the first
                 // value and exclude resident writers until policy commit.
+                long revision;
                 try
                 {
                     entry.PublicationPending = true;
                     entry.SetPublication(value, false, weight, timestamp, duration);
+                    revision = entry.PublicationRevision;
                     PublishReadyLocked(entry, value, timestamp);
                 }
                 catch
                 {
-                    FinishPrivateLocked(entry, start, CacheCounterKind.LoadFailures);
+                    RecordPrivateResult(start, CacheCounterKind.LoadFailures);
+                    ReleasePrivateLocked(hash);
                     RemoveCurrentEntryLocked(entry);
                     throw;
                 }
 
-                // Key-stripe writes leave through ExitKey on return. Only
-                // coordinated configurations can still own a FIFO handoff.
                 if (HasKeyStripes || !_policy.HasPendingWrites)
                 {
-                    FinishPrivateLocked(entry, start, CacheCounterKind.LoadSuccesses);
-                    ThrowIfDisposed();
-                    return value;
+                    // Confirm only after publishing the journal record
+                    // and lowering any earlier alarm bound.
+                    if (_fixedAlarm is not { } alarm || IsAlarmConfirmed(alarm))
+                    {
+                        RecordPrivateResult(start, CacheCounterKind.LoadSuccesses);
+                        ReleasePrivateLocked(hash);
+                        ThrowIfDisposed();
+                        return value;
+                    }
+
+                    // An uncovered publication can still fail outside
+                    // the stripe. Pin only that identity for rollback.
+                    if (!entry.Retired)
+                    {
+                        entry.KeepIdentityLocked();
+                        rollbackRevision = revision;
+                    }
+                    RecordPrivateResult(start, CacheCounterKind.LoadSuccesses);
                 }
             }
         }
@@ -149,19 +167,33 @@ internal sealed partial class CacheEngine<TKey, TValue>
             return shared.Wait();
         }
 
-        // No further join is possible. Keep the permit through the write
-        // handoff and serialize final delivery against shutdown.
+        // No further join is possible. Hold the permit through the timer
+        // or FIFO handoff. A rejected admission may already have returned
+        // the entry to its stripe, so use the original hash for release.
         bool disposed;
         try
         {
-            CompletePolicyWriteBoundary(force);
+            if (_fixedAlarm is { } pending)
+            {
+                RequestFixedTimer(pending, committingFlight: true);
+                rollbackRevision = 0;
+            }
+            else
+                CompletePolicyWriteBoundary(force);
         }
         finally
         {
             bool close;
-            using (EnterKey(entry.Hash))
+            using (EnterKey(hash, rollbackRevision == 0 ? 0 : 1))
             {
-                FinishPrivateLocked(entry, start, CacheCounterKind.LoadSuccesses);
+                if (_fixedAlarm is null)
+                    RecordPrivateResult(start, CacheCounterKind.LoadSuccesses);
+                ReleasePrivateLocked(hash);
+                if (rollbackRevision != 0)
+                {
+                    lock (entry.Sync)
+                        TryRollbackPublicationLocked(entry, rollbackRevision);
+                }
                 disposed = _disposed != 0;
                 close = TryClaimShutdownSourceLocked();
             }
@@ -172,14 +204,18 @@ internal sealed partial class CacheEngine<TKey, TValue>
         return value;
     }
 
-    private void FinishPrivateLocked(Entry entry, long start, CacheCounterKind outcome)
+    private void RecordPrivateResult(long start, CacheCounterKind outcome)
     {
         if (_counters is not null)
         {
             RecordDuration(start);
             RecordCounter(outcome);
         }
-        var stripe = ForHash(entry.Hash);
+    }
+
+    private void ReleasePrivateLocked(uint hash)
+    {
+        var stripe = ForHash(hash);
         stripe.Reserved--;
         ReleaseSingleLoadLocked();
         stripe.Executing--;

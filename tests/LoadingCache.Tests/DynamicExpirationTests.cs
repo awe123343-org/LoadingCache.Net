@@ -764,6 +764,123 @@ public sealed class DynamicExpirationTests
     }
 
     [Test]
+    [Arguments("original")]
+    [Arguments("put")]
+    [Arguments("refresh")]
+    [Arguments("clear")]
+    public async Task AFailedColdAlarmCanOnlyRollBackItsOwnPublication(string newer)
+    {
+        var clock = new FakeTimeProvider();
+        await using var paused = new BlockingTestHook(Watchdog);
+        Action? beforeArm = null;
+        await using var engine = Create(
+            clock,
+            new LoadingCacheTestHooks
+            {
+                BeforeExpirationTimerArm = () =>
+                    Interlocked.Exchange(ref beforeArm, null)?.Invoke(),
+            },
+            scheduler: true,
+            supportsRefresh: newer == "refresh"
+        );
+        engine.Policy.ExpireAfterWrite!.SetDuration(Second * 2);
+        beforeArm = () =>
+        {
+            paused.Invoke();
+            throw new IOException("Cold timer rejected");
+        };
+        Task<int> owner = Task.Run(() => engine.GetOrAdd(1, _ => 11));
+        try
+        {
+            await paused.Entered.WaitAsync(Watchdog);
+            engine.ReservedLoadCount.Should().Be(1);
+            engine.Policy.TryGetQuietly(1, out int original).Should().BeTrue();
+            original.Should().Be(11);
+            clock.Advance(Second);
+            if (newer == "refresh")
+            {
+                int value = await engine.RefreshAsync(
+                    1,
+                    (_, _) => Task.FromResult(-1),
+                    (_, _, _) => Task.FromResult(22)
+                );
+                value.Should().Be(22);
+            }
+            else if (newer != "original")
+            {
+                if (newer == "clear")
+                    engine.Clear();
+                engine.Put(1, 22);
+            }
+        }
+        finally
+        {
+            paused.Release();
+        }
+        Func<Task> completion = () => owner.WaitAsync(Watchdog);
+        await completion.Should().ThrowExactlyAsync<IOException>();
+        paused.TimedOut.Should().BeFalse();
+        engine.ReservedLoadCount.Should().Be(0);
+        engine.GetStatistics().TotalLoadTime.Should().Be(TimeSpan.Zero);
+        bool found = engine.Policy.TryGetQuietly(1, out int live);
+        found.Should().Be(newer != "original");
+        if (found)
+            live.Should().Be(22);
+        clock.Advance(Second * 2);
+        engine.EstimatedCount.Should().Be(0);
+        engine.AssertInvariants();
+    }
+
+    [Test]
+    public async Task AJoinedColdLoadSharesAnAlarmFailure()
+    {
+        var clock = new FakeTimeProvider();
+        await using var paused = new BlockingTestHook(Watchdog);
+        Action? beforeArm = null;
+        await using var engine = Create(
+            clock,
+            new LoadingCacheTestHooks
+            {
+                BeforeExpirationTimerArm = () =>
+                    Interlocked.Exchange(ref beforeArm, null)?.Invoke(),
+            },
+            scheduler: true
+        );
+        engine.Policy.ExpireAfterWrite!.SetDuration(Second);
+        beforeArm = () => throw new IOException("Timer rejected");
+        Task<int> owner = Task.Run(() => engine.GetOrAdd(1, _ =>
+            {
+                paused.Invoke();
+                return 11;
+            }));
+        await paused.Entered.WaitAsync(Watchdog);
+        Task<int> joiner = Task.Run(() => engine.GetOrAdd(1, _ => -1));
+        try
+        {
+            SpinWait
+                .SpinUntil(() => engine.GetStatistics().CoalescedWaiters == 1, Watchdog)
+                .Should()
+                .BeTrue();
+        }
+        finally
+        {
+            paused.Release();
+        }
+        Func<Task> first = () => owner.WaitAsync(Watchdog);
+        Func<Task> second = () => joiner.WaitAsync(Watchdog);
+        await first.Should().ThrowExactlyAsync<IOException>();
+        await second.Should().ThrowExactlyAsync<IOException>();
+        paused.TimedOut.Should().BeFalse();
+        engine.GetStatistics().LoadsStarted.Should().Be(1);
+        engine.ReservedLoadCount.Should().Be(0);
+        engine.EstimatedCount.Should().Be(0);
+        engine.GetOrAdd(1, _ => 22).Should().Be(22);
+        clock.Advance(Second);
+        engine.EstimatedCount.Should().Be(0);
+        engine.AssertInvariants();
+    }
+
+    [Test]
     [Arguments(false)]
     [Arguments(true)]
     public async Task RestoringAnExpiredRefreshRearmsTheScheduler(bool timeout)

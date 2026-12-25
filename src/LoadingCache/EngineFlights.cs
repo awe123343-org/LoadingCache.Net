@@ -431,6 +431,21 @@ internal sealed partial class CacheEngine<TKey, TValue>
         CompletePromise(flight, default!, exception, canceled);
     }
 
+    // Both shared and private loads can fail after making the value
+    // visible. The key and entry owners protect the exact publication.
+    private bool TryRollbackPublicationLocked(Entry entry, long revision)
+    {
+        if (
+            entry.Epoch != _epoch
+            || entry.PublicationRevision != revision
+            || !_entries.IsCurrent(entry)
+        )
+            return false;
+        _testHooks?.BeforeEntryPublicationCommit?.Invoke(entry.Sync);
+        RemoveCurrentEntryLocked(entry);
+        return true;
+    }
+
     private void CompleteClaimedFailure(
         Flight flight,
         Exception exception,
@@ -453,18 +468,13 @@ internal sealed partial class CacheEngine<TKey, TValue>
             {
                 lock (publishedEntry.Sync)
                 {
+                    removedPublication = TryRollbackPublicationLocked(
+                        publishedEntry,
+                        publishedRevision
+                    );
                     if (
-                        publishedEntry.Epoch == _epoch
-                        && publishedEntry.PublicationRevision == publishedRevision
-                        && _entries.IsCurrent(publishedEntry)
-                    )
-                    {
-                        _testHooks?.BeforeEntryPublicationCommit?.Invoke(publishedEntry.Sync);
-                        RemoveCurrentEntryLocked(publishedEntry);
-                        removedPublication = true;
-                    }
-                    else if (
-                        flight is AsyncFlight asyncFlight
+                        !removedPublication
+                        && flight is AsyncFlight asyncFlight
                         && publishedEntry.Epoch == _epoch
                         && _entries.IsCurrent(publishedEntry)
                     )

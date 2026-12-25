@@ -286,21 +286,21 @@ internal sealed partial class CacheEngine<TKey, TValue> : IDisposable
                     MaintenanceScheduler: null,
                 }
             && (!options.EnableExpirationScheduler || (_hasExpiration && options.Expiry is null));
-        // A scheduling failure must still be able to roll back a publication.
-        _deferSyncFlight =
-            independent
-            && !options.EnableExpirationScheduler
-            && _loadTimeoutTicks < 0
-            && _testHooks?.AfterFlightInstalled is null;
         // A replacement can publish a removal and an insertion under
         // the same key lock. Tiny or irregular internal buffers keep
         // their configured FIFO instead of rounding up their bound.
         int maximum = options.MaximumSize ?? options.MaximumResidentCount!.Value;
         int journalCapacity = options.MaintenanceWriteBufferCapacity
             ?? ConcurrentWriteCapacity(maximum);
-        independent &=
+        bool canStripe =
             journalCapacity >= 4 * MinimumStripeCount
             && System.Numerics.BitOperations.IsPow2(journalCapacity);
+        _deferSyncFlight =
+            independent
+            && (!options.EnableExpirationScheduler || canStripe)
+            && _loadTimeoutTicks < 0
+            && _testHooks?.AfterFlightInstalled is null;
+        independent &= canStripe;
         int stripes = independent ? KeyStripeCount(journalCapacity, processorStripes) : 1;
         _stripeCapacity = independent ? journalCapacity / stripes : 0;
         _singleLoadLimit = independent

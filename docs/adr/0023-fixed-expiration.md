@@ -130,6 +130,14 @@ keep the timer owner busy indefinitely. Only a successful submission
 can publish a confirmation. An overdue batch gets a separate timer
 tick to avoid synchronous cleanup in the setter on a custom clock.
 
+An uncontended synchronous load can keep the result on its stack.
+After journaling the publication and lowering any earlier alarm bounds,
+the installer checks the confirmation. With coverage it can return.
+Otherwise it keeps the execution permit and pins the published identity
+across timer submission. Failure rolls back only that entry, epoch and
+publication revision. A join before publication still shares the flight
+and its terminal result.
+
 ## Costs
 
 One small configuration object per changed duration and linear index
