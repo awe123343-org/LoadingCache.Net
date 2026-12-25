@@ -40,7 +40,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
         }
 
         evictionScope.Dispatch();
-        RequestExpirationTimer();
+        RequestExpirationTimer(refreshBounds: true);
     }
 
     private bool RequestPolicyMaintenance()

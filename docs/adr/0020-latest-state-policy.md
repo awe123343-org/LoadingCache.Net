@@ -127,7 +127,11 @@ shared flight instead, which the listener can start.
 | Bulk loader         | Reserves several keys and orders extras against mutations |
 | Weak keys or values | Collection changes identity outside any write             |
 | Owned values        | Exact lifetime accounting                                 |
-| Prompt expiration   | Arms a timer from the next deadline                       |
+| Prompt variable expiry | Arms a timer from the next wheel deadline               |
+
+[ADR 0023](0023-fixed-expiration.md) extends independent mutations to
+prompt fixed expiry. A confirmed earlier alarm can cover new entries
+before the policy owner replays them.
 
 ## Alternatives rejected by measurement
 

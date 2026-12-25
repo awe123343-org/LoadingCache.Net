@@ -9,9 +9,14 @@ public sealed class DynamicExpirationTests
     private static readonly TimeSpan Second = TimeSpan.FromSeconds(1);
 
     [Test]
-    [Arguments(false)]
-    [Arguments(true)]
-    public async Task ADelayedWriterCannotBlockAnEditOrHideAnOlderDeadline(bool access)
+    [Arguments(false, false)]
+    [Arguments(true, false)]
+    [Arguments(false, true)]
+    [Arguments(true, true)]
+    public async Task ADelayedWriterCannotBlockAnEditOrHideAnOlderDeadline(
+        bool access,
+        bool scheduler
+    )
     {
         var clock = new FakeTimeProvider();
         await using var paused = new BlockingTestHook(Watchdog);
@@ -20,12 +25,13 @@ public sealed class DynamicExpirationTests
             clock,
             new LoadingCacheTestHooks
             {
-                BeforePolicyChange = () =>
+                BeforeEntryPublicationCommit = _ =>
                 {
                     if (Interlocked.Increment(ref changes) == 1)
                         paused.Invoke();
                 },
-            }
+            },
+            scheduler
         );
 
         Task first = Task.Run(() => engine.Put(1, 1));
@@ -48,7 +54,8 @@ public sealed class DynamicExpirationTests
         }
         paused.TimedOut.Should().BeFalse();
         clock.Advance(Second);
-        engine.CleanUp();
+        if (!scheduler)
+            engine.CleanUp();
         engine.EstimatedCount.Should().Be(1);
         engine.Policy.TryGetQuietly(2, out _).Should().BeTrue();
         Policy(engine, access).SetDuration(TimeSpan.MaxValue);
@@ -368,6 +375,109 @@ public sealed class DynamicExpirationTests
     }
 
     [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public void EarlierAlarmCoversRenewalsAndLaterLoads(bool access)
+    {
+        var clock = new FakeTimeProvider();
+        int arms = 0;
+        using var engine = Create(
+            clock,
+            new LoadingCacheTestHooks
+            {
+                BeforeExpirationTimerArm = () => Interlocked.Increment(ref arms),
+            },
+            scheduler: true
+        );
+        Policy(engine, access).SetDuration(Second * 2);
+        engine.Put(1, 1);
+        int installed = arms;
+        clock.Advance(Second);
+        engine.Put(1, 2);
+        engine.GetOrAdd(2, key => key).Should().Be(2);
+        engine.Put(3, 3);
+        arms.Should().Be(installed);
+
+        clock.Advance(Second);
+        engine.EstimatedCount.Should().Be(3);
+        engine.Policy.TryGetQuietly(1, out int value).Should().BeTrue();
+        value.Should().Be(2);
+        clock.Advance(Second);
+        engine.EstimatedCount.Should().Be(0);
+        engine.GetStatistics().ExpiredRemovals.Should().Be(3);
+        engine.AssertInvariants();
+    }
+
+    [Test]
+    public async Task ScheduledPublicationsCanFinishAheadOfPolicyReplay()
+    {
+        var clock = new FakeTimeProvider();
+        await using var paused = new BlockingTestHook(Watchdog);
+        await using var engine = Create(
+            clock,
+            new LoadingCacheTestHooks
+            {
+                BeforePolicyMaintenance = paused.Invoke,
+                // Only the expiry alarm can wake the idle cache after the gate opens.
+                WritePacingClock = new FakeTimeProvider(),
+            },
+            scheduler: true
+        );
+        var cleanup = Task.Run(engine.CleanUp);
+        try
+        {
+            await paused.Entered.WaitAsync(Watchdog);
+            await Task.Run(() =>
+                {
+                    engine.Put(1, 1);
+                    engine.Policy.ExpireAfterAccess!.SetDuration(Second * 2);
+                    clock.Advance(Second);
+                    engine.GetOrAdd(2, key => key).Should().Be(2);
+                    engine.Put(2, 3);
+                })
+                .WaitAsync(Watchdog);
+            cleanup.IsCompleted.Should().BeFalse();
+        }
+        finally
+        {
+            paused.Release();
+            await cleanup.WaitAsync(Watchdog);
+        }
+        paused.TimedOut.Should().BeFalse();
+        clock.Advance(Second);
+        engine.EstimatedCount.Should().Be(1);
+        engine.Policy.TryGetQuietly(2, out int value).Should().BeTrue();
+        value.Should().Be(3);
+        clock.Advance(Second);
+        engine.EstimatedCount.Should().Be(0);
+        engine.AssertInvariants();
+    }
+
+    [Test]
+    public void ANewPublicationRetriesAnUnconfirmedAlarm()
+    {
+        var clock = new FakeTimeProvider();
+        Action? beforeArm = null;
+        using var engine = Create(
+            clock,
+            new LoadingCacheTestHooks
+            {
+                BeforeExpirationTimerArm = () =>
+                    Interlocked.Exchange(ref beforeArm, null)?.Invoke(),
+            },
+            scheduler: true
+        );
+        engine.Put(1, 1);
+        beforeArm = () => throw new IOException("Timer rejected");
+        Action shorten = () => engine.Policy.ExpireAfterWrite!.SetDuration(Second);
+        shorten.Should().ThrowExactly<IOException>();
+        engine.Put(1, 2);
+        clock.Advance(Second);
+        engine.EstimatedCount.Should().Be(0);
+        engine.GetStatistics().ExpiredRemovals.Should().Be(1);
+    }
+
+    [Test]
     public void RetryingTheSameDurationRearmsAfterATimerFailure()
     {
         var clock = new FakeTimeProvider();
@@ -391,6 +501,94 @@ public sealed class DynamicExpirationTests
         clock.Advance(Second);
         engine.EstimatedCount.Should().Be(0);
         engine.GetStatistics().ExpiredRemovals.Should().Be(1);
+    }
+
+    [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task WritersCoveredByASubmissionOnlyNeedARetryOnFailure(bool fail)
+    {
+        var clock = new FakeTimeProvider();
+        await using var paused = new BlockingTestHook(Watchdog);
+        Action? beforeArm = null;
+        int arms = 0;
+        await using var engine = Create(
+            clock,
+            new LoadingCacheTestHooks
+            {
+                BeforeExpirationTimerArm = () =>
+                {
+                    Interlocked.Increment(ref arms);
+                    Interlocked.Exchange(ref beforeArm, null)?.Invoke();
+                },
+            },
+            scheduler: true
+        );
+        engine.Put(1, 1);
+        int installed = arms;
+        beforeArm = () =>
+        {
+            paused.Invoke();
+            if (fail)
+                throw new IOException("Timer rejected");
+        };
+        Task edit = Task.Run(() => engine.Policy.ExpireAfterWrite!.SetDuration(Second));
+        try
+        {
+            await paused.Entered.WaitAsync(Watchdog);
+            await Task.Run(() =>
+                {
+                    engine.Put(1, 2);
+                    engine.Put(2, 2);
+                })
+                .WaitAsync(Watchdog);
+            edit.IsCompleted.Should().BeFalse();
+        }
+        finally
+        {
+            paused.Release();
+            if (fail)
+                await edit.Awaiting(t => t.WaitAsync(Watchdog))
+                    .Should()
+                    .ThrowExactlyAsync<IOException>();
+            else
+                await edit.WaitAsync(Watchdog);
+        }
+        paused.TimedOut.Should().BeFalse();
+        arms.Should().Be(installed + (fail ? 2 : 1));
+        clock.Advance(Second);
+        engine.EstimatedCount.Should().Be(0);
+        engine.AssertInvariants();
+    }
+
+    [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public void AFailingSubmissionCannotBeKeptAliveByCoveredWrites(bool bulk)
+    {
+        var clock = new FakeTimeProvider();
+        Action? beforeArm = null;
+        using var engine = Create(
+            clock,
+            new LoadingCacheTestHooks { BeforeExpirationTimerArm = () => beforeArm?.Invoke() },
+            scheduler: true,
+            bulk: bulk
+        );
+        engine.Put(1, 1);
+        int attempts = 0;
+        beforeArm = () =>
+        {
+            if (++attempts < 4)
+                engine.Put(1, attempts);
+            throw new IOException("Timer rejected");
+        };
+        Action shorten = () => engine.Policy.ExpireAfterWrite!.SetDuration(Second);
+        shorten.Should().ThrowExactly<IOException>();
+        attempts.Should().Be(2);
+        beforeArm = null;
+        shorten();
+        clock.Advance(Second);
+        engine.EstimatedCount.Should().Be(0);
     }
 
     [Test]
@@ -816,7 +1014,8 @@ public sealed class DynamicExpirationTests
         LoadingCacheTestHooks? hooks = null,
         bool scheduler = false,
         bool supportsRefresh = false,
-        int maximumSize = 1024
+        int maximumSize = 1024,
+        bool bulk = false
     ) =>
         new(
             new CacheEngineOptions<int, int>
@@ -828,6 +1027,7 @@ public sealed class DynamicExpirationTests
                 EnableExpirationScheduler = scheduler,
                 RecordStatistics = true,
                 SupportsRefresh = supportsRefresh,
+                SupportsBulkLoading = bulk,
                 TestHooks = hooks,
             }
         );

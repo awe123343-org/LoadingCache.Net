@@ -39,23 +39,21 @@ internal sealed partial class CacheEngine<TKey, TValue>
         }
     }
 
-    private void RequestExpirationTimer(bool committingFlight = false)
+    private void RequestExpirationTimer(bool committingFlight = false, bool refreshBounds = false)
     {
         if (_expirationTimer is not { } timer)
             return;
 
         if (_fixedAlarm is { } alarm)
         {
-            // Copy the latest heads in policy order. A duration change
-            // can rearm from this copy without acquiring the policy gate.
-            lock (_gate)
+            if (!HasKeyStripes || refreshBounds)
             {
-                lock (alarm)
-                {
-                    alarm.Write = _fixedExpiration!.OldestWrite;
-                    alarm.Access = _fixedExpiration!.OldestAccess;
-                }
+                lock (_gate)
+                    RefreshAlarmBoundsLocked(alarm, refreshBounds);
             }
+            else if (Volatile.Read(ref alarm.Armed)?.Limits == Volatile.Read(ref _durations))
+                return;
+
             RequestFixedTimer(alarm, committingFlight);
             return;
         }
@@ -91,41 +89,114 @@ internal sealed partial class CacheEngine<TKey, TValue>
         internal long? Write;
         internal long? Access;
         internal int Owners;
-        internal bool Pending;
+        internal bool MustRearm;
+        internal bool Requested;
+        internal ArmedDeadline? Armed;
+
+        // Publication has already entered the index or the stripe journal.
+        // Most writes can reuse a successfully submitted earlier alarm.
+        internal void Observe(TimedEntry entry, Durations limits)
+        {
+            long write = entry.WriteTimestamp;
+            long access = Volatile.Read(ref entry.AccessTimestamp);
+            if (Volatile.Read(ref Armed)?.Covers(write, access) == true)
+                return;
+
+            lock (this)
+            {
+                bool lowerWrite =
+                    limits.Write >= 0 && (Write is not { } w || unchecked(write - w) < 0);
+                bool lowerAccess =
+                    limits.Access >= 0 && (Access is not { } a || unchecked(access - a) < 0);
+                if (!lowerWrite && !lowerAccess)
+                    return;
+                if (lowerWrite)
+                    Write = write;
+                if (lowerAccess)
+                    Access = access;
+                MustRearm = true;
+                Volatile.Write(ref Armed, null);
+            }
+        }
+    }
+
+    private sealed class ArmedDeadline(long? write, long? access, Durations limits)
+    {
+        internal readonly Durations Limits = limits;
+
+        internal bool Covers(long written, long accessed) =>
+            (Limits.Write < 0 || (write is { } w && unchecked(written - w) >= 0))
+            && (Limits.Access < 0 || (access is { } a && unchecked(accessed - a) >= 0));
+    }
+
+    private void RefreshAlarmBoundsLocked(FixedAlarm alarm, bool force)
+    {
+        lock (alarm)
+        {
+            alarm.MustRearm |= force;
+            if (HasKeyStripes)
+            {
+                // Pairs with Record's full fence. Either we see the queued
+                // publication or its writer sees the invalidated alarm.
+                // An undrained suffix can still contain an older timestamp.
+                Interlocked.Exchange(ref alarm.Armed, null);
+                foreach (var stripe in _stripes)
+                    if (stripe.Backlog != 0)
+                        return;
+            }
+            long? write = _fixedExpiration!.OldestWrite;
+            long? access = _fixedExpiration.OldestAccess;
+            alarm.MustRearm |= alarm.Write != write || alarm.Access != access;
+            alarm.Write = write;
+            alarm.Access = access;
+        }
     }
 
     private void RequestFixedTimer(FixedAlarm alarm, bool committingFlight = false)
     {
         lock (alarm)
         {
-            // A flight must observe its own timer failure before completing
-            // its promise. Other writers and edits can leave a request for
-            // the current owner without waiting for ITimer.Change.
+            // The previous owner may have armed the timer while we entered.
+            if (alarm.Armed?.Limits == Volatile.Read(ref _durations))
+                return;
+            // A flight without coverage must observe its own timer failure.
+            // Other writers leave a request in case this submission fails.
             if (!committingFlight && alarm.Owners != 0)
             {
-                alarm.Pending = true;
+                alarm.Requested = true;
                 return;
             }
+            Volatile.Write(ref alarm.Armed, null);
             alarm.Owners++;
         }
 
         ExceptionDispatchInfo? failure = null;
+        bool retried = false;
         while (true)
         {
             long? write;
             long? access;
             lock (alarm)
             {
-                alarm.Pending = false;
+                alarm.MustRearm = false;
+                alarm.Requested = false;
                 write = alarm.Write;
                 access = alarm.Access;
             }
+            var limits = Volatile.Read(ref _durations);
+            bool armed = false;
+            ArmedDeadline? submitted = null;
             try
             {
                 // ITimer supports concurrent Change and Dispose. Never
                 // park a committing flight behind another submission.
                 if (Volatile.Read(ref _disposed) == 0)
-                    ArmExpirationTimer(_expirationTimer!, GetFixedTimerDelay(write, access));
+                    armed = ArmExpirationTimer(
+                        _expirationTimer!,
+                        GetFixedTimerDelay(write, access, limits)
+                    );
+                if (armed && HasKeyStripes)
+                    submitted = new ArmedDeadline(write, access, limits);
             }
             catch (Exception error)
             {
@@ -137,9 +208,20 @@ internal sealed partial class CacheEngine<TKey, TValue>
                 // Overlapping Change calls may take effect in either
                 // order. The last owner resubmits the current heads.
                 if (alarm.Owners > 1)
-                    alarm.Pending = true;
-                else if (alarm.Pending)
+                    alarm.MustRearm = true;
+                else if (
+                    alarm.MustRearm || (alarm.Requested && limits != Volatile.Read(ref _durations))
+                )
                     continue;
+                // Covered writes can ask for one retry on failure. Replaying
+                // every request could keep this owner here indefinitely.
+                else if (alarm.Requested && !armed && !retried)
+                {
+                    retried = true;
+                    continue;
+                }
+                else if (submitted is not null)
+                    Volatile.Write(ref alarm.Armed, submitted);
                 alarm.Owners--;
                 break;
             }
@@ -147,27 +229,28 @@ internal sealed partial class CacheEngine<TKey, TValue>
         failure?.Throw();
     }
 
-    private void ArmExpirationTimer(ITimer timer, TimeSpan delay)
+    private bool ArmExpirationTimer(ITimer timer, TimeSpan delay)
     {
         if (Volatile.Read(ref _disposed) != 0)
-            return;
+            return false;
         if (Volatile.Read(ref _expirationTimerRunning) != 0)
         {
             Volatile.Write(ref _expirationTimerRearmRequested, 1);
-            return;
+            return false;
         }
 
         InvokeHook(_testHooks?.BeforeExpirationTimerArm);
         if (Volatile.Read(ref _disposed) != 0)
-            return;
+            return false;
 
         try
         {
-            timer.Change(delay, Timeout.InfiniteTimeSpan);
+            return timer.Change(delay, Timeout.InfiniteTimeSpan);
         }
         catch (ObjectDisposedException)
         {
             // Disposal won the race with a prompt re-arm.
+            return false;
         }
     }
 
@@ -217,7 +300,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
             Volatile.Write(ref _expirationTimerRunning, 0);
             if (Volatile.Read(ref _disposed) == 0)
             {
-                RequestExpirationTimer();
+                RequestExpirationTimer(refreshBounds: true);
             }
         }
     }
@@ -237,9 +320,8 @@ internal sealed partial class CacheEngine<TKey, TValue>
         return ClampTimerDueTime(duration);
     }
 
-    private TimeSpan GetFixedTimerDelay(long? oldestWrite, long? oldestAccess)
+    private TimeSpan GetFixedTimerDelay(long? oldestWrite, long? oldestAccess, Durations durations)
     {
-        var durations = Volatile.Read(ref _durations);
         long now = _timeProvider.GetTimestamp();
         TimeSpan delay = TimeSpan.MaxValue;
         if (oldestWrite is { } write)

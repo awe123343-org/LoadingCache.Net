@@ -256,7 +256,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
             ClearEntriesLocked();
         }
 
-        RequestExpirationTimer();
+        RequestExpirationTimer(refreshBounds: true);
     }
 
     // The caller owns the key and has resolved the previous identity.

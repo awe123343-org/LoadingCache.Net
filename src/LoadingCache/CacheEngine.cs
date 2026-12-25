@@ -274,21 +274,24 @@ internal sealed partial class CacheEngine<TKey, TValue> : IDisposable
                     EvictionListener: null,
                 };
         _assistImmediateWrites = !_deferWriteMaintenance && options.MaintenanceScheduler is null;
-        // The rest runs a lease or a timer with every change, or changes
-        // identity without one, so its callers would only wait later.
+        // Fixed deadlines can share an earlier alarm across stripes.
+        // A prompt variable wheel still needs the policy owner on each change.
         bool independent =
-            options is
-            {
-                SupportsBulkLoading: false,
-                WeakKeys: false,
-                WeakValues: false,
-                OnValueRetired: null,
-                EnableExpirationScheduler: false,
-                MaintenanceScheduler: null,
-            };
-        // A private load has no pause between installation and start.
+            options
+                is {
+                    SupportsBulkLoading: false,
+                    WeakKeys: false,
+                    WeakValues: false,
+                    OnValueRetired: null,
+                    MaintenanceScheduler: null,
+                }
+            && (!options.EnableExpirationScheduler || (_hasExpiration && options.Expiry is null));
+        // A scheduling failure must still be able to roll back a publication.
         _deferSyncFlight =
-            independent && _loadTimeoutTicks < 0 && _testHooks?.AfterFlightInstalled is null;
+            independent
+            && !options.EnableExpirationScheduler
+            && _loadTimeoutTicks < 0
+            && _testHooks?.AfterFlightInstalled is null;
         // A replacement can publish a removal and an insertion under
         // the same key lock. Tiny or irregular internal buffers keep
         // their configured FIFO instead of rounding up their bound.

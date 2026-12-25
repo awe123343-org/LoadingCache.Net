@@ -155,6 +155,12 @@ immutable object holds the three fixed limits and fast read bounds.
 Changing a limit allocates a replacement for each publication attempt
 without allocating per entry. See [ADR 0023](adr/0023-fixed-expiration.md).
 
+The optional prompt scheduler keeps two fixed timestamp bounds. With
+striped writers it also keeps one immutable confirmation of the bounds
+and limits submitted to the timer. A successful arm can allocate a new
+confirmation. Later publications reuse it without allocating a timer
+or a confirmation per key.
+
 Each expiration pass budgets 128 candidates. A fixed index examines at
 most 16 slots per group and charges even a stale group against the
 budget. Separately, read maintenance without journal writes can repair

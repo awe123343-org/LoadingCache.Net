@@ -19,7 +19,7 @@ The entry directory owns membership. A permanent mapping has reference identity.
   journal. Capacity, frequency history and admission are global.
 - The coordinated configuration uses the engine gate for both key and
   policy ownership. It carries the extra invariants of real bulk groups,
-  weak references, prompt expiration and ownership callbacks.
+  weak references, prompt variable expiration and ownership callbacks.
   In both configurations the engine gate is the policy monitor.
 
 A bucket points to the first entry. Each entry links to the next. A writer
@@ -126,15 +126,22 @@ stays indexed for another pass. On a striped eviction, the policy owner
 frees the slot at selection. Directory retirement still verifies the
 exact victim under its stripe before the entry can become a spare.
 
-A fixed scheduler copies the two roots under the policy gate and the
-short alarm lock, in that order. An edit uses this copy directly.
-An ordinary request racing a timer submission marks the alarm pending
-and returns. A flight that needs rollback on a timer error submits
-its own change, even if another call is in progress. Every owner that
-finishes with another still active marks the alarm pending. The last
-owner then resamples the heads and limits before rearming. This also
-covers a stale submission that would otherwise cancel a new alarm.
-No timer call holds a key, the policy gate or the alarm lock.
+With prompt fixed expiry, a striped writer records the mapping in the
+index or journal before checking the alarm. An earlier write or access
+lowers the corresponding alarm bound under its short lock. A later
+publication can reuse a confirmed alarm. Cleanup and clear take the
+policy gate then the alarm lock. They invalidate that confirmation with
+a full fence before checking journal tails. Either they see the pending
+record and keep the conservative bounds, or its producer sees the
+invalidation or a newer confirmation. Only a settled index can replace
+both bounds. A duration edit uses the bounds directly.
+
+An uncovered flight submits its own timer change to observe failure
+before completing. An ordinary writer can leave a request with the
+current owner. The last owner reconciles overlapping submissions and
+changed bounds or limits. Duplicate requests share a successful arm
+and get one retry on failure. No timer call holds a key, the policy
+gate or the alarm lock. See [ADR 0023](adr/0023-fixed-expiration.md).
 
 Variable expiration keeps one identity timer node on each scheduled
 entry. Advance and due processing run under the policy gate. A detached

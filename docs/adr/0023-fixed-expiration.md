@@ -87,16 +87,39 @@ drained. This also covers in-place writes recorded as accesses. Dropped
 observations can delay repair. They cannot hide an expired value from
 a lookup or prevent a later expiration pass from repairing the tree.
 
-Only caches with prompt scheduling copy the two bounds to an alarm.
-An edit can rearm from that copy. Other edits and ordinary writes can
-mark a request pending while another thread submits a timer. A load,
-bulk load or refresh must observe its own timer failure before it can
-commit. It can submit concurrently under the
+## Prompt scheduling
+
+Keep an alarm only when prompt scheduling is enabled. Its write and
+access bounds can precede the roots of the index. An earlier wakeup
+checks the current timestamps. Moving a wakeup later requires proof
+that no older publication is still waiting for admission.
+
+Strong caches eligible for independent writes now keep their stripes
+with prompt fixed expiry. A writer publishes to the index or journal
+first. It then checks whether a confirmed alarm covers its timestamps.
+If needed it lowers the corresponding bounds before releasing the key.
+This includes late arrivals and refresh rollback. A renewal at the
+current time can leave the old alarm in place.
+
+Cleanup and clear invalidate the confirmation under the policy and
+alarm locks, then inspect the journal tails. The full fence here pairs
+with the one publishing each tail. A writer that read the old
+confirmation already has its record visible. If any records are
+outstanding the alarm retains its lower bounds. Otherwise the roots
+can replace them. A duration edit can use the bounds without waiting
+for a policy pass. The coordinated path copies the index roots directly.
+
+Submit a timer after releasing the locks. A load, bulk load or refresh
+without confirmed coverage must observe its own timer failure before
+it can commit. It can submit concurrently under the
 [ITimer contract](https://learn.microsoft.com/en-us/dotnet/api/system.threading.itimer?view=net-10.0#remarks).
 Since those calls can finish in either order, the last owner resubmits
-the latest heads after an overlap. It also picks up requests left by
-other writers. An overdue batch gets a separate timer tick to avoid
-synchronous cleanup in the setter on a custom clock.
+the latest heads after an overlap. It also picks up changed bounds and
+duration edits. Covered writes can request one retry if the submission
+fails. Repeating the submission for every equivalent request could
+keep the timer owner busy indefinitely. Only a successful submission
+can publish a confirmation. An overdue batch gets a separate timer
+tick to avoid synchronous cleanup in the setter on a custom clock.
 
 ## Costs
 

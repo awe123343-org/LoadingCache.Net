@@ -149,10 +149,11 @@ report that their comparison or snapshot no longer holds.
 
 ## Independent mutations and eviction
 
-Strong, unowned caches with default maintenance, no prompt expiration
-scheduler and no bulk loader can publish on distinct key stripes from
-the first write. This includes weight, expiry, refresh, listeners, load
-timeouts and custom clocks. Equal keys still share the
+Strong, unowned caches with default maintenance and no bulk loader can
+publish on distinct key stripes from the first write. This includes
+weight, expiry, refresh, listeners, load timeouts and custom clocks.
+Prompt scheduling supports independent writes with fixed expiry.
+Prompt variable expiry uses the coordinated path. Equal keys share the
 same installation and publication boundary. Colliding keys, growth, a
 full write journal or victim selection can delay an operation. A configured
 bulk loader uses the coordinated path even for requests of one key.

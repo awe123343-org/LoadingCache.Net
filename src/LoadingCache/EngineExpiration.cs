@@ -557,11 +557,17 @@ internal sealed partial class CacheEngine<TKey, TValue>
             ScheduleDeadlineLocked(entry);
     }
 
-    // With key stripes the policy owner follows the recorded change instead.
+    // The journal owns indexing. A prompt alarm must also cover publications
+    // that become visible before the policy owner replays them.
     private void ScheduleDeadlineLocked(Entry entry)
     {
-        if (!_hasExpiration || HasKeyStripes)
+        if (!_hasExpiration)
             return;
+        if (HasKeyStripes)
+        {
+            _fixedAlarm?.Observe((TimedEntry)entry, Volatile.Read(ref _durations));
+            return;
+        }
         AdvanceExpirationLocked();
         ScheduleExpirationNodeLocked(entry, _expirationNow);
     }
