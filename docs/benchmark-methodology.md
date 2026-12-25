@@ -5,7 +5,10 @@ use **Server GC** as the primary target. The
 [paired matrix](benchmarks/churn-0.8/server-results.md) compares
 the candidate and 0.7.0 on .NET 8 and 10 against Caffeine.
 The [protocol](benchmarks/churn-0.8/server-method.md) defines the
-workloads and timing boundaries. Use the
+workloads and timing boundaries. Check the [24 shared-key cases](benchmarks/churn-0.8/server-shared.md)
+for services combining hot reads with expiration, weights or listeners.
+Check [moving hot sets](benchmarks/churn-0.8/server-shift.md) before
+accepting a change to read batching. Use the
 [Workstation GC results](benchmarks/churn-0.8/workstation.md)
 as a secondary regression check.
 

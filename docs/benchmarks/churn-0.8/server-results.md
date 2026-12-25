@@ -1,6 +1,6 @@
 # Server GC by workload
 
-[Priorities](README.md) · [Protocol](server-method.md) · [Every row](server-matrix.csv) · [Every process](server-processes.csv)
+[Priorities](README.md) · [Protocol](server-method.md) · [205 main cases](server-matrix.csv) · [Process data](server-processes.csv) · [24 shared cases](server-shared.md)
 
 Times are medians of process medians on the M1 Pro. Ratios divide
 candidate time by Caffeine time. Lower is faster. A dagger (†) marks

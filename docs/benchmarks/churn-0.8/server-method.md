@@ -20,6 +20,10 @@ The JVM comparison keeps its platform defaults.
 | Nested bulk | 2 | 4,096 missing parents, four child batches, warm or cold |
 | Traces | 9 | Eight 1,048,576-request streams and one policy-only replay |
 
+The [24 additional streams](server-shared.md) combine shared reads
+with expiration, weight or a listener. They use separate driver copies
+and the same library binaries. Together these give 229 configurations.
+
 The 72 streams have capacity 65,536 and 1,048,576 distinct additions per
 sample. Each operation and writer count has twelve cases. With counters
 on, each of plain size, TTL, TTI, weight and an eviction listener runs

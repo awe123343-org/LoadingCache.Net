@@ -1,13 +1,14 @@
 # 0.8 candidate on Server GC
 
-[Results by workload](server-results.md) · [All 205 cases](server-matrix.csv) · [Follow-up experiments](server-controls.md) · [Local verification](qualification.md)
+[Results by workload](server-results.md) · [205 main cases](server-matrix.csv) · [24 shared cases](server-shared.md) · [Diagnostics](server-controls.md) · [Local verification](qualification.md)
 
 The main target is a service running Server GC. On the ten-core M1 Pro,
 [86e62d4](https://github.com/awe123343-org/LoadingCache.Net/commit/86e62d43d4bf787ff2fa107f723c2d2a2525e4c6)
-cut elapsed time for ten writers sharing hot keys by 25–27% against
-0.7.0 on both .NET runtimes. Single-writer loading, weighted reads
-during churn and changing expiration settings remain expensive. There
-is no production traffic mix here to support an overall speedup.
+cut elapsed time by 25–27% against 0.7.0 for ten writers sharing hot
+keys in a size-bounded cache on both .NET runtimes. Single-writer
+loading, weighted reads during churn and changing expiration settings
+remain expensive. There is no production traffic mix here to support
+an overall speedup.
 
 ## What changed for a service
 
@@ -35,7 +36,7 @@ applies to both versions of the .NET library.
 | Put + 7 shared | 10 | 31.05 | 22.90 | 25.05 | 21.87 |
 
 The [protocol](server-method.md) fixes binaries, keys, counters and
-validation for every case. Across 3,123 [processes](server-processes.csv),
+validation for every case. Across the 3,123 main [processes](server-processes.csv),
 the drivers recorded 40,857 warmups and 33,957 subsequent samples,
 including contract checks. Seven ten-writer comparisons reuse 79 previous
 processes with the same binaries and settings. The rest ran sequentially
@@ -73,9 +74,47 @@ allocated 184 B, down from 198. A put allocated 112 B, down from
 126. Elapsed time changed by less than 2% for both. Allocation alone
 cannot explain the remaining difference against Caffeine.
 
+## Shared hot keys with other features
+
+The [24 paired cases](server-shared.md) use the same cache size and
+writer counts but combine the shared hot set with TTL, TTI, weight
+or listener delivery. The original drivers allowed one choice at a
+time. The additional 360 processes use separate drivers and exactly
+the same library files. They leave the original 205 measurements intact.
+
+The combined 96 capacity streams have 32 configurations per writer
+count. On .NET 10, 17 took at least 1.5× Caffeine time with one writer.
+None did with two or ten. On .NET 8 the counts are 18, one and zero.
+See the [paired TTI check](server-shared.md#two-writers-on-net-8)
+for the two-writer outlier on .NET 8.
+
+These counts give each configuration equal weight. They do not predict
+a service's traffic distribution.
+
+The combined matrix has 3,483 processes across 229 configurations.
+The table below covers the 210 with comparable elapsed times. The 19
+exclusions above still apply.
+
+| Runtime | Entire range faster | Overlap | Entire range slower | Median at least 1.5× JVM |
+| --- | ---: | ---: | ---: | ---: |
+| .NET 10 | 90 | 23 | 97 | 47 |
+| .NET 8 | 48 | 14 | 148 | 64 |
+
 ## Optimization priorities
 
-1. **Reduce work paid by a single writer.** A fresh load with no
+1. **Coalesce hot reads without delaying admission decisions.** The
+   [shared hot set](server-shift.md) exposes a common cost in weighted,
+   TTL and TTI caches. Using the existing protected read window in
+   a diagnostic build cut one-writer mixed put time by 39–43% on
+   .NET 10. When the hot set changed, the same configuration lost
+   up to 4.1 percentage points of hit rate with ten writers. Keep
+   the current eligibility rules until a replacement preserves
+   admission quality. Compare the timing of frequency updates and
+   recency changes against both shifting and stable traffic. For
+   newly inserted weighted keys, the [recent-key experiment](server-controls.md#weighted-recent-key-reads)
+   reduced one-writer mixed put time by 35%. Check varying weights
+   and multi-victim eviction before enabling either change.
+2. **Reduce work paid by a single writer.** A fresh load with no
    deadlines still takes 1.72× Caffeine time on .NET 10 and 2.00× on
    .NET 8. Adding TTI takes the .NET 10 ratio to 2.16×. With a listener
    and the same delivery count it reaches 2.04×. Investigate the cost
@@ -84,16 +123,13 @@ cannot explain the remaining difference against Caffeine.
    CPU and excess residency together before moving work to another thread.
    The [continuous TTL control](server-controls.md#one-writer-and-long-lived-data)
    shows how strongly executor choice affects elapsed time.
-2. **Address weighted reads and writes separately.** For one writer,
-   delaying recent read counts in a [diagnostic build](server-controls.md#weighted-recent-key-reads)
-   reduced weighted put plus seven reads by 35% on .NET 10. Test the
-   design with unequal weights before enabling it. For ten writers,
-   loading without intervening reads regressed against 0.7. The [ten-writer trace](server-controls.md#where-writers-wait)
-   puts 89% of monitor wait in the full-journal fallback. Measure
-   writer stalls and eviction work per batch there. Reverting the
-   number of stripes had no consistent benefit without reads and cost
-   14% with recent reads.
-3. **Separate ordinary expiry from policy updates.** A variable-deadline
+3. **Address the ten-writer weighted load regression.** Without
+   interleaved reads the [ten-writer trace](server-controls.md#where-writers-wait)
+   puts 89% of cumulative monitor wait in the full-journal fallback.
+   Measure writer stalls and eviction work per batch there. Reverting
+   the number of stripes had no consistent benefit without reads and
+   cost 14% with recent reads.
+4. **Separate ordinary expiry from policy updates.** A variable-deadline
    update costs 2.26× Caffeine time on .NET 10. Changing a global
    duration has a different scaling problem. At 65,536 live entries
    the [full rescan](server-controls.md#updating-a-global-duration)
@@ -103,15 +139,20 @@ cannot explain the remaining difference against Caffeine.
    immediately and rescheduling physical expiry incrementally. Preserve
    hard deadlines, prompt cleanup after a shrink and the identity of
    each mapping.
-4. **Keep the wins on mixed traffic.** With ten writers and seven
-   recent reads, TTL and TTI took less than half Caffeine time on
-   .NET 10. For shared keys without expiry the remaining .NET 10 gap
-   was 5–8%. Retain these cases as controls. Check .NET 8 separately,
-   especially [nested child lookups](server-controls.md#warm-and-cold-nested-bulk)
-   and weak references. A ten-writer result alone misses both costs.
+
+Keep the gains on mixed traffic. With ten writers, a fresh load and
+seven recent reads took 47% of Caffeine time for both TTL and TTI on
+.NET 10. With a plain size bound and seven shared reads, the gap
+was 5–8% in Caffeine's favor.
+Check .NET 8 separately, especially [nested child lookups](server-controls.md#warm-and-cold-nested-bulk)
+and weak references. A ten-writer result alone misses both costs.
 
 ## Regression review
 
+- **Two writers on .NET 8.** TTI puts with seven shared reads took
+  41.0% longer in the matrix. The slow mode did not recur in
+  [six additional pairs](server-shared.md#two-writers-on-net-8).
+  Keep the two slow processes visible pending a reproducible cause.
 - **Ten writers.** Fresh weighted loads took 14.1% longer on .NET 10,
   confirmed in a separate series. TTL puts and puts with seven recent
   reads cost 6.2% and 6.1% more, respectively. On .NET 8 the changes
