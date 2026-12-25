@@ -41,8 +41,7 @@ internal sealed partial class CacheEngine<TKey, TValue> : IDisposable
     private readonly ITimer? _expirationTimer;
     private readonly MemoryPressureController<TKey, TValue>? _memoryPressureController;
     private readonly object _expirationTimerGate = new();
-    private readonly FixedExpirationQueue? _writeOrder;
-    private readonly FixedExpirationQueue? _accessOrder;
+    private readonly FixedExpirationIndex? _fixedExpiration;
     private readonly bool _hasExpiration;
     private TimerWheel<Entry>? _expirationWheel;
     private readonly long _expirationOriginTimestamp;
@@ -375,12 +374,13 @@ internal sealed partial class CacheEngine<TKey, TValue> : IDisposable
             _expirationOriginTimestamp = _timeProvider.GetTimestamp();
             _oldestDictionaryWrite = _oldestDictionaryAccess = _expirationOriginTimestamp;
             _expirationTimestamp = _expirationOriginTimestamp;
-            if (options.ExpireAfterWrite.HasValue)
-                _writeOrder = new FixedExpirationQueue(access: false);
-            if (options.ExpireAfterAccess.HasValue)
-                _accessOrder = new FixedExpirationQueue(access: true);
             if (_expiry is not null)
                 _expirationWheel = new TimerWheel<Entry>();
+            else
+                _fixedExpiration = new FixedExpirationIndex(
+                    options.ExpireAfterWrite.HasValue,
+                    options.ExpireAfterAccess.HasValue
+                );
             if (options.EnableExpirationScheduler)
             {
                 if (_expiry is null)

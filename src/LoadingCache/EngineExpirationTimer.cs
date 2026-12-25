@@ -52,8 +52,8 @@ internal sealed partial class CacheEngine<TKey, TValue>
             {
                 lock (alarm)
                 {
-                    alarm.Write = _writeOrder?.OldestBound;
-                    alarm.Access = _accessOrder?.OldestBound;
+                    alarm.Write = _fixedExpiration!.OldestWrite;
+                    alarm.Access = _fixedExpiration!.OldestAccess;
                 }
             }
             RequestFixedTimer(alarm, committingFlight);

@@ -15,7 +15,7 @@ Let N be the size bound or the resident-count limit for a weighted cache, W the 
 | Refresh         | One flight per current generation; reserve before scheduling. Configured C/F bound accepted work; full admission skips automatic refresh but can reject explicit refresh.                                       |
 | Notifications   | The inbox and delivery batch each hold up to Q events. At most 2Q events can wait and one callback can be running. Payloads can retain values until delivery or drop.                                           |
 | Policy          | Intrusive resident nodes and a capped sketch sized by entry estimates, not weight bytes or historical keys.                                                                                                     |
-| Expiration      | One array and minimum tree per fixed clock, or a wheel for variable expiry. At most one optional prompt timer per cache.                                                                                        |
+| Expiration      | One slot array with a tree per fixed clock, or a wheel for variable expiry. At most one optional prompt timer per cache.                                                                                        |
 | Statistics      | At most 64 × `CacheCounterKind.Count` long slots; fixed-size snapshot allocation on demand, no historical thread/key registry.                                                                                  |
 | Weak wrappers   | Counted with node/transport metadata; collection alone does not remove wrappers. Cleanup removes exact collected versions.                                                                                      |
 
@@ -145,11 +145,12 @@ The opt-in coarse TTL check adds one shared clock and one process-wide backgroun
 
 ## Expiration, pressure, bulk and ownership
 
-Each configured TTL or TTI clock has one slot per indexed entry. Each
-slot stores a reference and a timestamp. Arrays start at 16 slots on
-first use and double when full. Each array of capacity S has a companion
-tree of 2 × S / 16 nullable timestamps. Removal clears the vacated slot.
-Arrays retain their high-water capacity until clear or disposal. One
+TTL and TTI share one reference slot per indexed entry. The array
+starts at 16 slots on first use and doubles when full. At capacity S,
+each configured clock has a tree of 2 × S / 16 nullable timestamps.
+The index also covers a limit of `TimeSpan.MaxValue` so a later shrink
+can take effect immediately. Removal clears the vacated slot. Arrays
+retain their high-water capacity until clear or disposal. One
 immutable object holds the three fixed limits and fast read bounds.
 Changing a limit allocates a replacement for each publication attempt
 without allocating per entry. See [ADR 0023](adr/0023-fixed-expiration.md).

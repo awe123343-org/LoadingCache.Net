@@ -53,13 +53,20 @@ retiring it.
 
 ## Physical cleanup
 
-Each configured clock has a compact array of entries and raw timestamps.
-A tree tracks lower bounds for groups of 16 slots. Out-of-order insertions
-and rollback lower the affected path immediately. Renewal, read touches
+The two clocks share one dense array of references. The timestamps
+stay on the entry. Each configured clock has a tree of lower bounds
+over groups of 16 slots. Out-of-order insertions and rollback lower
+the affected path as their journal records arrive. Renewal, read touches
 and removal can leave an earlier bound behind. That can wake maintenance
-early. It cannot postpone checking an older timestamp. Removal fills a
-hole from the last slot and changes at most one other entry's index.
-Timestamp comparisons use signed differences across clock wrap.
+early. It cannot postpone checking an older timestamp. Timestamp
+comparisons use signed differences across clock wrap.
+
+The policy owner indexes a published entry directly from the journal.
+It can sample the two clocks independently because each tree tracks
+one lower bound. Only a check under the key owner can authorize expiry.
+Removal fills a hole from the last slot and changes at most one other
+entry's index. A striped eviction releases its slot on selection so a
+new admission can use that space before directory retirement completes.
 
 The policy owner tests the roots in constant time. Only a due bound
 causes a descent. A pass budgets 128 candidates, including work spent
@@ -80,9 +87,10 @@ setter on a custom clock.
 ## Costs
 
 One small configuration object per changed duration and linear index
-space per configured clock. Growing an array copies slots. Lowering or
-repairing a bound costs at most a tree path. These costs belong to
-publication and maintenance. The common hit performs no index update.
+space for membership and each configured clock. Growing an array copies
+slots. Lowering or repairing a bound costs at most a tree path. These
+costs belong to publication and maintenance. A hit leaves the index
+unchanged.
 An indexed heap moved too many entries under capacity churn. Maintaining
 exact minima eagerly also charged writers for deadlines they might
 never reach. See the [resource model](../resource-model.md) and

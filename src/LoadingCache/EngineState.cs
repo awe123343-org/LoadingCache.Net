@@ -132,8 +132,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
     {
         internal FixedWritePublication? PublishedWrite;
         internal IdentityTimerNode<Entry>? TimerNode;
-        internal int WriteIndex;
-        internal int AccessIndex;
+        internal int ExpirationSlot;
         internal long WriteTimestamp;
         internal long AccessTimestamp;
         internal long VariableTimestamp;
@@ -347,8 +346,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
             && HashNext is null
             && this is not TimedEntry { PublishedWrite: not null }
             && this is not TimedEntry { TimerNode.IsScheduled: true }
-            && this is not TimedEntry { WriteIndex: not 0 }
-            && this is not TimedEntry { AccessIndex: not 0 }
+            && this is not TimedEntry { ExpirationSlot: not 0 }
             && _load is null
             && (typeof(TKey).IsValueType || _strongKey is null)
             && (typeof(TValue).IsValueType || _strongValue is null);
@@ -512,8 +510,10 @@ internal sealed partial class CacheEngine<TKey, TValue>
             PublicationRevision++;
             if (this is TimedEntry timed)
             {
-                timed.WriteTimestamp = timestamp;
-                timed.AccessTimestamp = timestamp;
+                // The fixed expiration index can sample either clock
+                // without the entry monitor, including on 32-bit hosts.
+                Volatile.Write(ref timed.WriteTimestamp, timestamp);
+                Volatile.Write(ref timed.AccessTimestamp, timestamp);
                 timed.VariableTimestamp = timestamp;
                 timed.VariableDuration = duration;
                 // An initial publication is still pending until MarkReady.

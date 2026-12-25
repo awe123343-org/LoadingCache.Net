@@ -361,7 +361,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
                 && entry.TryGetValue(out TValue? value)
             )
             {
-                if (_accessOrder is not null)
+                if (_fixedExpiration is { TracksAccess: true })
                     TouchWithoutLock(entry, sample.Now);
                 read = new ReadyRead(
                     key,

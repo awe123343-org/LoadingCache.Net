@@ -956,8 +956,8 @@ internal sealed partial class CacheEngine<TKey, TValue>
             entry.PublicationRevision++;
             if (timed is not null)
             {
-                timed.WriteTimestamp = _writeTimestamp;
-                timed.AccessTimestamp = _accessTimestamp;
+                Volatile.Write(ref timed.WriteTimestamp, _writeTimestamp);
+                Volatile.Write(ref timed.AccessTimestamp, _accessTimestamp);
                 timed.VariableTimestamp = _variableTimestamp;
                 timed.DeadlineVersion++;
                 timed.VariableDuration = _variableDuration;

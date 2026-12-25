@@ -481,7 +481,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
         TimerWheel<Entry>? wheel = _expirationWheel;
         if (wheel is null)
         {
-            AdvanceFixedExpirationLocked(opportunistic);
+            _fixedExpiration!.Advance(this, timestamp, opportunistic);
             return;
         }
 
@@ -617,7 +617,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
                 || (_weakValues && !entry.TryGetValue(out _));
             if (!collected && _expiry is null)
             {
-                ScheduleFixedLocked((TimedEntry)entry);
+                _fixedExpiration!.Schedule((TimedEntry)entry);
                 return;
             }
             remaining = collected
@@ -668,44 +668,6 @@ internal sealed partial class CacheEngine<TKey, TValue>
         }
     }
 
-    private void ScheduleFixedLocked(TimedEntry entry)
-    {
-        _writeOrder?.Schedule(entry, entry.WriteTimestamp);
-        _accessOrder?.Schedule(entry, Volatile.Read(ref entry.AccessTimestamp));
-    }
-
-    // The two roots bound every deadline in the cache. A duration change
-    // only changes the comparison, even with a full backlog of older events.
-    private void AdvanceFixedExpirationLocked(bool opportunistic)
-    {
-        long now = _expirationTimestamp;
-        int budget = ExpirationAdvanceBudget;
-        while (budget > 0)
-        {
-            Durations durations = Volatile.Read(ref _durations);
-            if (
-                _writeOrder?.OldestBound is { } write
-                && GetElapsedTime(write, now).Ticks >= durations.Write
-            )
-            {
-                if (!_writeOrder.SweepBlock(this, now, durations.Write, opportunistic, ref budget))
-                    return;
-            }
-            else if (
-                _accessOrder?.OldestBound is { } access
-                && GetElapsedTime(access, now).Ticks >= durations.Access
-            )
-            {
-                if (
-                    !_accessOrder.SweepBlock(this, now, durations.Access, opportunistic, ref budget)
-                )
-                    return;
-            }
-            else
-                break;
-        }
-    }
-
     // Renewals and TTI touches can advance without updating the index.
     // Validate the identity and both live clocks before any retirement.
     private bool TryExpireFixedLocked(TimedEntry entry, long now, bool opportunistic)
@@ -736,7 +698,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
                     if (TryClaimExpirationLocked(entry, ref sample))
                         RemoveExpiredEntryLocked(entry);
                     else
-                        ScheduleFixedLocked(entry);
+                        _fixedExpiration!.Schedule(entry);
                 }
                 return true;
             }
@@ -771,8 +733,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
 
         if (_expirationWheel is not { } wheel)
         {
-            _writeOrder?.Remove(timed);
-            _accessOrder?.Remove(timed);
+            _fixedExpiration!.Remove(timed);
             return;
         }
         if (timed.TimerNode is not { } node)
@@ -792,8 +753,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
 
     private void ResetExpirationStateLocked()
     {
-        _writeOrder?.Clear();
-        _accessOrder?.Clear();
+        _fixedExpiration?.Clear();
         TimerWheel<Entry>? wheel = _expirationWheel;
         if (wheel is null)
         {
@@ -810,29 +770,17 @@ internal sealed partial class CacheEngine<TKey, TValue>
 
     private void AssertExpirationInvariantsLocked(bool quiescent)
     {
-        _writeOrder?.AssertInvariants();
-        _accessOrder?.AssertInvariants();
+        _fixedExpiration?.AssertInvariants();
         _expirationWheel?.AssertInvariants();
-        int writes = 0;
-        int accesses = 0;
+        int indexed = 0;
         int scheduled = 0;
         foreach (Entry entry in _entries.Snapshot())
         {
-            if (entry is TimedEntry fixedEntry)
+            if (_fixedExpiration is not null && entry is TimedEntry timed)
             {
-                if (fixedEntry.WriteIndex != 0)
-                    writes++;
-                if (fixedEntry.AccessIndex != 0)
-                    accesses++;
-                if (
-                    quiescent
-                    && entry.IsReady
-                    && !entry.PolicyDetached
-                    && (
-                        (_writeOrder is not null && fixedEntry.WriteIndex == 0)
-                        || (_accessOrder is not null && fixedEntry.AccessIndex == 0)
-                    )
-                )
+                if (timed.ExpirationSlot != 0)
+                    indexed++;
+                else if (quiescent && entry.IsReady && !entry.PolicyDetached)
                     throw new InvalidOperationException("Missing fixed expiration index.");
             }
             if (entry is not TimedEntry { TimerNode: { } node })
@@ -857,8 +805,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
             quiescent
             && (
                 scheduled != (_expirationWheel?.Count ?? 0)
-                || writes != (_writeOrder?.Count ?? 0)
-                || accesses != (_accessOrder?.Count ?? 0)
+                || indexed != (_fixedExpiration?.Count ?? 0)
             )
         )
         {

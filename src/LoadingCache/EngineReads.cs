@@ -266,7 +266,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
                 }
                 else
                 {
-                    if (_accessOrder is not null)
+                    if (_fixedExpiration is { TracksAccess: true })
                     {
                         TouchWithoutLock(entry, now);
                     }

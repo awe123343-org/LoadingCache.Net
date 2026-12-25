@@ -29,7 +29,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
                         _policy.BeginPublication(token);
                         AdvanceExpirationForChangesLocked(token);
                         // An edit may already have made this entry due.
-                        ReconcileLatestLocked(token, inline: true);
+                        ReconcileLatestLocked(token);
                         _policy.FinishChanges();
                     }
                 }
@@ -47,31 +47,30 @@ internal sealed partial class CacheEngine<TKey, TValue>
 
     // A change names an entry, never a transition. Follow its latest state, so
     // that a repeated or overtaken change does nothing.
-    private void ReconcileLatestLocked(Entry entry, bool inline = false)
+    private void ReconcileLatestLocked(Entry entry)
     {
         // Removal sets Retired, then clears PolicyDetached. Read them in the
         // other order, or a removed entry could look live between the two.
         bool detached = Volatile.Read(ref entry.PolicyDetached);
         _testHooks?.BetweenPolicyStateReads?.Invoke();
-        ReconcileLocked(
-            entry,
-            detached || Volatile.Read(ref entry.Retired) || entry.IsEvicted,
-            inline
-        );
+        ReconcileLocked(entry, detached || Volatile.Read(ref entry.Retired) || entry.IsEvicted);
     }
 
-    private void ReconcileLocked(Entry entry, bool retired, bool inline = false)
+    private void ReconcileLocked(Entry entry, bool retired)
     {
         _policy.Reconcile(entry, retired);
         if (!_hasExpiration)
             return;
         if (retired)
             RetireExpirationNodeLocked(entry);
-        else if (inline && entry.PublicationPending && !entry.Retired && _useFixedResidentReads)
+        else if (_fixedExpiration is { } index)
         {
-            // Both owners still hold this initial, strong publication.
-            // A concurrent access can only move its deadline later.
-            ScheduleFixedLocked((TimedEntry)entry);
+            // A stripe records the exact published mapping. Indexing
+            // needs only its timestamps. A racing detach or rollback
+            // follows in the journal. Expiration rechecks membership,
+            // both clocks and the value version under the key owner.
+            if (entry.Node is not null)
+                index.Schedule((TimedEntry)entry);
         }
         else
             ScheduleExpirationNodeLocked(entry, _expirationNow);

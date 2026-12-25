@@ -634,6 +634,10 @@ internal sealed partial class CacheEngine<TKey, TValue>
         {
             var stripe = ForHash(entry.Hash);
             entry.MarkEvicted();
+            // The policy owner already knows the exact victim. Release
+            // its slot before indexing the admission, even when directory
+            // removal waits for the rest of this stripe's batch.
+            _fixedExpiration?.Remove((TimedEntry)entry);
             if (_batchVictims)
             {
                 entry.Next = stripe.Victims;

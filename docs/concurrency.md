@@ -114,13 +114,15 @@ and retire individual victims without taking every stripe.
 User loaders, weighers, expiry/listener/disposal callbacks and cancellation callbacks execute outside internal locks. Comparers and timestamp providers are explicitly required to be fast, stable and non-reentrant.
 
 [Fixed expiration](adr/0023-fixed-expiration.md) keeps separate lower
-bounds on write and access timestamps. Journal replay can lower a bound
-when an older write arrives late. A renewal or touch can leave a bound
-early. Maintenance checks the current mapping and both recorded times.
-It can repair the bound or retire the mapping. A writer helping with
-expiration only tries to acquire another key and entry. If either is
-busy the candidate stays indexed for another pass. Retirement removes
-both slots before a victim can become a spare.
+bounds on write and access timestamps over a shared set of entries.
+Journal replay samples the clocks independently. A late write or a
+refresh rollback can lower a bound. A renewal or touch can leave a bound
+early. Maintenance checks the current mapping and both recorded times
+under key and entry ownership. A writer helping with expiration only
+tries to acquire another key and entry. If either is busy the candidate
+stays indexed for another pass. On a striped eviction, the policy owner
+frees the slot at selection. Directory retirement still verifies the
+exact victim under its stripe before the entry can become a spare.
 
 A fixed scheduler copies the two roots under the policy gate and the
 short alarm lock, in that order. An edit uses this copy directly.

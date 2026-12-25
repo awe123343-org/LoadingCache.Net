@@ -559,6 +559,63 @@ public sealed class DynamicExpirationTests
     }
 
     [Test]
+    public void WriteAndAccessDeadlinesFollowTheSameSurvivorsThroughChurn()
+    {
+        var clock = new FakeTimeProvider();
+        using var engine = Create(clock, new LoadingCacheTestHooks { SpareCapacity = 2 });
+        var ttl = engine.Policy.ExpireAfterWrite!;
+        var tti = engine.Policy.ExpireAfterAccess!;
+
+        for (int epoch = 1; epoch <= 2; epoch++)
+        {
+            for (int key = 0; key < 4096; key++)
+                engine.Put(key, key);
+            engine.CleanUp();
+            engine.EstimatedCount.Should().Be(1024);
+            engine.GetStatistics().SizeRemovals.Should().Be(epoch * 3072);
+
+            // Touch every other survivor. Expiring the rest by access
+            // must leave the original write ages of the survivors intact.
+            clock.Advance(Second * 2);
+            var survivors = engine.DictionarySnapshot();
+            for (int i = 0; i < survivors.Length; i += 2)
+                engine.TryGet(survivors[i].Key, out _).Should().BeTrue();
+            clock.Advance(Second);
+            tti.SetDuration(Second * 2);
+            DrainTo(512);
+            tti.SetDuration(TimeSpan.MaxValue);
+            for (int i = 0; i < survivors.Length; i++)
+                engine.Policy.TryGetQuietly(survivors[i].Key, out _).Should().Be((i & 1) == 0);
+
+            // Fill the holes, then expire the touched set by write age.
+            for (int key = 4096; key < 4608; key++)
+                engine.Put(key, key);
+            engine.CleanUp();
+            ttl.SetDuration(Second * 3);
+            DrainTo(512);
+            ttl.SetDuration(TimeSpan.MaxValue);
+            engine
+                .DictionarySnapshot()
+                .Select(pair => pair.Key)
+                .Order()
+                .Should()
+                .Equal(Enumerable.Range(4096, 512));
+            engine.GetStatistics().ExpiredRemovals.Should().Be(epoch * 1024);
+            engine.Clear();
+            engine.AssertInvariants();
+        }
+
+        void DrainTo(int count)
+        {
+            engine.DictionaryCount().Should().Be(count);
+            for (int pass = 0; pass < 16 && engine.EstimatedCount > count; pass++)
+                engine.CleanUp();
+            engine.EstimatedCount.Should().Be(count);
+            engine.AssertInvariants();
+        }
+    }
+
+    [Test]
     public void ChurnAndEditsMatchRecordedAgesAcrossSignedTimestampWrap()
     {
         var clock = new CheckClock { Now = long.MaxValue - 2000 };
