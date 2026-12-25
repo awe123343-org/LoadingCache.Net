@@ -35,8 +35,10 @@ internal sealed partial class CacheEngine<TKey, TValue>
 
             lock (entry.Sync)
             {
-                long now = _timeProvider.GetTimestamp();
-                if (!Volatile.Read(ref entry.IsReady) || IsExpiredForRemovalLocked(entry, now))
+                if (
+                    !Volatile.Read(ref entry.IsReady)
+                    || IsExpiredForRemovalLocked(entry, out var sample)
+                )
                 {
                     pendingEviction = RemoveCurrentEntryLocked(entry, RemovalCause.Expired);
                     RecordMiss();
@@ -55,14 +57,14 @@ internal sealed partial class CacheEngine<TKey, TValue>
                 }
                 else
                 {
-                    TouchWithoutLock(entry, now);
+                    TouchWithoutLock(entry, sample.Now);
                     value = liveValue!;
                     readyEntry = entry;
                     variableTimestamp = entry.DeadlineTimestamp;
                     variableRevision = entry.DeadlineRevision;
                     variableDuration = _expiry is null
                         ? TimeSpan.MaxValue
-                        : GetRemainingDuration(entry, now, ExpirationKind.Variable);
+                        : GetRemainingDuration(entry, sample.Now, ExpirationKind.Variable);
                 }
             }
         }

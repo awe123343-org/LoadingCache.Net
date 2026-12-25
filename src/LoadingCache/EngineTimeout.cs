@@ -132,10 +132,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
                     {
                         refreshEntry.RefreshFlight = null;
                         refreshEntry.RecordRefreshFailure(_timeProvider.GetTimestamp());
-                        removeExpired = IsExpiredForRemovalLocked(
-                            refreshEntry,
-                            _timeProvider.GetTimestamp()
-                        );
+                        removeExpired = IsExpiredForRemovalLocked(refreshEntry);
                     }
                 }
 

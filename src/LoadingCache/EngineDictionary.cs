@@ -20,8 +20,10 @@ internal sealed partial class CacheEngine<TKey, TValue>
             if (_useAtomicResidentReads && ReferenceEquals(_timeProvider, TimeProvider.System))
                 return _entries.SnapshotAtomicResidents(_epoch);
 
-            var durations = Volatile.Read(ref _durations);
             var entries = _entries.Snapshot();
+            if (entries.Length == 0)
+                return [];
+            var sample = SampleExpiration();
             var snapshot = new List<KeyValuePair<TKey, TValue>>(entries.Length);
             foreach (Entry entry in entries)
             {
@@ -30,7 +32,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
                     if (
                         entry.Epoch == _epoch
                         && Volatile.Read(ref entry.IsReady)
-                        && !IsExpired(entry, _timeProvider.GetTimestamp(), durations)
+                        && !IsExpired(entry, sample)
                         && entry.TryGetKey(out TKey? key)
                         && entry.TryGetValue(out TValue? value)
                     )
@@ -70,7 +72,9 @@ internal sealed partial class CacheEngine<TKey, TValue>
                     return CountFixedResidentsLocked();
             }
 
-            var durations = Volatile.Read(ref _durations);
+            if (_entries.Count == 0)
+                return 0;
+            var sample = SampleExpiration();
             int count = 0;
             foreach (Entry entry in _entries.Snapshot())
             {
@@ -79,7 +83,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
                     if (
                         entry.Epoch == _epoch
                         && Volatile.Read(ref entry.IsReady)
-                        && !IsExpired(entry, _timeProvider.GetTimestamp(), durations)
+                        && !IsExpired(entry, sample)
                         && entry.TryGetKey(out _)
                         && entry.TryGetValue(out _)
                     )
@@ -99,8 +103,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
 
     private int CountFixedResidentsLocked()
     {
-        var durations = Volatile.Read(ref _durations);
-        long now = _timeProvider.GetTimestamp();
+        var (now, durations) = SampleExpiration();
         if (!IsFixedExpired(_oldestDictionaryWrite, _oldestDictionaryAccess, now, durations))
             return _entries.ResidentCount;
 
@@ -178,7 +181,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
                     (
                         current.RefreshFlight is { } refresh
                         && IsCurrentRefreshFlightLocked(current, refresh)
-                    ) || !IsExpiredForRemovalLocked(current, _timeProvider.GetTimestamp())
+                    ) || !IsExpiredForRemovalLocked(current)
                 )
             )
                 return false;
@@ -235,7 +238,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
                 {
                     if (
                         !Volatile.Read(ref current.IsReady)
-                        || IsExpired(current, _timeProvider.GetTimestamp())
+                        || IsExpired(current, SampleExpiration())
                     )
                     {
                         value = default;
@@ -299,10 +302,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
                         return false;
                     }
 
-                    bool expired = IsExpiredForRemovalLocked(
-                        expectedEntry,
-                        _timeProvider.GetTimestamp()
-                    );
+                    bool expired = IsExpiredForRemovalLocked(expectedEntry);
                     if (expired)
                     {
                         if (
@@ -351,7 +351,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
                         current.Epoch != _epoch
                         || current.PublicationRevision != expectedRevision
                         || !Volatile.Read(ref current.IsReady)
-                        || IsExpired(current, _timeProvider.GetTimestamp())
+                        || IsExpired(current, SampleExpiration())
                     )
                     {
                         return false;

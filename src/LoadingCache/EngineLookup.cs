@@ -356,11 +356,13 @@ internal sealed partial class CacheEngine<TKey, TValue>
     {
         lock (entry.Sync)
         {
-            long now = _timeProvider.GetTimestamp();
-            if (!IsExpiredForRemovalLocked(entry, now) && entry.TryGetValue(out TValue? value))
+            if (
+                !IsExpiredForRemovalLocked(entry, out var sample)
+                && entry.TryGetValue(out TValue? value)
+            )
             {
                 if (_accessOrder is not null)
-                    TouchWithoutLock(entry, now);
+                    TouchWithoutLock(entry, sample.Now);
                 read = new ReadyRead(
                     key,
                     entry,
@@ -369,8 +371,8 @@ internal sealed partial class CacheEngine<TKey, TValue>
                     entry.DeadlineRevision,
                     _expiry is null
                         ? TimeSpan.MaxValue
-                        : GetRemainingDuration(entry, now, ExpirationKind.Variable),
-                    IsRefreshEligibleLocked(entry, now)
+                        : GetRemainingDuration(entry, sample.Now, ExpirationKind.Variable),
+                    IsRefreshEligibleLocked(entry, sample)
                 );
                 staleCause = default;
                 return true;

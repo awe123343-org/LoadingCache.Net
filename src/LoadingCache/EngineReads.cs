@@ -150,6 +150,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
                 !_hasAutomaticRefresh
                 && publication is not { Updating: true }
                 && _coarseExpirationClock is null
+                && durations == Volatile.Read(ref _durations)
                 && IsFixedExpired(in writeTimestamp, in timed.AccessTimestamp, now, durations)
                 && IsCurrentFixedWrite(timed, publication, revision)
                 && (!_useFixedWriteSnapshots || entry.ReadPendingFlight() is null)
@@ -251,8 +252,11 @@ internal sealed partial class CacheEngine<TKey, TValue>
                 // Sample the monotonic clock while holding the entry snapshot lock.
                 // This keeps access/write timestamps and the freshness decision from
                 // observing a torn value during replacement.
-                long now = _requiresReadTime ? _timeProvider.GetTimestamp() : 0;
-                if (!Volatile.Read(ref entry.IsReady) || IsExpired(entry, now))
+                var sample = _requiresReadTime
+                    ? SampleExpiration()
+                    : new ExpirationSample(0, Durations.Disabled);
+                long now = sample.Now;
+                if (!Volatile.Read(ref entry.IsReady) || IsExpired(entry, sample))
                 {
                     value = default!;
                     observedPublicationRevision = entry.PublicationRevision;
@@ -292,7 +296,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
                             );
                         }
                         readyEntry = entry;
-                        refreshEligible = IsRefreshEligibleLocked(entry, now);
+                        refreshEligible = IsRefreshEligibleLocked(entry, sample);
                     }
                 }
             }
@@ -358,8 +362,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
                         entry,
                         collected: true
                     ),
-                    false when IsExpiredForRemovalLocked(entry, _timeProvider.GetTimestamp()) =>
-                        RemoveExpiredEntryLocked(entry),
+                    false when IsExpiredForRemovalLocked(entry) => RemoveExpiredEntryLocked(entry),
                     _ => null,
                 };
             }
@@ -406,7 +409,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
                     )
                     {
                         long commitTimestamp = _timeProvider.GetTimestamp();
-                        if (IsExpired(entry, commitTimestamp))
+                        if (IsVariableExpired(entry, commitTimestamp))
                         {
                             RemoveExpiredEntryLocked(entry);
                         }

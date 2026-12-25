@@ -34,16 +34,22 @@ cleanup index. An edit takes constant work per attempt regardless of
 population. Concurrent setters can retry. No edit takes a key, policy
 or directory lock.
 
-Reads check the recorded ages against the active limits. Fixed TTI
-readers recheck the configuration after sampling time before using
-the fast touch path. A shorter duration can hide a retained entry
-immediately. A longer duration can rescue it while it still belongs
-to the cache. A removal closes the publication under its key and
-entry, then rechecks the limits and any racing touch. An extension
-before that decision can reopen the publication. An extension after
-it cannot expose a value committed to removal. An active refresh can
-still detach and remain joinable. Failure or timeout rechecks the
-original ages before reattaching or retiring it.
+Exact reads sample the clock between two reads of the same configuration.
+An old limit with a newer clock can invent a miss, and a new limit with
+an older clock can invent a hit. A changed reference forces a retry.
+The fast path verifies that reference before confirming a miss or
+touching the access time. A TTL hit without a touch can use a later
+clock as a conservative bound on age. Dictionary snapshots use one
+sample across the whole scan.
+
+A shorter duration can hide a retained entry immediately. A longer
+duration can rescue it while it still belongs to the cache. A removal
+closes the publication under its key and entry, then rechecks the limits
+and any racing touch. An extension before that decision can reopen the
+publication. A later extension cannot expose a value committed to
+removal. An active refresh can still detach and remain joinable.
+Failure or timeout rechecks the original ages before reattaching or
+retiring it.
 
 ## Physical cleanup
 

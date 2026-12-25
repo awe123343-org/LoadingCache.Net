@@ -423,17 +423,17 @@ internal sealed partial class CacheEngine<TKey, TValue>
                 retiredValue = entry.ImmutableStrongValue;
                 if (_requiresReadTime)
                 {
-                    long now = GetPublicationTimestamp();
+                    var sample = SampleExpiration();
                     if (
                         entry.IsEvicted
                         || entry.PublicationRevision == long.MaxValue
-                        || IsExpired(entry, now)
+                        || IsExpired(entry, sample)
                     )
                         return false;
 
                     // The previous timestamps remain safe lower bounds.
                     // Maintenance checks the renewed ages under this key.
-                    ((TimedEntry)entry).RenewFixed(value, now, _useFixedWriteSnapshots);
+                    ((TimedEntry)entry).RenewFixed(value, sample.Now, _useFixedWriteSnapshots);
                 }
                 else
                 {

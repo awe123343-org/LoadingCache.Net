@@ -6,9 +6,10 @@ internal sealed partial class CacheEngine<TKey, TValue>
     where TKey : notnull
     where TValue : notnull
 {
-    private bool IsRefreshEligibleLocked(Entry entry, long now)
+    private bool IsRefreshEligibleLocked(Entry entry, ExpirationSample sample)
     {
-        long refreshTicks = Volatile.Read(ref _durations).Refresh;
+        long now = sample.Now;
+        long refreshTicks = sample.Limits.Refresh;
         if (
             refreshTicks < 0
             || !Volatile.Read(ref entry.IsReady)
@@ -65,8 +66,10 @@ internal sealed partial class CacheEngine<TKey, TValue>
 
             lock (entry.Sync)
             {
-                long now = _timeProvider.GetTimestamp();
-                if (!IsRefreshEligibleLocked(entry, now) || !TryReserveSingleLoadLocked())
+                if (
+                    !IsRefreshEligibleLocked(entry, SampleExpiration())
+                    || !TryReserveSingleLoadLocked()
+                )
                 {
                     RecordCounter(CacheCounterKind.RefreshSkipped);
                     return;
@@ -107,8 +110,10 @@ internal sealed partial class CacheEngine<TKey, TValue>
 
             lock (entry.Sync)
             {
-                long now = _timeProvider.GetTimestamp();
-                if (!IsRefreshEligibleLocked(entry, now) || !TryReserveSingleLoadLocked())
+                if (
+                    !IsRefreshEligibleLocked(entry, SampleExpiration())
+                    || !TryReserveSingleLoadLocked()
+                )
                 {
                     RecordCounter(CacheCounterKind.RefreshSkipped);
                     return;
@@ -726,10 +731,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
                         }
                         try
                         {
-                            bool expired = IsExpiredForRemovalLocked(
-                                entry,
-                                _timeProvider.GetTimestamp()
-                            );
+                            bool expired = IsExpiredForRemovalLocked(entry);
 
                             if (!expired && policyRestored)
                                 ReattachPolicyLocked(entry);
@@ -864,10 +866,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
                         {
                             entry.RefreshFlight = null;
                             entry.RecordRefreshFailure(_timeProvider.GetTimestamp());
-                            removeExpired = IsExpiredForRemovalLocked(
-                                entry,
-                                _timeProvider.GetTimestamp()
-                            );
+                            removeExpired = IsExpiredForRemovalLocked(entry);
                         }
                     }
 

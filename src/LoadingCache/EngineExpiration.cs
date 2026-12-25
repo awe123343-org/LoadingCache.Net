@@ -75,6 +75,22 @@ internal sealed partial class CacheEngine<TKey, TValue>
             RequestFixedTimer(alarm);
     }
 
+    private readonly record struct ExpirationSample(long Now, Durations Limits);
+
+    // Neither a key nor the policy gate excludes a limit change. An old
+    // limit with a later timestamp can invent a miss. An earlier timestamp
+    // with a new limit can invent a hit. Edits publish a fresh reference.
+    private ExpirationSample SampleExpiration()
+    {
+        while (true)
+        {
+            var limits = Volatile.Read(ref _durations);
+            long now = _timeProvider.GetTimestamp();
+            if (limits == Volatile.Read(ref _durations))
+                return new ExpirationSample(now, limits);
+        }
+    }
+
     private TimeSpan? GetExpiresAfter(TKey key, ExpirationKind kind)
     {
         if (key is null)
@@ -99,11 +115,10 @@ internal sealed partial class CacheEngine<TKey, TValue>
                 return null;
             }
 
-            long now = _timeProvider.GetTimestamp();
-            var durations = Volatile.Read(ref _durations);
-            return IsExpired(entry, now, durations)
+            var sample = SampleExpiration();
+            return IsExpired(entry, sample)
                 ? TimeSpan.Zero
-                : GetRemainingDuration(entry, now, kind, durations);
+                : GetRemainingDuration(entry, sample.Now, kind, sample.Limits);
         }
     }
 
@@ -180,7 +195,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
                             (_weakKeys && !entry.TryGetKey(out _))
                             || (_weakValues && !entry.TryGetValue(out _))
                         );
-                    expired = !ready || (!collected && IsExpired(entry, now));
+                    expired = !ready || (!collected && IsVariableExpired(entry, now));
                     if (expired || collected)
                     {
                         // The cleanup below runs after the entry snapshot lock so
@@ -325,31 +340,46 @@ internal sealed partial class CacheEngine<TKey, TValue>
             : _expiry.ExpireAfterUpdate(key, value, currentDuration);
     }
 
-    private bool IsExpired(Entry entry, long now) =>
-        IsExpired(entry, now, Volatile.Read(ref _durations));
+    private bool IsVariableExpired(Entry entry, long now)
+    {
+        Debug.Assert(_expiry is not null);
+        return IsExpired(entry, new ExpirationSample(now, Durations.Disabled));
+    }
 
-    private bool IsExpired(Entry entry, long now, Durations durations) =>
+    private bool IsExpired(Entry entry, ExpirationSample sample) =>
         entry is TimedEntry timed
         && (
             timed.Retired
             || timed.DeadlineVersion < 0
-            || IsFixedExpired(in timed.WriteTimestamp, in timed.AccessTimestamp, now, durations)
+            || IsFixedExpired(
+                in timed.WriteTimestamp,
+                in timed.AccessTimestamp,
+                sample.Now,
+                sample.Limits
+            )
             || (
                 _expiry is not null
                 && timed.VariableDuration != TimeSpan.MaxValue
-                && GetElapsedTime(timed.VariableTimestamp, now) >= timed.VariableDuration
+                && GetElapsedTime(timed.VariableTimestamp, sample.Now) >= timed.VariableDuration
             )
         );
+
+    private bool IsExpiredForRemovalLocked(Entry entry) => IsExpiredForRemovalLocked(entry, out _);
+
+    private bool IsExpiredForRemovalLocked(Entry entry, out ExpirationSample sample)
+    {
+        sample = SampleExpiration();
+        return TryClaimExpirationLocked(entry, ref sample);
+    }
 
     // Called with the key and entry held, only for a decision that
     // retires the mapping. A live refresh instead keeps the mapping and
     // can still be joined or reattached. An extension may rescue a value
     // right up to the final check, but cannot reopen a committed removal.
-    private bool IsExpiredForRemovalLocked(Entry entry, long now)
+    private bool TryClaimExpirationLocked(Entry entry, ref ExpirationSample sample)
     {
         Debug.Assert(Monitor.IsEntered(entry.Sync));
-        Durations durations = Volatile.Read(ref _durations);
-        if (!IsExpired(entry, now, durations))
+        if (!IsExpired(entry, sample))
             return false;
         if (
             _expiry is not null
@@ -366,10 +396,17 @@ internal sealed partial class CacheEngine<TKey, TValue>
         bool expired = false;
         try
         {
-            var latest = Volatile.Read(ref _durations);
+            bool changed = sample.Limits != Volatile.Read(ref _durations);
+            if (changed)
+                sample = SampleExpiration();
             expired =
-                (latest == durations && latest.Access < 0)
-                || IsFixedExpired(in timed.WriteTimestamp, in timed.AccessTimestamp, now, latest);
+                (!changed && sample.Limits.Access < 0)
+                || IsFixedExpired(
+                    in timed.WriteTimestamp,
+                    in timed.AccessTimestamp,
+                    sample.Now,
+                    sample.Limits
+                );
             return expired;
         }
         finally
@@ -492,7 +529,8 @@ internal sealed partial class CacheEngine<TKey, TValue>
                             (_weakKeys && !entry.TryGetKey(out _))
                             || (_weakValues && !entry.TryGetValue(out _))
                         );
-                    expired = !ready || (!collected && IsExpired(entry, _expirationTimestamp));
+                    expired =
+                        !ready || (!collected && IsVariableExpired(entry, _expirationTimestamp));
                 }
 
                 if (collected)
@@ -690,10 +728,16 @@ internal sealed partial class CacheEngine<TKey, TValue>
                     || (_weakValues && !entry.TryGetValue(out _))
                 )
                     RemoveCurrentEntryLocked(entry, collected: true);
-                else if (IsExpiredForRemovalLocked(entry, now))
-                    RemoveExpiredEntryLocked(entry);
                 else
-                    ScheduleFixedLocked(entry);
+                {
+                    // The pass time is a lower bound on the current age.
+                    // An early sample can defer removal, never force it.
+                    var sample = new ExpirationSample(now, Volatile.Read(ref _durations));
+                    if (TryClaimExpirationLocked(entry, ref sample))
+                        RemoveExpiredEntryLocked(entry);
+                    else
+                        ScheduleFixedLocked(entry);
+                }
                 return true;
             }
             finally

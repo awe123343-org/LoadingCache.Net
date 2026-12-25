@@ -137,7 +137,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
             {
                 if (
                     Volatile.Read(ref entry.IsReady)
-                    && !IsExpired(entry, _timeProvider.GetTimestamp())
+                    && !IsExpired(entry, SampleExpiration())
                     && entry.TryGetValue(out value)
                 )
                 {
@@ -267,7 +267,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
                             entry.Retired
                             || !Volatile.Read(ref entry.IsReady)
                             || entry.PolicyDetached
-                            || engine.IsExpired(entry, engine._timeProvider.GetTimestamp())
+                            || engine.IsExpired(entry, engine.SampleExpiration())
                         )
                         {
                             continue;

@@ -193,8 +193,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
                 if (!entry.IsReady)
                     return Snapshot(DictionaryTransformState.Pending, entry);
 
-                long now = _timeProvider.GetTimestamp();
-                if (IsExpiredForRemovalLocked(entry, now))
+                if (IsExpiredForRemovalLocked(entry, out var sample))
                 {
                     if (
                         entry.RefreshFlight is { } refresh
@@ -216,7 +215,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
                     value,
                     _expiry is null
                         ? TimeSpan.MaxValue
-                        : GetRemainingDuration(entry, now, ExpirationKind.Variable)
+                        : GetRemainingDuration(entry, sample.Now, ExpirationKind.Variable)
                 );
             }
         }
@@ -287,9 +286,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
                         || current.DeadlineRevision != snapshot.DeadlineRevision
                         || (
                             snapshot.State == DictionaryTransformState.Present
-                            && (
-                                !current.IsReady || IsExpired(current, _timeProvider.GetTimestamp())
-                            )
+                            && (!current.IsReady || IsExpired(current, SampleExpiration()))
                         )
                     )
                         return false;

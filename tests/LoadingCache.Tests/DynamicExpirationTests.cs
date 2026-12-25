@@ -165,6 +165,91 @@ public sealed class DynamicExpirationTests
     }
 
     [Test]
+    [Arguments(false, "read")]
+    [Arguments(true, "read")]
+    [Arguments(false, "count")]
+    [Arguments(true, "snapshot")]
+    public async Task AnExtensionBeforeTheOldDeadlineCannotCauseATransientMiss(
+        bool access,
+        string operation
+    )
+    {
+        var clock = new CheckClock();
+        await using var engine = Create(clock);
+        var policy = Policy(engine, access);
+        policy.SetDuration(Second);
+        engine.Put(1, 1);
+        clock.Now = Second.Ticks / 2;
+        await using var paused = new BlockingTestHook(Watchdog);
+        clock.OnTimestamp = paused.Invoke;
+        var reader = Task.Run(() =>
+            operation switch
+            {
+                "read" => engine.TryGet(1, out var value) ? value : -1,
+                "count" => engine.DictionaryCount(),
+                "snapshot" => engine.DictionarySnapshot().Length,
+                _ => throw new ArgumentOutOfRangeException(nameof(operation)),
+            }
+        );
+        try
+        {
+            // The reader has the old limit. Extend it before the old
+            // deadline, then let the reader sample time at that deadline.
+            await paused.Entered.WaitAsync(Watchdog);
+            policy.SetDuration(Second * 2);
+            clock.Now = Second.Ticks;
+        }
+        finally
+        {
+            paused.Release();
+        }
+        (await reader.WaitAsync(Watchdog)).Should().Be(1);
+        paused.TimedOut.Should().BeFalse();
+        engine.GetStatistics().ExpiredRemovals.Should().Be(0);
+        engine.Policy.TryGetQuietly(1, out var live).Should().BeTrue();
+        live.Should().Be(1);
+    }
+
+    [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task AnExtensionThatIsAlreadyExpiredCannotCreateAFreshInterval(bool insert)
+    {
+        var clock = new CheckClock();
+        await using var engine = Create(clock);
+        var policy = engine.Policy.ExpireAfterWrite!;
+        policy.SetDuration(Second);
+        engine.Put(1, 1);
+        clock.Now = Second.Ticks;
+        await using var paused = new BlockingTestHook(Watchdog);
+        if (insert)
+            clock.OnElapsed = paused.Invoke;
+        else
+            clock.AfterTimestamp = paused.Invoke;
+        var action = Task.Run(() =>
+            insert ? engine.DictionaryTryAdd(1, 2) : engine.Policy.TryGetQuietly(1, out _)
+        );
+        try
+        {
+            // At t=1 the limit is 1. At t=3 the limit becomes 2.
+            // Combining the earlier sample with the later limit creates
+            // a hit that was impossible at every point in this operation.
+            await paused.Entered.WaitAsync(Watchdog);
+            clock.Now = Second.Ticks * 3;
+            policy.SetDuration(Second * 2);
+        }
+        finally
+        {
+            paused.Release();
+        }
+        (await action.WaitAsync(Watchdog)).Should().Be(insert);
+        paused.TimedOut.Should().BeFalse();
+        engine.Policy.TryGetQuietly(1, out var value).Should().Be(insert);
+        if (insert)
+            value.Should().Be(2);
+    }
+
+    [Test]
     public async Task ADelayedAccessCannotReviveAKeyAfterShortening()
     {
         var clock = new CheckClock();
@@ -570,11 +655,14 @@ public sealed class DynamicExpirationTests
         internal long Now;
         internal Action? OnElapsed;
         internal Action? OnTimestamp;
+        internal Action? AfterTimestamp;
 
         public override long GetTimestamp()
         {
             Interlocked.Exchange(ref OnTimestamp, null)?.Invoke();
-            return Now;
+            long captured = Now;
+            Interlocked.Exchange(ref AfterTimestamp, null)?.Invoke();
+            return captured;
         }
 
         public override long TimestampFrequency
