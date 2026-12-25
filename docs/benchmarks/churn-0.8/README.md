@@ -2,9 +2,9 @@
 
 [Results by workload](server-results.md) · [205 main cases](server-matrix.csv) · [24 shared cases](server-shared.md) · [Diagnostics](server-controls.md) · [Local verification](qualification.md)
 
-**Fixed expiration follow-up** — [815d6c8](fixed-expiration.md)
+**Fixed expiration follow-up** — [0c5c975](fixed-expiration.md)
 reduces a global TTL change through cleanup at 65,536 live entries
-from 6.97 ms to 271 ns on .NET 10. The original matrix below measures
+from 6.97 ms to 268 ns on .NET 10. The original matrix below measures
 the earlier build. See the follow-up for the affected cases.
 
 The main target is a service running Server GC. On the ten-core M1 Pro,

@@ -18,6 +18,14 @@ string mode = args[2];
 int rounds = int.Parse(args[3], CultureInfo.InvariantCulture);
 if (size < 1 || rounds < 1)
     throw new ArgumentException("Positive sizes required.");
+int keep = mode switch
+{
+    "half" => size / 2,
+    "last" => size - 1,
+    "all" or "edit" => 0,
+    _ => throw new ArgumentException("Choose all, half, last or edit."),
+};
+bool ShouldRetain(int index) => mode == "half" ? index % 2 == 1 : index < keep;
 var clock = new ProbeClock();
 var keys = new object[size];
 for (int i = 0; i < size; i++)
@@ -80,10 +88,12 @@ for (int round = 0; round < rounds; round++)
     }
 
     clock.Now += TimeSpan.FromSeconds(4).Ticks;
-    if (mode == "half")
+    if (keep != 0)
     {
-        for (int i = 1; i < size; i += 2)
+        for (int i = 0; i < size; i++)
         {
+            if (!ShouldRetain(i))
+                continue;
             if (access)
             {
                 if (!cache.TryGet(keys[i], out var current) || !ReferenceEquals(current, keys[i]))
@@ -94,10 +104,7 @@ for (int round = 0; round < rounds; round++)
         }
         cache.CleanUp();
     }
-    else if (mode != "all")
-        throw new ArgumentException("Choose all, half or edit.");
 
-    int keep = mode == "half" ? size / 2 : 0;
     long prior = cache.Statistics.ExpiredRemovals;
     long allocated = GC.GetAllocatedBytesForCurrentThread();
     long before = Stopwatch.GetTimestamp();
@@ -127,7 +134,7 @@ for (int round = 0; round < rounds; round++)
     for (int i = 0; i < size; i++)
     {
         bool hit = cache.Policy.TryGetQuietly(keys[i], out var current);
-        if (hit != (keep != 0 && i % 2 == 1) || (hit && !ReferenceEquals(current, keys[i])))
+        if (hit != ShouldRetain(i) || (hit && !ReferenceEquals(current, keys[i])))
             throw new InvalidOperationException("Expired or missed the wrong identity.");
     }
     Console.WriteLine(

@@ -5,6 +5,10 @@ import java.util.Locale;
 import java.util.concurrent.atomic.AtomicLong;
 
 public final class DeadlineControl {
+    private static boolean shouldRetain(String mode, int count, int index) {
+        return mode.equals("half") ? index % 2 == 1 : index < count;
+    }
+
     public static void main(String[] args) {
         boolean access = switch (args[0]) {
             case "ttl" -> false;
@@ -15,6 +19,12 @@ public final class DeadlineControl {
         String mode = args[2];
         int rounds = Integer.parseInt(args[3]);
         if (size < 1 || rounds < 1) throw new IllegalArgumentException("Positive sizes required.");
+        int keep = switch (mode) {
+            case "half" -> size / 2;
+            case "last" -> size - 1;
+            case "all", "edit" -> 0;
+            default -> throw new IllegalArgumentException("Choose all, half, last or edit.");
+        };
         var clock = new AtomicLong();
         Object[] keys = new Object[size];
         for (int i = 0; i < size; i++) keys[i] = new Object();
@@ -66,8 +76,9 @@ public final class DeadlineControl {
             }
 
             clock.addAndGet(Duration.ofSeconds(4).toNanos());
-            if (mode.equals("half")) {
-                for (int i = 1; i < size; i += 2) {
+            if (keep != 0) {
+                for (int i = 0; i < size; i++) {
+                    if (!shouldRetain(mode, keep, i)) continue;
                     if (access) {
                         if (cache.getIfPresent(keys[i]) != keys[i]) {
                             throw new IllegalStateException("Unexpected miss.");
@@ -77,11 +88,8 @@ public final class DeadlineControl {
                     }
                 }
                 cache.cleanUp();
-            } else if (!mode.equals("all")) {
-                throw new IllegalArgumentException("Choose all, half or edit.");
             }
 
-            int keep = mode.equals("half") ? size / 2 : 0;
             long prior = cache.stats().evictionCount();
             long before = System.nanoTime();
             policy.setExpiresAfter(shorter);
@@ -100,7 +108,7 @@ public final class DeadlineControl {
                 int visible = 0;
                 for (int i = 0; i < size; i++) {
                     Object value = cache.policy().getIfPresentQuietly(keys[i]);
-                    Object expected = keep != 0 && i % 2 == 1 ? keys[i] : null;
+                    Object expected = shouldRetain(mode, keep, i) ? keys[i] : null;
                     if (value != expected) throw new IllegalStateException("Incorrect visibility.");
                     if (value != null) visible++;
                 }
@@ -111,7 +119,7 @@ public final class DeadlineControl {
             }
             policy.setExpiresAfter(longer);
             for (int i = 0; i < size; i++) {
-                Object expected = keep != 0 && i % 2 == 1 ? keys[i] : null;
+                Object expected = shouldRetain(mode, keep, i) ? keys[i] : null;
                 if (cache.policy().getIfPresentQuietly(keys[i]) != expected) {
                     throw new IllegalStateException("Expired or missed the wrong identity.");
                 }

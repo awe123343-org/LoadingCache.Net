@@ -5,7 +5,8 @@ to variable expiry. [Measurements and controls](../benchmarks/churn-0.8/fixed-ex
 
 ## Decision
 
-Store ages in the index and limits in one immutable configuration.
+Keep timestamps on entries and limits in one immutable configuration.
+Index the oldest timestamps in small groups.
 Changing a fixed limit leaves the order of the timestamps unchanged.
 With both TTL and TTI enabled, the next deadline is the earlier of
 the oldest write plus TTL and the oldest access plus TTI. Each clock
@@ -37,6 +38,8 @@ or directory lock.
 Exact reads sample the clock between two reads of the same configuration.
 An old limit with a newer clock can invent a miss, and a new limit with
 an older clock can invent a hit. A changed reference forces a retry.
+Every change creates a new object, even when returning to a previous
+duration. Reusing that object could hide two changes during a sample.
 The fast path verifies that reference before confirming a miss or
 touching the access time. A TTL hit without a touch can use a later
 clock as a conservative bound on age. Dictionary snapshots use one
@@ -91,6 +94,7 @@ space for membership and each configured clock. Growing an array copies
 slots. Lowering or repairing a bound costs at most a tree path. These
 costs belong to publication and maintenance. A hit leaves the index
 unchanged.
+
 An indexed heap moved too many entries under capacity churn. Maintaining
 exact minima eagerly also charged writers for deadlines they might
 never reach. See the [resource model](../resource-model.md) and
