@@ -437,6 +437,87 @@ public sealed class DynamicExpirationTests
     }
 
     [Test]
+    [Arguments("load", 1)]
+    [Arguments("refresh", 1)]
+    [Arguments("bulk", 2)]
+    [Arguments("failure", 0)]
+    public async Task AFlightSubmitsItsOwnTimerWhileAnEditIsPaused(string operation, int retained)
+    {
+        var clock = new FakeTimeProvider();
+        await using var paused = new BlockingTestHook(Watchdog);
+        Action? beforeArm = null;
+        await using var engine = new CacheEngine<int, int>(
+            new CacheEngineOptions<int, int>
+            {
+                MaximumSize = 8,
+                TimeProvider = clock,
+                ExpireAfterWrite = TimeSpan.MaxValue,
+                EnableExpirationScheduler = true,
+                SupportsBulkLoading = operation == "bulk",
+                TestHooks = new LoadingCacheTestHooks
+                {
+                    BeforeExpirationTimerArm = () =>
+                        Interlocked.Exchange(ref beforeArm, null)?.Invoke(),
+                },
+            }
+        );
+        if (operation == "refresh")
+            engine.Put(1, -1);
+
+        // With an empty cache the paused edit will submit an infinite
+        // delay. Its late return must not cancel the new flight's alarm.
+        beforeArm = paused.Invoke;
+        Task edit = Task.Run(() => engine.Policy.ExpireAfterWrite!.SetDuration(Second * 2));
+        try
+        {
+            await paused.Entered.WaitAsync(Watchdog);
+            clock.Advance(Second);
+            await Task.Run(Publish).WaitAsync(Watchdog);
+            edit.IsCompleted.Should().BeFalse();
+        }
+        finally
+        {
+            paused.Release();
+            await edit.WaitAsync(Watchdog);
+        }
+        paused.TimedOut.Should().BeFalse();
+        clock.Advance(Second);
+        engine.EstimatedCount.Should().Be(retained);
+        clock.Advance(Second);
+        engine.EstimatedCount.Should().Be(0);
+        engine.AssertInvariants();
+
+        async Task Publish()
+        {
+            switch (operation)
+            {
+                case "bulk":
+                    engine
+                        .GetAll([1, 2], k => k, null, keys => keys.ToDictionary(k => k))
+                        .Should()
+                        .HaveCount(2);
+                    break;
+                case "refresh":
+                    int value = await engine.RefreshAsync(
+                        1,
+                        (_, _) => Task.FromResult(-1),
+                        (k, _, _) => Task.FromResult(k)
+                    );
+                    value.Should().Be(1);
+                    break;
+                case "failure":
+                    beforeArm = () => throw new IOException("Timer rejected");
+                    Action load = () => engine.GetOrAdd(1, k => k);
+                    load.Should().ThrowExactly<IOException>().WithMessage("Timer rejected");
+                    break;
+                default:
+                    engine.GetOrAdd(1, k => k).Should().Be(1);
+                    break;
+            }
+        }
+    }
+
+    [Test]
     [Arguments(false)]
     [Arguments(true)]
     public async Task RestoringAnExpiredRefreshRearmsTheScheduler(bool timeout)

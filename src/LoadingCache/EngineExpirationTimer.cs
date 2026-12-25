@@ -75,7 +75,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
                     AdvanceExpirationLocked();
                     delay = GetTimerDelay(_expirationWheel!);
                 }
-                ArmExpirationTimerLocked(timer, delay);
+                ArmExpirationTimer(timer, delay);
             }
         }
         finally
@@ -112,24 +112,20 @@ internal sealed partial class CacheEngine<TKey, TValue>
         ExceptionDispatchInfo? failure = null;
         while (true)
         {
+            long? write;
+            long? access;
+            lock (alarm)
+            {
+                alarm.Pending = false;
+                write = alarm.Write;
+                access = alarm.Access;
+            }
             try
             {
-                lock (_expirationTimerGate)
-                {
-                    long? write;
-                    long? access;
-                    lock (alarm)
-                    {
-                        alarm.Pending = false;
-                        write = alarm.Write;
-                        access = alarm.Access;
-                    }
-                    if (_disposed == 0)
-                        ArmExpirationTimerLocked(
-                            _expirationTimer!,
-                            GetFixedTimerDelay(write, access)
-                        );
-                }
+                // ITimer supports concurrent Change and Dispose. Never
+                // park a committing flight behind another submission.
+                if (Volatile.Read(ref _disposed) == 0)
+                    ArmExpirationTimer(_expirationTimer!, GetFixedTimerDelay(write, access));
             }
             catch (Exception error)
             {
@@ -138,7 +134,11 @@ internal sealed partial class CacheEngine<TKey, TValue>
             }
             lock (alarm)
             {
-                if (alarm.Pending && alarm.Owners == 1)
+                // Overlapping Change calls may take effect in either
+                // order. The last owner resubmits the current heads.
+                if (alarm.Owners > 1)
+                    alarm.Pending = true;
+                else if (alarm.Pending)
                     continue;
                 alarm.Owners--;
                 break;
@@ -147,9 +147,9 @@ internal sealed partial class CacheEngine<TKey, TValue>
         failure?.Throw();
     }
 
-    private void ArmExpirationTimerLocked(ITimer timer, TimeSpan delay)
+    private void ArmExpirationTimer(ITimer timer, TimeSpan delay)
     {
-        if (_disposed != 0)
+        if (Volatile.Read(ref _disposed) != 0)
             return;
         if (Volatile.Read(ref _expirationTimerRunning) != 0)
         {
@@ -158,7 +158,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
         }
 
         InvokeHook(_testHooks?.BeforeExpirationTimerArm);
-        if (_disposed != 0)
+        if (Volatile.Read(ref _disposed) != 0)
             return;
 
         try

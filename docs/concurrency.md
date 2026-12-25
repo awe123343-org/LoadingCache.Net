@@ -129,8 +129,11 @@ exact victim under its stripe before the entry can become a spare.
 A fixed scheduler copies the two roots under the policy gate and the
 short alarm lock, in that order. An edit uses this copy directly.
 An ordinary request racing a timer submission marks the alarm pending
-and returns. The owner takes the latest limits and heads before rearming.
-Flights that need rollback on a timer error serialize the submission.
+and returns. A flight that needs rollback on a timer error submits
+its own change, even if another call is in progress. Every owner that
+finishes with another still active marks the alarm pending. The last
+owner then resamples the heads and limits before rearming. This also
+covers a stale submission that would otherwise cancel a new alarm.
 No timer call holds a key, the policy gate or the alarm lock.
 
 Variable expiration keeps one identity timer node on each scheduled
