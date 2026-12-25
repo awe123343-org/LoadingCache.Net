@@ -13,6 +13,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
     private sealed class FixedExpirationIndex(bool write, bool access)
     {
         private const int Width = 16;
+        private const int RepairBlockLimit = 16;
 
         // The entry owns the timestamps. Recheck them before spending
         // the removal budget, including hits omitted from policy replay.
@@ -130,6 +131,46 @@ internal sealed partial class CacheEngine<TKey, TValue>
             }
         }
 
+        // Touches and in-place renewals can move a whole block beyond its
+        // old minimum. Repair the leading blocks during read maintenance
+        // so a subsequent shrink can reach a lone old key quickly.
+        internal void RepairAfterReads(int reads)
+        {
+            if (Count == 0)
+                return;
+            int budget = Math.Min(reads, RepairBlockLimit);
+            if (_writes is { } writes)
+                Repair(writes, false, budget);
+            if (_accesses is { } accesses)
+                Repair(accesses, true, budget);
+        }
+
+        private void Repair(long?[] tree, bool afterAccess, int budget)
+        {
+            while (budget-- > 0)
+            {
+                int node = OldestLeaf(tree);
+                int first = (node - tree.Length / 2) * Width;
+                long actual = OldestInBlock(first, afterAccess);
+                if (tree[node] == actual)
+                    break;
+                SetTime(tree, node, actual);
+            }
+        }
+
+        private static int OldestLeaf(long?[] tree)
+        {
+            int node = 1;
+            long time = tree[1]!.Value;
+            while (node < tree.Length / 2)
+            {
+                node *= 2;
+                if (tree[node] != time)
+                    node++;
+            }
+            return node;
+        }
+
         private bool SweepBlock(
             CacheEngine<TKey, TValue> owner,
             long now,
@@ -140,14 +181,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
         )
         {
             var tree = (afterAccess ? _accesses : _writes)!;
-            int node = 1;
-            long time = tree[1]!.Value;
-            while (node < tree.Length / 2)
-            {
-                node *= 2;
-                if (tree[node] != time)
-                    node++;
-            }
+            int node = OldestLeaf(tree);
             int first = (node - tree.Length / 2) * Width;
             int initial = budget;
             int i = first;

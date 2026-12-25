@@ -157,7 +157,10 @@ without allocating per entry. See [ADR 0023](adr/0023-fixed-expiration.md).
 
 Each expiration pass budgets 128 candidates. A fixed index examines at
 most 16 slots per group and charges even a stale group against the
-budget. Variable expiry spends the budget on wheel nodes. Without a
+budget. Separately, read maintenance without journal writes can repair
+up to 16 groups per configured clock, stopping at the first accurate
+minimum. This repair allocates no storage and performs no retirement.
+Variable expiry spends the budget on wheel nodes. Without a
 prompt scheduler, idle expired references can remain until activity,
 cleanup, clear or disposal. Lookup freshness is independent of removal.
 

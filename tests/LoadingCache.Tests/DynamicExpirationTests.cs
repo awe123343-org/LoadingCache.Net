@@ -559,6 +559,49 @@ public sealed class DynamicExpirationTests
     }
 
     [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public void ReplayingRenewalsKeepsOneColdDeadlineReachable(bool access)
+    {
+        const int renewed = 4096;
+        var clock = new FakeTimeProvider();
+        using var engine = Create(clock, maximumSize: renewed + 1);
+        for (int i = 0; i < renewed; i++)
+            engine.Put(i, i);
+        engine.CleanUp();
+        clock.Advance(Second);
+        engine.Put(renewed, renewed);
+        engine.CleanUp();
+
+        // Every recorded minimum originally precedes the lone cold key.
+        // Replay the renewals in batches before shortening the duration.
+        clock.Advance(Second * 4);
+        for (int i = 0; i < renewed; i++)
+        {
+            if (access)
+                engine.TryGet(i, out _).Should().BeTrue();
+            else
+                engine.Put(i, i + renewed);
+            if ((i + 1) % 64 == 0)
+                engine.CleanUp();
+        }
+        var policy = Policy(engine, access);
+        policy.SetDuration(Second * 4);
+        engine.Policy.TryGetQuietly(renewed, out _).Should().BeFalse();
+        engine.CleanUp();
+        engine.EstimatedCount.Should().Be(renewed);
+        engine.GetStatistics().ExpiredRemovals.Should().Be(1);
+        policy.SetDuration(TimeSpan.MaxValue);
+        engine.Policy.TryGetQuietly(renewed, out _).Should().BeFalse();
+        for (int i = 0; i < renewed; i++)
+        {
+            engine.Policy.TryGetQuietly(i, out var value).Should().BeTrue();
+            value.Should().Be(access ? i : i + renewed);
+        }
+        engine.AssertInvariants();
+    }
+
+    [Test]
     public void WriteAndAccessDeadlinesFollowTheSameSurvivorsThroughChurn()
     {
         var clock = new FakeTimeProvider();
@@ -691,12 +734,13 @@ public sealed class DynamicExpirationTests
         TimeProvider clock,
         LoadingCacheTestHooks? hooks = null,
         bool scheduler = false,
-        bool supportsRefresh = false
+        bool supportsRefresh = false,
+        int maximumSize = 1024
     ) =>
         new(
             new CacheEngineOptions<int, int>
             {
-                MaximumSize = 1024,
+                MaximumSize = maximumSize,
                 TimeProvider = clock,
                 ExpireAfterWrite = TimeSpan.MaxValue,
                 ExpireAfterAccess = TimeSpan.MaxValue,

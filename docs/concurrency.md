@@ -117,8 +117,10 @@ User loaders, weighers, expiry/listener/disposal callbacks and cancellation call
 bounds on write and access timestamps over a shared set of entries.
 Journal replay samples the clocks independently. A late write or a
 refresh rollback can lower a bound. A renewal or touch can leave a bound
-early. Maintenance checks the current mapping and both recorded times
-under key and entry ownership. A writer helping with expiration only
+early. A read drain with no journal writes can repair the oldest bounds
+from the timestamps under the policy gate alone. Expiration checks
+the current mapping and both recorded times under key and entry
+ownership before retirement. A writer helping with expiration only
 tries to acquire another key and entry. If either is busy the candidate
 stays indexed for another pass. On a striped eviction, the policy owner
 frees the slot at selection. Directory retirement still verifies the

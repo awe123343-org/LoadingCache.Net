@@ -587,14 +587,16 @@ internal sealed class WindowTinyLfuEnginePolicy : IDisposable
         }
     }
 
-    public bool CleanUp(bool replayedWrites = false)
+    public bool CleanUp(bool replayedWrites = false) => CleanUp(replayedWrites, out _);
+
+    internal bool CleanUp(bool replayedWrites, out int reads)
     {
         lock (_policyGate)
         {
             _beforeMaintenance?.Invoke();
             FlushRecentLocked();
             // Replay published resident accesses before queued writes select eviction victims.
-            int reads = DrainAccessesLocked(MaximumReadDrainPerPass);
+            reads = DrainAccessesLocked(MaximumReadDrainPerPass);
             // The journal pass already aged the FIFO by its admissions.
             // Spending the unused read budget here would immediately close
             // the slots it just opened, especially with only a few writers.

@@ -71,13 +71,21 @@ Removal fills a hole from the last slot and changes at most one other
 entry's index. A striped eviction releases its slot on selection so a
 new admission can use that space before directory retirement completes.
 
-The policy owner tests the roots in constant time. Only a due bound
-causes a descent. A pass budgets 128 candidates, including work spent
+The policy owner tests the roots in constant time. A due bound triggers
+a descent. An expiration pass budgets 128 candidates, including work spent
 repairing stale bounds. The owner verifies the mapping and current
 deadlines under the key and entry before removal. A writer doing
 opportunistic maintenance leaves a busy key for a later pass.
 Explicit cleanup and the optional scheduler can wait for that key.
 Reclaiming thousands of expired entries still takes multiple passes.
+
+Renewing most keys can leave a single cold key behind many stale bounds.
+When the owner drains reads without replaying journal writes, it checks
+the oldest block of each clock and stops at the first accurate minimum.
+It checks at most 16 blocks per clock and never more blocks than reads
+drained. This also covers in-place writes recorded as accesses. Dropped
+observations can delay repair. They cannot hide an expired value from
+a lookup or prevent a later expiration pass from repairing the tree.
 
 Only caches with prompt scheduling copy the two bounds to an alarm.
 An edit can rearm from that copy. Other edits and ordinary writes can
@@ -92,8 +100,8 @@ setter on a custom clock.
 One small configuration object per changed duration and linear index
 space for membership and each configured clock. Growing an array copies
 slots. Lowering or repairing a bound costs at most a tree path. These
-costs belong to publication and maintenance. A hit leaves the index
-unchanged.
+costs belong to publication and maintenance. A reader never updates
+the tree directly.
 
 An indexed heap moved too many entries under capacity churn. Maintaining
 exact minima eagerly also charged writers for deadlines they might
