@@ -1,5 +1,9 @@
 # Fixed expiration under Server GC
 
+This report covers the first index at `0c5c975`. The
+[follow-up](fixed-maintenance.md) measures bounded repair of stale
+deadlines, prompt scheduling, synchronous loads and remaining regressions.
+
 [Architecture](../../adr/0023-fixed-expiration.md) · [Original matrix](README.md) · [Regression matrix](fixed-matrix.csv) · [Global edits](fixed-duration.csv) · [Deadline changes](fixed-deadlines.csv)
 
 Changing a fixed expiry duration now costs the same order of time

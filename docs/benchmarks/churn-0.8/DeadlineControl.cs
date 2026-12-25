@@ -14,7 +14,9 @@ bool access = args[0] switch
     _ => throw new ArgumentException("Choose ttl or tti."),
 };
 int size = int.Parse(args[1], CultureInfo.InvariantCulture);
-string mode = args[2];
+bool shorten = args[2] == "shorten";
+bool prompt = shorten || args[2] == "prompt";
+string mode = prompt ? "edit" : args[2];
 int rounds = int.Parse(args[3], CultureInfo.InvariantCulture);
 if (size < 1 || rounds < 1)
     throw new ArgumentException("Positive sizes required.");
@@ -23,26 +25,31 @@ int keep = mode switch
     "half" => size / 2,
     "last" => size - 1,
     "all" or "edit" => 0,
-    _ => throw new ArgumentException("Choose all, half, last or edit."),
+    _ => throw new ArgumentException("Choose all, half, last, edit, prompt or shorten."),
 };
 bool ShouldRetain(int index) => mode == "half" ? index % 2 == 1 : index < keep;
 var clock = new ProbeClock();
 var keys = new object[size];
 for (int i = 0; i < size; i++)
     keys[i] = new object();
-var longDuration = TimeSpan.FromSeconds(12);
+var longDuration = shorten ? TimeSpan.FromDays(30) : TimeSpan.FromSeconds(12);
 var shortDuration = TimeSpan.FromSeconds(2);
+long ticks = longDuration.Ticks;
 var builder = CacheBuilder.Create<object, object>(size).TimeProvider(clock).RecordStatistics();
 if (access)
     builder.ExpireAfterAccess(longDuration);
 else
     builder.ExpireAfterWrite(longDuration);
+if (prompt)
+    builder.EnableExpirationScheduler();
 using var cache = builder.Build();
 var policy = access ? cache.Policy.ExpireAfterAccess! : cache.Policy.ExpireAfterWrite!;
 Console.Error.WriteLine(
     $"{RuntimeInformation.FrameworkDescription},ServerGC={GCSettings.IsServerGC}"
 );
-Console.WriteLine("round,edits,nsPerEdit,bytesPerEdit,firstNs,remaining,passes,drainNs,evictions");
+Console.WriteLine(
+    "round,edits,nsPerEdit,bytesPerEdit,firstNs,remaining,passes,drainNs,evictions,prepNs,totalNs"
+);
 for (int round = 0; round < rounds; round++)
 {
     if (round == 0 || mode != "edit")
@@ -66,10 +73,21 @@ for (int round = 0; round < rounds; round++)
         TimeSpan elapsed;
         do
         {
-            for (int i = 0; i < 32; i++)
+            if (shorten)
             {
-                policy.SetDuration(shortDuration);
-                policy.SetDuration(longDuration);
+                for (int i = 0; i < 64; i++)
+                {
+                    ticks -= TimeSpan.TicksPerMillisecond;
+                    policy.SetDuration(TimeSpan.FromTicks(ticks));
+                }
+            }
+            else
+            {
+                for (int i = 0; i < 32; i++)
+                {
+                    policy.SetDuration(shortDuration);
+                    policy.SetDuration(longDuration);
+                }
             }
             edits += 64;
             elapsed = Stopwatch.GetElapsedTime(start);
@@ -77,17 +95,18 @@ for (int round = 0; round < rounds; round++)
         bytes = GC.GetAllocatedBytesForCurrentThread() - bytes;
         if (
             cache.EstimatedCount != size
-            || policy.Duration != longDuration
+            || policy.Duration.Ticks != ticks
             || cache.Statistics.ExpiredRemovals != 0
         )
             throw new InvalidOperationException("Edit changed the population.");
         Console.WriteLine(
-            $"{round},{edits},{elapsed.TotalNanoseconds / edits:F3},{(double)bytes / edits:F3},0,{size},0,0,0"
+            $"{round},{edits},{elapsed.TotalNanoseconds / edits:F3},{(double)bytes / edits:F3},0,{size},0,0,0,,"
         );
         continue;
     }
 
     clock.Now += TimeSpan.FromSeconds(4).Ticks;
+    long renewed = Stopwatch.GetTimestamp();
     if (keep != 0)
     {
         for (int i = 0; i < size; i++)
@@ -138,7 +157,7 @@ for (int round = 0; round < rounds; round++)
             throw new InvalidOperationException("Expired or missed the wrong identity.");
     }
     Console.WriteLine(
-        $"{round},1,{Stopwatch.GetElapsedTime(before, set).TotalNanoseconds:F3},{bytesUsed},{Stopwatch.GetElapsedTime(set, first).TotalNanoseconds:F3},{remaining},{passes},{Stopwatch.GetElapsedTime(set, drained).TotalNanoseconds:F3},{expired}"
+        $"{round},1,{Stopwatch.GetElapsedTime(before, set).TotalNanoseconds:F3},{bytesUsed},{Stopwatch.GetElapsedTime(set, first).TotalNanoseconds:F3},{remaining},{passes},{Stopwatch.GetElapsedTime(set, drained).TotalNanoseconds:F3},{expired},{Stopwatch.GetElapsedTime(renewed, before).TotalNanoseconds:F3},{Stopwatch.GetElapsedTime(renewed, drained).TotalNanoseconds:F3}"
     );
     cache.Clear();
 }

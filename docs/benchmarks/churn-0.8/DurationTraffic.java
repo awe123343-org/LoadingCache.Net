@@ -1,5 +1,6 @@
 import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
+import com.github.benmanes.caffeine.cache.Scheduler;
 import java.time.Duration;
 import java.util.Arrays;
 import java.util.Locale;
@@ -14,13 +15,18 @@ public final class DurationTraffic {
 
     public static void main(String[] args) throws InterruptedException {
         System.err.println(Runtime.version());
+        if (args.length != 1 && !(args.length == 2 && args[1].equals("prompt"))) {
+            throw new IllegalArgumentException("Usage: writers [prompt]");
+        }
         int workers = Integer.parseInt(args[0]);
         if (workers < 1 || workers > SIZE / BATCH) throw new IllegalArgumentException();
         var longer = Duration.ofMinutes(2);
         var shorter = Duration.ofMinutes(1);
-        Cache<Object, Object> cache = Caffeine.newBuilder()
+        var builder = Caffeine.newBuilder()
                 .maximumSize(SIZE).recordStats()
-                .expireAfterWrite(longer).expireAfterAccess(longer).build();
+                .expireAfterWrite(longer).expireAfterAccess(longer);
+        if (args.length == 2) builder.scheduler(Scheduler.systemScheduler());
+        Cache<Object, Object> cache = builder.build();
         var write = cache.policy().expireAfterWrite().orElseThrow();
         var access = cache.policy().expireAfterAccess().orElseThrow();
         Object[] keys = new Object[SIZE];

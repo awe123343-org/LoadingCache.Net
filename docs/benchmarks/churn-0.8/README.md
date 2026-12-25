@@ -2,10 +2,14 @@
 
 [Results by workload](server-results.md) · [205 main cases](server-matrix.csv) · [24 shared cases](server-shared.md) · [Diagnostics](server-controls.md) · [Local verification](qualification.md)
 
-**Fixed expiration follow-up** — [0c5c975](fixed-expiration.md)
-reduces a global TTL change through cleanup at 65,536 live entries
-from 6.97 ms to 268 ns on .NET 10. The original matrix below measures
-the earlier build. See the follow-up for the affected cases.
+**[Fixed expiration follow-up](fixed-maintenance.md)** — At 65,536
+live entries on .NET 10, changing TTL and running cleanup fell from
+6.97 ms to 269 ns. Changing TTI and running cleanup fell from 6.92 ms
+to 270 ns. A scheduled, uncontended fresh load now allocates 256 B,
+down from 400 B under Server GC. See the follow-up for the setter
+alone, prompt scheduling, writer interference, read regressions and
+the [affected cases](maintenance-matrix.csv). The original matrix
+below measures the earlier build.
 
 The main target is a service running Server GC. On the ten-core M1 Pro,
 [86e62d4](https://github.com/awe123343-org/LoadingCache.Net/commit/86e62d43d4bf787ff2fa107f723c2d2a2525e4c6)

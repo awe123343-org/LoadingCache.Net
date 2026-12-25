@@ -2,8 +2,9 @@
 
 [Performance results](README.md) · [Frozen inputs](method.md#frozen-inputs)
 
-See [fixed expiration verification](fixed-expiration.md#verification)
-for the later build. These results remain specific to `86e62d4`.
+The results below are specific to `86e62d4`. See the later checks for
+the [first fixed expiry index](fixed-expiration.md#verification) and
+[independent writes with prompt expiry](fixed-maintenance.md#verification).
 
 All results here are local to macOS arm64. The runtime code is
 [86e62d4](https://github.com/awe123343-org/LoadingCache.Net/commit/86e62d43d4bf787ff2fa107f723c2d2a2525e4c6).

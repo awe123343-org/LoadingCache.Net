@@ -1,7 +1,8 @@
 # ADR 0023 — Change fixed expiry without rescheduling entries
 
 Experimental 0.8.0 candidate. Narrows [ADR 0003](0003-timer-wheel.md)
-to variable expiry. [Measurements and controls](../benchmarks/churn-0.8/fixed-expiration.md).
+to variable expiry. [First index](../benchmarks/churn-0.8/fixed-expiration.md) ·
+[Edits, scheduling and contention](../benchmarks/churn-0.8/fixed-maintenance.md).
 
 ## Decision
 

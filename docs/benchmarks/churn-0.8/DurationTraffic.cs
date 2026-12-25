@@ -11,17 +11,21 @@ CultureInfo.CurrentCulture = CultureInfo.InvariantCulture;
 const int size = 65_536;
 const int batch = 64;
 const int edits = 40;
+if (args is not ([_] or [_, "prompt"]))
+    throw new ArgumentException("Usage: writers [prompt]", nameof(args));
 int workers = int.Parse(args[0], CultureInfo.InvariantCulture);
 if (workers < 1 || workers > size / batch)
     throw new ArgumentException("Choose 1 to 1024 writers.", nameof(args));
 var longer = TimeSpan.FromMinutes(2);
 var shorter = TimeSpan.FromMinutes(1);
-using var cache = CacheBuilder
+var builder = CacheBuilder
     .Create<object, object>(size)
     .RecordStatistics()
     .ExpireAfterWrite(longer)
-    .ExpireAfterAccess(longer)
-    .Build();
+    .ExpireAfterAccess(longer);
+if (args.Length == 2)
+    builder.EnableExpirationScheduler();
+using var cache = builder.Build();
 var write = cache.Policy.ExpireAfterWrite!;
 var access = cache.Policy.ExpireAfterAccess!;
 var keys = new object[size];

@@ -44,9 +44,9 @@ preserves a per-key task installed during that handoff.
 
 On Workstation GC, strong atomic entries with fixed deadlines and no
 automatic refresh can return to the existing spare list. A timed reader
-pins the identity before reading or changing a timestamp. A victim may
-keep a timer node only after successfully unlinking it from the wheel.
-A detached due node can still be in an advance result and must retire.
+pins the identity before reading or changing a timestamp. With
+[ADR 0023](0023-fixed-expiration.md), a fixed-expiry victim releases
+its index slot on selection. Only variable expiry uses the wheel.
 Shared loads, weak references and owned values keep permanent identities.
 
 ## Verification
