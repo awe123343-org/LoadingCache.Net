@@ -2,6 +2,9 @@
 
 [Priorities](README.md) · [Protocol](server-method.md) · [205 main cases](server-matrix.csv) · [Process data](server-processes.csv) · [24 shared cases](server-shared.md)
 
+These tables measure `86e62d4`. The [fixed expiration follow-up](fixed-expiration.md)
+reports the subsequent changes to TTL and TTI.
+
 Times are medians of process medians on the M1 Pro. Ratios divide
 candidate time by Caffeine time. Lower is faster. A dagger (†) marks
 overlapping ranges of process medians. These ranges describe the

@@ -15,7 +15,7 @@ Let N be the size bound or the resident-count limit for a weighted cache, W the 
 | Refresh         | One flight per current generation; reserve before scheduling. Configured C/F bound accepted work; full admission skips automatic refresh but can reject explicit refresh.                                       |
 | Notifications   | The inbox and delivery batch each hold up to Q events. At most 2Q events can wait and one callback can be running. Payloads can retain values until delivery or drop.                                           |
 | Policy          | Intrusive resident nodes and a capped sketch sized by entry estimates, not weight bytes or historical keys.                                                                                                     |
-| Expiration      | One array and minimum tree per fixed clock, or a wheel for variable expiry. At most one optional prompt timer per cache.                                                                                       |
+| Expiration      | One array and minimum tree per fixed clock, or a wheel for variable expiry. At most one optional prompt timer per cache.                                                                                        |
 | Statistics      | At most 64 × `CacheCounterKind.Count` long slots; fixed-size snapshot allocation on demand, no historical thread/key registry.                                                                                  |
 | Weak wrappers   | Counted with node/transport metadata; collection alone does not remove wrappers. Cleanup removes exact collected versions.                                                                                      |
 

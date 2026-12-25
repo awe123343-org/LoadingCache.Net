@@ -2,12 +2,17 @@
 
 [Results by workload](server-results.md) · [205 main cases](server-matrix.csv) · [24 shared cases](server-shared.md) · [Diagnostics](server-controls.md) · [Local verification](qualification.md)
 
+**Fixed expiration follow-up** — [815d6c8](fixed-expiration.md)
+reduces a global TTL change through cleanup at 65,536 live entries
+from 6.97 ms to 271 ns on .NET 10. The original matrix below measures
+the earlier build. See the follow-up for the affected cases.
+
 The main target is a service running Server GC. On the ten-core M1 Pro,
 [86e62d4](https://github.com/awe123343-org/LoadingCache.Net/commit/86e62d43d4bf787ff2fa107f723c2d2a2525e4c6)
 cut elapsed time by 25–27% against 0.7.0 for ten writers sharing hot
 keys in a size-bounded cache on both .NET runtimes. Single-writer
-loading, weighted reads during churn and changing expiration settings
-remain expensive. There is no production traffic mix here to support
+loading and weighted reads during churn remain expensive.
+There is no production traffic mix here to support
 an overall speedup.
 
 ## What changed for a service
@@ -129,16 +134,11 @@ exclusions above still apply.
    Measure writer stalls and eviction work per batch there. Reverting
    the number of stripes had no consistent benefit without reads and
    cost 14% with recent reads.
-4. **Separate ordinary expiry from policy updates.** A variable-deadline
-   update costs 2.26× Caffeine time on .NET 10. Changing a global
-   duration has a different scaling problem. At 65,536 live entries
-   the [full rescan](server-controls.md#updating-a-global-duration)
-   blocks writers for part of a 6.9–7.2 ms operation and allocates
-   524,384 bytes. Prioritize that case first for services changing
-   durations at runtime. Investigate publishing the new logical bound
-   immediately and rescheduling physical expiry incrementally. Preserve
-   hard deadlines, prompt cleanup after a shrink and the identity of
-   each mapping.
+4. **Separate variable deadlines from global changes.** A variable-deadline
+   update costs 2.26× Caffeine time on .NET 10 in this matrix. The
+   [fixed expiration change](fixed-expiration.md) eliminates the
+   [global rescan](server-controls.md#updating-a-global-duration).
+   Variable expiry still uses the wheel.
 
 Keep the gains on mixed traffic. With ten writers, a fresh load and
 seven recent reads took 47% of Caffeine time for both TTL and TTI on

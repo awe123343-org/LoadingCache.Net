@@ -87,6 +87,9 @@ logical load chain when investigating those allocations.
 
 ## Updating a global duration
 
+The [follow-up](fixed-expiration.md) repeats this control after replacing
+the full rescan. The table here records the original baseline.
+
 The main runtime-expiry and runtime-access cycles change the policy
 twice for one key. To measure how the change scales, fix capacity at
 65,536, leave the manual clock at zero and populate one, 1,024 or
@@ -105,7 +108,7 @@ The cleanup-only column is the .NET 10 candidate.
 | TTI | 1,024 | 59,236 | 51,951 | 8,288 | 294 | 214 | 59,517 |
 | TTI | 65,536 | 7,583,743 | 7,203,014 | 524,384 | 269 | 202 | 7,480,357 |
 
-The [setter](../../../src/LoadingCache/EngineExpiration.cs) takes
+The [setter at 86e62d4](https://github.com/awe123343-org/LoadingCache.Net/blob/86e62d43d4bf787ff2fa107f723c2d2a2525e4c6/src/LoadingCache/EngineExpiration.cs) takes
 [exclusive ownership](../../../src/LoadingCache/EngineMutations.cs),
 publishes the new deadline bounds and reschedules the full directory.
 The [snapshot](../../../src/LoadingCache/EngineReferences.cs) alone
