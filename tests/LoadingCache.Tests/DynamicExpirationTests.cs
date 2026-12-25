@@ -377,6 +377,54 @@ public sealed class DynamicExpirationTests
     [Test]
     [Arguments(false)]
     [Arguments(true)]
+    public void ExtensionKeepsAnEarlierWakeupAndRechecksTheCurrentLimit(bool access)
+    {
+        var clock = new FakeTimeProvider();
+        int arms = 0;
+        using var engine = Create(
+            clock,
+            new LoadingCacheTestHooks
+            {
+                BeforeExpirationTimerArm = () => Interlocked.Increment(ref arms),
+            },
+            scheduler: true
+        );
+        var limit = Policy(engine, access);
+        engine.Put(1, 1);
+        limit.SetDuration(Second * 2);
+        int installed = arms;
+        clock.Advance(Second);
+        limit.SetDuration(TimeSpan.MaxValue);
+        limit.SetDuration(Second * 4);
+        limit.SetDuration(Second * 3);
+        arms.Should().Be(installed);
+
+        clock.Advance(Second);
+        engine.EstimatedCount.Should().Be(1);
+        engine.Policy.TryGetQuietly(1, out _).Should().BeTrue();
+        clock.Advance(Second);
+        engine.EstimatedCount.Should().Be(0);
+        engine.GetStatistics().ExpiredRemovals.Should().Be(1);
+    }
+
+    [Test]
+    public void AShorterLimitOnTheOtherClockCanAdvanceTheAlarm()
+    {
+        var clock = new FakeTimeProvider();
+        using var engine = Create(clock, scheduler: true);
+        engine.Put(1, 1);
+        engine.Policy.ExpireAfterWrite!.SetDuration(Second * 4);
+        engine.Policy.ExpireAfterWrite.SetDuration(Second * 6);
+        clock.Advance(Second);
+        engine.Policy.ExpireAfterAccess!.SetDuration(Second * 2);
+        clock.Advance(Second);
+        engine.EstimatedCount.Should().Be(0);
+        engine.GetStatistics().ExpiredRemovals.Should().Be(1);
+    }
+
+    [Test]
+    [Arguments(false)]
+    [Arguments(true)]
     public void EarlierAlarmCoversRenewalsAndLaterLoads(bool access)
     {
         var clock = new FakeTimeProvider();

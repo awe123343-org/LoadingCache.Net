@@ -51,9 +51,6 @@ internal sealed partial class CacheEngine<TKey, TValue>
                 lock (_gate)
                     RefreshAlarmBoundsLocked(alarm, refreshBounds);
             }
-            else if (Volatile.Read(ref alarm.Armed)?.Limits == Volatile.Read(ref _durations))
-                return;
-
             RequestFixedTimer(alarm, committingFlight);
             return;
         }
@@ -122,11 +119,14 @@ internal sealed partial class CacheEngine<TKey, TValue>
 
     private sealed class ArmedDeadline(long? write, long? access, Durations limits)
     {
-        internal readonly Durations Limits = limits;
+        // A confirmed alarm can wake early and sample the current limits.
+        // Either clock moving earlier than its submitted limit needs an arm.
+        internal bool Covers(Durations current) =>
+            limits.Write <= current.Write && limits.Access <= current.Access;
 
         internal bool Covers(long written, long accessed) =>
-            (Limits.Write < 0 || (write is { } w && unchecked(written - w) >= 0))
-            && (Limits.Access < 0 || (access is { } a && unchecked(accessed - a) >= 0));
+            (limits.Write < 0 || (write is { } w && unchecked(written - w) >= 0))
+            && (limits.Access < 0 || (access is { } a && unchecked(accessed - a) >= 0));
     }
 
     private void RefreshAlarmBoundsLocked(FixedAlarm alarm, bool force)
@@ -154,10 +154,12 @@ internal sealed partial class CacheEngine<TKey, TValue>
 
     private void RequestFixedTimer(FixedAlarm alarm, bool committingFlight = false)
     {
+        if (Volatile.Read(ref alarm.Armed)?.Covers(Volatile.Read(ref _durations)) == true)
+            return;
         lock (alarm)
         {
             // The previous owner may have armed the timer while we entered.
-            if (alarm.Armed?.Limits == Volatile.Read(ref _durations))
+            if (alarm.Armed?.Covers(Volatile.Read(ref _durations)) == true)
                 return;
             // A flight without coverage must observe its own timer failure.
             // Other writers leave a request in case this submission fails.

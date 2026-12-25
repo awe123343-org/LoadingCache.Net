@@ -129,7 +129,9 @@ exact victim under its stripe before the entry can become a spare.
 With prompt fixed expiry, a striped writer records the mapping in the
 index or journal before checking the alarm. An earlier write or access
 lowers the corresponding alarm bound under its short lock. A later
-publication can reuse a confirmed alarm. Cleanup and clear take the
+publication can reuse a confirmed alarm. Edits can reuse it when both
+new limits are at least as long as the submitted limits. The actual
+timer callback always checks current deadlines. Cleanup and clear take the
 policy gate then the alarm lock. They invalidate that confirmation with
 a full fence before checking journal tails. Either they see the pending
 record and keep the conservative bounds, or its producer sees the

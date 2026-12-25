@@ -101,6 +101,15 @@ If needed it lowers the corresponding bounds before releasing the key.
 This includes late arrivals and refresh rollback. A renewal at the
 current time can leave the old alarm in place.
 
+The same argument covers a duration change. Caffeine's
+[Pacer](https://github.com/ben-manes/caffeine/blob/v3.3.1/caffeine/src/main/java/com/github/benmanes/caffeine/cache/Pacer.java#L51-L107)
+can keep a scheduled task within a tolerance of the new target.
+Here a confirmed submission can be reused only while **both**
+published limits are at least as long as those submitted. For example,
+an alarm for two seconds still covers four seconds followed by three.
+An earlier limit on the other clock invalidates that shortcut. This
+adds no tolerance to lookup freshness or timer precision.
+
 Cleanup and clear invalidate the confirmation under the policy and
 alarm locks, then inspect the journal tails. The full fence here pairs
 with the one publishing each tail. A writer that read the old
