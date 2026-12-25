@@ -1,8 +1,13 @@
 # Benchmark methodology
 
-Start with the [0.8 candidate compared with 0.7.0 and Caffeine](benchmarks/churn-0.8/README.md).
-Its [regression checks](benchmarks/churn-0.8/checks.md) cover runtime,
-collector, cache lifetime, hit rate and retained memory.
+For the [0.8 performance review](benchmarks/churn-0.8/README.md),
+use **Server GC** as the primary target. The
+[paired matrix](benchmarks/churn-0.8/server-results.md) compares
+the candidate and 0.7.0 on .NET 8 and 10 against Caffeine.
+The [protocol](benchmarks/churn-0.8/server-method.md) defines the
+workloads and timing boundaries. Use the
+[Workstation GC results](benchmarks/churn-0.8/workstation.md)
+as a secondary regression check.
 
 For the [0.7 results](benchmarks/foundation-0.7/candidate.md),
 the [measurement protocol](benchmarks/foundation-0.7/method.md) identifies

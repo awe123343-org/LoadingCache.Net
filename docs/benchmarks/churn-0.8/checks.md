@@ -1,6 +1,6 @@
-# 0.8 candidate checks
+# Workstation GC and secondary checks
 
-[Back to the results](README.md) · [Inputs and commands](method.md)
+[Primary Server GC results](README.md) · [Workstation comparisons](workstation.md) · [Inputs and commands](method.md)
 
 ## Paired regression checks
 

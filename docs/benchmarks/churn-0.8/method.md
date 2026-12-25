@@ -1,4 +1,6 @@
-# How to repeat the 0.8 comparison
+# Inputs and Workstation GC controls
+
+See the [Server GC protocol](server-method.md) for the primary matrix.
 
 ## Frozen inputs
 
@@ -19,7 +21,7 @@ binary on disk.
 
 The machine was an Apple M1 Pro with ten logical processors and 16 GiB
 of memory, macOS 27.3 arm64. SDK 11.0.101 built the net8.0 library.
-The public comparison uses .NET 10.0.16 and Zulu OpenJDK 25.0.5.1,
+The Workstation comparison uses .NET 10.0.16 and Zulu OpenJDK 25.0.5.1,
 the JVM's default collector and Caffeine's default executor. A second
 .NET column uses Server GC where shown. The stream driver does not force collection
 within a timed sample. The separate footprint test forces full
