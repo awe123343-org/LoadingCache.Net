@@ -35,6 +35,12 @@ internal sealed class LoadingCacheTestHooks
     // but IsReady has not yet been release-published.
     internal Action? BeforeReadyPublish { get; init; }
 
+    // A bulk fill has released its value and still holds the group flight.
+    internal Action? AfterBulkReady { get; init; }
+
+    // All chains have moved. Readers still start from the old directory.
+    internal Action? BeforeDirectorySwap { get; init; }
+
     // Internal race-test seam. The entry monitor is held immediately
     // before an in-place resident replacement publishes its new value.
     internal Action? BeforeResidentValuePublished { get; init; }
@@ -63,8 +69,7 @@ internal sealed class LoadingCacheTestHooks
     // committed before this callback is invoked.
     internal Action? AfterReadExpiryUpdate { get; init; }
 
-    // Internal race-test seam. The timer gate is held and the current arm
-    // revision has been captured, immediately before ITimer.Change.
+    // The timer gate is held immediately before ITimer.Change.
     internal Action? BeforeExpirationTimerArm { get; init; }
 
     // Internal race-test seam. The engine gate and policy gate are held while

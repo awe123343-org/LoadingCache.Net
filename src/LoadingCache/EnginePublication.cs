@@ -221,27 +221,23 @@ internal sealed partial class CacheEngine<TKey, TValue>
             && ReservationCountLocked == 0
             && count == _entries.ResidentCount;
         var detached = _entries.DetachAll();
-        if (count != 0)
-        {
-            if (aggregateRemovals)
-                RecordCounter(CacheCounterKind.ClearedRemovals, count);
-        }
+        if (count != 0 && aggregateRemovals)
+            RecordCounter(CacheCounterKind.ClearedRemovals, count);
 
-        // An entry-only writer may have validated the old epoch. Finish
-        // the ownership handoff even when a single counter delta suffices.
-        if (!aggregateRemovals || _useConcurrentResidentWrites)
+        // Always break the old hash links. An entry-only writer may have
+        // validated the old epoch and still needs the ownership handoff.
+        foreach (Entry entry in detached)
         {
-            foreach (Entry entry in detached)
+            if (aggregateRemovals && !_useConcurrentResidentWrites)
+                continue;
+            lock (entry.Sync)
             {
-                lock (entry.Sync)
+                _testHooks?.BeforeEntryMutationCommit?.Invoke(entry.Sync);
+                RetireDetachedEntryLocked(entry);
+                if (!aggregateRemovals && entry.IsReady)
                 {
-                    _testHooks?.BeforeEntryMutationCommit?.Invoke(entry.Sync);
-                    RetireDetachedEntryLocked(entry);
-                    if (!aggregateRemovals && entry.IsReady)
-                    {
-                        entry.PolicyDetached = false;
-                        NotifyRemovalLocked(entry, RemovalCause.Cleared, collected: false);
-                    }
+                    entry.PolicyDetached = false;
+                    NotifyRemovalLocked(entry, RemovalCause.Cleared, collected: false);
                 }
             }
         }
@@ -260,7 +256,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
             ClearEntriesLocked();
         }
 
-        RequestExpirationTimer();
+        RequestExpirationTimer(refreshBounds: true);
     }
 
     // The caller owns the key and has resolved the previous identity.
@@ -427,17 +423,17 @@ internal sealed partial class CacheEngine<TKey, TValue>
                 retiredValue = entry.ImmutableStrongValue;
                 if (_requiresReadTime)
                 {
-                    long now = GetPublicationTimestamp();
+                    var sample = SampleExpiration();
                     if (
                         entry.IsEvicted
                         || entry.PublicationRevision == long.MaxValue
-                        || IsExpired(entry, now)
+                        || IsExpired(entry, sample)
                     )
                         return false;
 
-                    // A fixed renewal only advances deadlines. The wheel
-                    // rechecks them under this key at the old due time.
-                    ((TimedEntry)entry).RenewFixed(value, now, _useFixedWriteSnapshots);
+                    // The previous timestamps remain safe lower bounds.
+                    // Maintenance checks the renewed ages under this key.
+                    ((TimedEntry)entry).RenewFixed(value, sample.Now, _useFixedWriteSnapshots);
                 }
                 else
                 {
@@ -638,6 +634,10 @@ internal sealed partial class CacheEngine<TKey, TValue>
         {
             var stripe = ForHash(entry.Hash);
             entry.MarkEvicted();
+            // The policy owner already knows the exact victim. Release
+            // its slot before indexing the admission, even when directory
+            // removal waits for the rest of this stripe's batch.
+            _fixedExpiration?.Remove((TimedEntry)entry);
             if (_batchVictims)
             {
                 entry.Next = stripe.Victims;

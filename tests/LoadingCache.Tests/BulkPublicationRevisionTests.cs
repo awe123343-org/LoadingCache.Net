@@ -8,6 +8,47 @@ public sealed class BulkPublicationRevisionTests
     private static readonly TimeSpan Watchdog = TimeSpan.FromSeconds(10);
 
     [Test]
+    public async Task TaskMaterializedDuringBulkHandoffBelongsOnlyToItsKey()
+    {
+        CacheEngine<int, string> engine = null!;
+        var observed = new List<Task<string>>();
+        engine = new CacheEngine<int, string>(
+            new CacheEngineOptions<int, string>
+            {
+                SupportsBulkLoading = true,
+                MaximumSize = 8,
+                MaximumBulkKeys = 2,
+                TestHooks = new LoadingCacheTestHooks
+                {
+                    AfterBulkReady = () =>
+                    {
+                        engine.TryGetTask(observed.Count + 1, out var task).Should().BeTrue();
+                        observed.Add(task!);
+                    },
+                },
+            }
+        );
+        await using var cache = new AsyncLoadingCache<int, string>(
+            engine,
+            static (_, _) => throw new InvalidOperationException("Unexpected single load."),
+            bulkLoader: static (_, _) =>
+                Task.FromResult<IReadOnlyDictionary<int, string>>(
+                    new Dictionary<int, string> { [1] = "one", [2] = "two" }
+                )
+        );
+        await cache.GetAllAsync([1, 2]);
+        observed.Should().HaveCount(2);
+        (await observed[0]).Should().Be("one");
+        (await observed[1]).Should().Be("two");
+        for (int i = 0; i < observed.Count; i++)
+        {
+            cache.TryGetTask(i + 1, out var published).Should().BeTrue();
+            published.Should().BeSameAs(observed[i]);
+        }
+        engine.AssertInvariants();
+    }
+
+    [Test]
     [Arguments(false)]
     [Arguments(true)]
     public async Task LateBulkPublicationFailureCannotRemoveANewerRefresh(bool recordStatistics)

@@ -74,6 +74,14 @@ public sealed class ProtectedReadWindowTests
             case "journal":
                 lock (gate)
                     policy.BeginChanges();
+                policy.OnAccess(first, PolicyEntry.MaxGeneration);
+                policy.PendingRecentHits.Should().Be(15);
+                policy
+                    .Snapshot(hottest: true, 1)
+                    .Should()
+                    .ContainSingle()
+                    .Which.Should()
+                    .BeSameAs(first);
                 break;
             case "snapshot":
                 policy
@@ -99,8 +107,11 @@ public sealed class ProtectedReadWindowTests
         lock (gate)
             policy.BeginChanges(inline: true);
         long enqueued = policy.GetReadBufferStatistics().Enqueued;
-        for (int i = 0; i < 16; ++i)
+        for (int i = 0; i < 63; ++i)
             policy.OnAccess(old);
+        policy.PendingRecentHits.Should().Be(63);
+        policy.GetReadBufferStatistics().Enqueued.Should().Be(enqueued);
+        policy.OnAccess(old);
         policy.GetReadBufferStatistics().Enqueued.Should().Be(enqueued + 1);
         lock (gate)
             policy.BeginChanges(inline: true);
@@ -124,6 +135,98 @@ public sealed class ProtectedReadWindowTests
             .ContainSingle()
             .Which.Should()
             .BeSameAs(replacement[1]);
+        policy.AssertInvariants();
+    }
+
+    [Test]
+    public void AWorkerKeepsNewObservationsUntilExplicitCleanupOrAReadOnlyPass()
+    {
+        var gate = new object();
+        using var policy = Create(gate);
+        var hot = Fill(policy, gate)[0];
+
+        policy.OnAccess(hot);
+        lock (gate)
+        {
+            policy.BeginChanges();
+            policy.Reconcile(new PolicyEntry(), retired: false);
+            policy.FinishChanges();
+            policy.CleanUp(replayedWrites: true);
+        }
+
+        policy.OnAccess(hot);
+        policy.PendingRecentHits.Should().Be(1);
+        policy.CleanUp();
+        policy.PendingRecentHits.Should().Be(0);
+
+        policy.OnAccess(hot);
+        lock (gate)
+            policy.BeginChanges();
+        policy.OnAccess(hot);
+        policy.PendingRecentHits.Should().Be(1);
+        policy.RequestReadDrain(explicitCleanup: true);
+        policy.CleanUp(replayedWrites: true);
+        policy.PendingRecentHits.Should().Be(0);
+        policy.AssertInvariants();
+    }
+
+    [Test]
+    public void JournalAdmissionsRenewActiveCountsAndReleaseQuietMappings()
+    {
+        var gate = new object();
+        using var policy = Create(gate);
+        var hot = Fill(policy, gate)[0];
+        policy.OnAccess(hot);
+        lock (gate)
+        {
+            policy.BeginChanges();
+            long enqueued = policy.GetReadBufferStatistics().Enqueued;
+            for (int batch = 0; batch < 3; ++batch)
+            {
+                for (int hit = 0; hit < 28; ++hit)
+                    policy.OnAccess(hot);
+                policy.PendingRecentHits.Should().Be(28);
+                policy.GetReadBufferStatistics().Enqueued.Should().Be(enqueued);
+                policy.BeginChanges();
+                for (int i = 0; i < 4; ++i)
+                    policy.Reconcile(new PolicyEntry(), retired: false);
+                policy.FinishChanges();
+                policy.PendingRecentHits.Should().Be(0);
+            }
+
+            for (int i = 0; i < 4; ++i)
+                policy.Reconcile(new PolicyEntry(), retired: false);
+            policy.OnAccess(hot);
+            policy.GetReadBufferStatistics().Enqueued.Should().Be(enqueued + 1);
+        }
+        policy.CleanUp();
+        policy.AssertInvariants();
+    }
+
+    [Test]
+    public void LastProtectedCountCannotWrapIntoARecencyStamp()
+    {
+        var gate = new object();
+        using var policy = Create(gate);
+        var entries = Fill(policy, gate);
+        lock (gate)
+        {
+            for (int i = 0; i < PolicyEntry.ProtectedCapacity; i++)
+            {
+                policy.OnAccess(entries[i]);
+                policy.BeginChanges();
+            }
+        }
+        var last = entries[PolicyEntry.ProtectedCapacity - 1];
+        for (int i = 0; i < 63; i++)
+            policy.OnAccess(last);
+        last.Observed.Should().Be(int.MinValue);
+        var before = policy.GetReadBufferStatistics().Enqueued;
+        policy.OnAccess(last);
+        policy.GetReadBufferStatistics().Enqueued.Should().Be(before + 1);
+        policy.RequestReadDrain(explicitCleanup: true);
+        policy.CleanUp();
+        policy.PendingRecentHits.Should().Be(0);
         policy.AssertInvariants();
     }
 

@@ -1,6 +1,6 @@
 # ADR-0003: Hierarchical TimerWheel
 
-Accepted, 12 September 2026. The wheel provides physical cleanup; authoritative lookup freshness never depends on its progress.
+Accepted, 12 September 2026. [ADR 0023](0023-fixed-expiration.md) limits this design to variable expiry in 0.8.0. The wheel provides physical cleanup; authoritative lookup freshness never depends on its progress.
 
 Use Caffeine v3.2.4 (`836b65c0a83e5d1641ded9c6de578654bc04b2e9`) and selected master fixes (`d885a95eee51fdfe13f450fd9cba80f58f7e0def`) as the TimerWheel/source-test basis. BitFaster 2.6.1 is a conceptual cross-check, not copied implementation. Attribution is recorded in the [upstream map](../upstream-map.md).
 

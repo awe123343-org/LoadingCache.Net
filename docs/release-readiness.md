@@ -1,47 +1,46 @@
 # Release readiness
 
-**0.7.0 is experimental.** The public API matches 0.6.0 and may change
+**0.8.0 is experimental.** The public API matches 0.7.0 and may change
 before 1.0. The release has no support SLA.
 
-## 0.7.0 coverage
+## Upgrading from 0.7.0
 
-The [local qualification](benchmarks/foundation-0.7/qualification.md)
-identifies the tested binaries on macOS arm64. For the exact commit
-that ships, check [Correctness](https://github.com/awe123343-org/LoadingCache.Net/actions/workflows/ci.yml)
-and the [NuGet release](https://github.com/awe123343-org/LoadingCache.Net/actions/workflows/publish-nuget.yml).
-The release workflow validates the merged source and runs consumers
-against the packages before uploading them.
+Changing a fixed TTL or TTI now takes constant work per publication
+attempt. A shorter limit hides expired entries immediately under
+precise checks. A longer limit can keep a retained entry alive until
+removal commits. Physical cleanup still takes work proportional to the
+entries it examines. See [expiry semantics](semantics.md#expiration-and-refresh)
+and the [changelog](../CHANGELOG.md).
 
-| Check               | Local evidence                                                                                                                                                                                   |
-| ------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| API and correctness | Unchanged reference baselines. All 3,729 core, DI and stress results passed across .NET 8, 10 and 11.                                                                                            |
-| Loading admission   | 12 runs passed on .NET 8 and 10. Worst normal p99 was 36.86 ms against 250 ms.                                                                                                                   |
-| Stability           | All twelve 30-minute soaks passed. Eight hours on .NET 10 completed 45.8 billion operations. Retained memory grew by 12,711 B/hour against a 1 MiB/hour limit.                                   |
-| Packaging           | Six package consumers passed. Eight trim and Native AOT runs passed on macOS arm64. Both .NET 8 native jobs emitted a linker warning about `-ld_classic`. Other AOT platforms remain unverified. |
+## 0.8.0 coverage
+
+The [local checks](benchmarks/churn-0.8/release.md) identify the tested
+sources and binaries on macOS arm64. For the merged source, see
+[Correctness](https://github.com/awe123343-org/LoadingCache.Net/actions/workflows/ci.yml)
+and [NuGet release](https://github.com/awe123343-org/LoadingCache.Net/actions/workflows/publish-nuget.yml).
+The release workflow builds and tests the packages before uploading them.
+
+| Check               | Local evidence                                                                                                                                                      |
+| ------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| API and correctness | Unchanged baselines. All 3,951 core, DI and stress results passed on .NET 8, 10 and 11. The .NET 10 Workstation repeat passed 1,306 core and stress tests.          |
+| Loading admission   | All 12 runs passed. Worst normal p99 was 41.28 ms against 250 ms.                                                                                                   |
+| Stability           | All twelve 30-minute cases passed. The eight-hour .NET 10 run completed 44.5 billion operations. Retained memory grew by 12,510 B/hour against 1 MiB/hour.          |
+| Packaging           | Six package consumers and eight trim and Native AOT checks passed. The .NET 8 native builds warned about `-ld_classic`. AOT outside macOS arm64 remains unverified. |
 
 ## Performance limits
 
-- [Churn and expiry](benchmarks/foundation-0.7/candidate.md) improved on
-  .NET 10. Single-writer fresh loads and shared-key traffic still trail
-  Caffeine on this host. The application selects the GC.
-- [Paired tests](benchmarks/foundation-0.7/self.md) found slower resident
-  reads, mixed mutations below capacity and .NET 8 size churn. No increase
-  over 10% repeated. Two .NET 8 CPU results remain **inconclusive**.
-- The [resident HTTP study](benchmarks/foundation-0.7/service.md) completed
-  3.6 million requests. Even identical uncached controls exceeded the 5%
-  p99 precision threshold. The budget remains **inconclusive**.
+- [Server GC results](benchmarks/churn-0.8/README.md) and
+  [expiry measurements](benchmarks/churn-0.8/fixed-maintenance.md)
+  show gains under concurrent writes. Single-writer loads still trail
+  Caffeine. Some concurrent reads with TTI enabled regressed.
+- The [paired profiles](benchmarks/churn-0.8/release.md#server-gc-regression-profiles)
+  showed no repeated cost increase above 10% across all three rounds.
+  Size churn CPU remains inconclusive.
+- The [resident HTTP budget](benchmarks/churn-0.8/release.md#resident-http-service)
+  remains **inconclusive**. Identical controls varied by more than 5%.
+  The client rejected 113 arrivals in one .NET 10 TTI run.
 
 The [performance requirements](v1-performance-gates.md) and
-[acceptance matrix](acceptance-matrix.md) still apply to 1.0. Verify
-runtime, architecture and platform coverage on the proposed release.
-
-## Upgrading from 0.6.0
-
-In 0.6.0 an asynchronous removal in transit could be absent from
-`NotificationStatistics` even after producers stopped. Version 0.7.0
-accounts for the entire batch during transfer. The [reproduction](benchmarks/foundation-0.7/notifications.md#a-reproducible-empty-snapshot)
-uses the published 0.6.0 DLL. The fix passed 11,904 post-drain checks.
-A bounded removal queue can still drop events under pressure.
-
-See the [0.6.0 release ledger](https://github.com/awe123343-org/LoadingCache.Net/blob/v0.6.0/docs/release-readiness.md)
-for earlier qualification results, failed runs and their original limits.
+[acceptance matrix](acceptance-matrix.md) still apply to 1.0. See the
+[0.7.0 release ledger](https://github.com/awe123343-org/LoadingCache.Net/blob/v0.7.0/docs/release-readiness.md)
+for the previous version.

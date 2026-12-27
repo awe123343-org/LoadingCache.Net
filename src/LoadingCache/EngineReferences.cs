@@ -7,31 +7,20 @@ internal sealed partial class CacheEngine<TKey, TValue>
     where TKey : notnull
     where TValue : notnull
 {
-    // Adjacent hashes stay together. Every bucket belongs to exactly
-    // one writer stripe at every capacity. A new directory or growth
-    // publishes one fresh array while all writers are excluded.
-    // A slot is null, a resident/placeholder Entry, or a collision chain
-    // ending in an Entry. An entry never retains neighbours in its hash bin.
+    // A bucket and its entire chain belong to one stripe at every size.
+    // Readers borrow links without retaining or locking the entries.
     private sealed class EntryStore
     {
         private const int InitialCapacity = 17;
         private readonly IEqualityComparer<TKey>? _comparer;
-        private object?[] _buckets;
+        private Entry?[] _buckets;
+        private Entry?[]? _growing;
         private readonly KeyStripe[] _writers;
 
         // Weak entries store their identity hash in the same directory.
         // Dead keys are removed by entry identity, never by a new key probe.
         private readonly bool _weakKeys;
         private readonly bool _reusable;
-
-        private sealed class Collision(Entry entry, object next)
-        {
-            internal readonly Entry Head = entry;
-
-            // Always a live suffix. The nullable ref matches a bucket slot
-            // so the writer can splice either location through a single ref.
-            internal object? Next = next;
-        }
 
         internal EntryStore(
             bool weakKeys,
@@ -43,13 +32,13 @@ internal sealed partial class CacheEngine<TKey, TValue>
             _weakKeys = weakKeys;
             _reusable = reusable;
             _writers = stripes;
-            _buckets = new object?[InitialSize];
+            _buckets = new Entry?[InitialSize];
             SetBudgets();
             if (!ReferenceEquals(comparer, EqualityComparer<TKey>.Default))
                 _comparer = comparer;
         }
 
-        private int InitialSize => _writers.Length == 1 ? InitialCapacity : StripeCount;
+        private int InitialSize => _writers.Length == 1 ? InitialCapacity : _writers.Length;
 
         private KeyStripe Writer(uint hash) => _writers[StripeIndex(hash, _writers.Length)];
 
@@ -64,11 +53,11 @@ internal sealed partial class CacheEngine<TKey, TValue>
             }
         }
 
-        internal void CheckCapacity()
+        internal void CheckCapacity(Action? beforeSwap = null)
         {
             int count = Count;
             if (count > _buckets.Length - (_buckets.Length >> 2))
-                Grow(count);
+                Grow(count, beforeSwap);
             else
                 SetBudgets();
         }
@@ -85,18 +74,19 @@ internal sealed partial class CacheEngine<TKey, TValue>
 
         internal IEnumerable<Entry> Entries => Enumerate(Volatile.Read(ref _buckets));
 
-        private static IEnumerable<Entry> Enumerate(object?[] table)
+        private static IEnumerable<Entry> Enumerate(Entry?[] table, bool detach = false)
         {
-            for (int i = 0; i < table.Length; ++i)
+            foreach (Entry? head in table)
             {
-                object? slot = Volatile.Read(ref table[i]);
-                while (slot is Collision link)
+                var entry = head;
+                while (entry is not null)
                 {
-                    yield return link.Head;
-                    slot = Volatile.Read(ref link.Next);
+                    var next = entry.HashNext;
+                    if (detach)
+                        Volatile.Write(ref entry.HashNext, null);
+                    yield return entry;
+                    entry = next;
                 }
-                if (slot is Entry last)
-                    yield return last;
             }
         }
 
@@ -118,9 +108,26 @@ internal sealed partial class CacheEngine<TKey, TValue>
         {
             get
             {
+                var writers = _writers;
                 int count = 0;
-                foreach (var stripe in _writers)
-                    count += Volatile.Read(ref stripe.Ready);
+                if (writers.Length <= MinimumStripeCount)
+                {
+                    foreach (var stripe in writers)
+                        count += Volatile.Read(ref stripe.Ready);
+                    return count;
+                }
+
+                // A count publishes no entry data. Bound the whole sample
+                // with fences so the independent atomic int reads inside
+                // it can overlap. Wide tables have a power of two owners.
+                Interlocked.MemoryBarrier();
+                for (int i = 0; i < writers.Length; i += 4)
+                    count +=
+                        writers[i].Ready
+                        + writers[i + 1].Ready
+                        + writers[i + 2].Ready
+                        + writers[i + 3].Ready;
+                Interlocked.MemoryBarrier();
                 return count;
             }
         }
@@ -149,10 +156,8 @@ internal sealed partial class CacheEngine<TKey, TValue>
             return snapshot;
         }
 
-        internal long CountMaterialized(bool weakValues)
+        internal long CountMaterialized()
         {
-            if (!_weakKeys && !weakValues)
-                return ResidentCount;
             long count = 0;
             foreach (Entry entry in Entries)
                 if (IsMaterialized(entry))
@@ -166,9 +171,9 @@ internal sealed partial class CacheEngine<TKey, TValue>
             && entry.TryGetKey(out _)
             && !entry.IsValueCollected;
 
-        internal void PublishReady(Entry entry)
+        internal void PublishReady(Entry entry, Action? afterReady = null)
         {
-            entry.PublishReady();
+            entry.PublishReady(afterReady);
             var writer = Writer(entry.Hash);
             Volatile.Write(ref writer.Ready, writer.Ready + 1);
         }
@@ -192,7 +197,6 @@ internal sealed partial class CacheEngine<TKey, TValue>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private static int Index(uint hash, int length) => (int)(Spread(hash) % (uint)length);
 
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private bool Matches(Entry entry, TKey key, uint hash, out int generation)
         {
             while (true)
@@ -246,41 +250,79 @@ internal sealed partial class CacheEngine<TKey, TValue>
             out int generation
         )
         {
-            object?[] table = Volatile.Read(ref _buckets);
-            object? slot = Volatile.Read(ref table[Index(hash, table.Length)]);
+            var table = Volatile.Read(ref _buckets);
+            var first = Volatile.Read(ref table[Index(hash, table.Length)]);
             generation = 0;
-            if (slot is null)
+            if (first is null)
             {
                 entry = null;
                 return false;
             }
-            if (slot is Entry last)
-                entry = Matches(last, key, hash, out generation) ? last : null;
-            else
-                entry = FindCollision(slot, key, hash, out generation);
+            if (Matches(first, key, hash, out generation))
+            {
+                entry = first;
+                return true;
+            }
+            entry = FindInChain(first, generation, key, hash, out generation);
             return entry is not null;
         }
 
-        private Entry? FindCollision(object slot, TKey key, uint hash, out int generation)
+        // Sample the stripe only for collision walks. A detached entry can
+        // lose its suffix or even be recycled while Equals is running.
+        // Re-read the head after the stamp and retry a miss if that happened.
+        private Entry? FindInChain(Entry first, int seen, TKey key, uint hash, out int generation)
         {
-            while (slot is Collision link)
+            var writer = Writer(hash);
+            while (true)
             {
-                if (Matches(link.Head, key, hash, out generation))
-                    return link.Head;
-                slot = Volatile.Read(ref link.Next)!;
+                long stamp = Volatile.Read(ref writer.Unlinks);
+                var table = Volatile.Read(ref _buckets);
+                var found = Search(table, first, seen, key, hash, out generation);
+                if (found is null && Volatile.Read(ref _growing) is { } next)
+                    found = Search(next, first, seen, key, hash, out generation);
+                if (
+                    found is not null
+                    || (
+                        ReferenceEquals(table, Volatile.Read(ref _buckets))
+                        && stamp == Volatile.Read(ref writer.Unlinks)
+                    )
+                )
+                    return found;
             }
-            var last = (Entry)slot;
-            return Matches(last, key, hash, out generation) ? last : null;
+        }
+
+        private Entry? Search(
+            Entry?[] table,
+            Entry first,
+            int seen,
+            TKey key,
+            uint hash,
+            out int generation
+        )
+        {
+            var entry = Volatile.Read(ref table[Index(hash, table.Length)]);
+            while (entry is not null)
+            {
+                if (
+                    (!ReferenceEquals(entry, first) || (seen != 0 && entry.Generation != seen))
+                    && Matches(entry, key, hash, out generation)
+                )
+                    return entry;
+                entry = Volatile.Read(ref entry.HashNext);
+            }
+            generation = 0;
+            return null;
         }
 
         // The caller has excluded any earlier mapping for this key.
         // Bulk installation computes every user hash before the first insert.
         internal void Insert(Entry entry)
         {
-            object?[] table = _buckets;
+            Entry?[] table = _buckets;
             var owner = Writer(entry.Hash);
-            ref object? slot = ref table[Index(entry.Hash, table.Length)];
-            Volatile.Write(ref slot, slot is null ? entry : new Collision(entry, slot));
+            ref Entry? slot = ref table[Index(entry.Hash, table.Length)];
+            Volatile.Write(ref entry.HashNext, slot);
+            Volatile.Write(ref slot, entry);
             // A paused reader may still have this object via an old
             // directory. Open the next generation only after insertion.
             int generation = entry.Generation;
@@ -300,7 +342,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
             Grow((long)Count + count);
         }
 
-        private object?[] Grow(long requested)
+        private void Grow(long requested, Action? beforeSwap = null)
         {
             // The largest usable count is capacity - floor(capacity / 4).
             int size = HashTableSizes.AtLeast((requested - 1) * 4 / 3 + 1);
@@ -309,27 +351,53 @@ internal sealed partial class CacheEngine<TKey, TValue>
                 // Keep a prime number of buckets per writer so that
                 // regular strides still distribute inside each stripe.
                 long perStripe = HashTableSizes.AtLeast(
-                    (requested - 1) * 4 / (3 * StripeCount) + 1
+                    (requested - 1) * 4 / (3 * _writers.Length) + 1
                 );
-                size = (int)Math.Min(Array.MaxLength & -StripeCount, perStripe * StripeCount);
+                size = (int)
+                    Math.Min(Array.MaxLength & -_writers.Length, perStripe * _writers.Length);
             }
             if (size <= _buckets.Length)
             {
                 foreach (var writer in _writers)
                     writer.Budget = int.MaxValue;
-                return _buckets;
+                return;
             }
-            var next = new object?[size];
-            // Old readers own the old links until they finish. Build a
-            // separate directory, then publish it in one release operation.
-            foreach (Entry entry in Entries)
+
+            var next = new Entry?[size];
+            // One stripe bounds every bin. Allocate before exposing any
+            // partial transfer so a failed allocation leaves the old table intact.
+            int capacity = 0;
+            foreach (var writer in _writers)
+                capacity = Math.Max(capacity, writer.Count);
+            var bin = new Entry[capacity];
+
+            // Transfer each bin tail first. When an old link changes, its
+            // entire former suffix is already reachable from the new table.
+            // Readers can finish in either table even if the grower pauses.
+            Volatile.Write(ref _growing, next);
+            foreach (var first in _buckets)
             {
-                ref object? slot = ref next[Index(entry.Hash, next.Length)];
-                slot = slot is null ? entry : new Collision(entry, slot);
+                int depth = 0;
+                for (var current = first; current is not null; current = current.HashNext)
+                    bin[depth++] = current;
+                while (depth != 0)
+                {
+                    var entry = bin[--depth];
+                    ref var head = ref next[Index(entry.Hash, size)];
+                    Volatile.Write(ref entry.HashNext, head);
+                    Volatile.Write(ref head, entry);
+                }
             }
-            Volatile.Write(ref _buckets, next);
-            SetBudgets();
-            return next;
+            try
+            {
+                beforeSwap?.Invoke();
+            }
+            finally
+            {
+                Volatile.Write(ref _buckets, next);
+                Volatile.Write(ref _growing, null);
+                SetBudgets();
+            }
         }
 
         internal bool TryExchangeExact(Entry entry, Entry? replacement)
@@ -346,52 +414,46 @@ internal sealed partial class CacheEngine<TKey, TValue>
             return true;
         }
 
-        // Commit a replacement at its original position in one release
-        // store. Unlinking and then prepending would skip both versions for
-        // a reader that already passed the head. Old links retain a complete
-        // suffix for readers traversing an earlier version of this bin.
+        // Publish the replacement in place before invalidating the old
+        // link. A retained token must not keep other mappings alive.
         private bool Splice(Entry entry, Entry? replacement)
         {
-            ref object? slot = ref _buckets[Index(entry.Hash, _buckets.Length)];
-            if (ReferenceEquals(slot, entry))
+            ref var slot = ref _buckets[Index(entry.Hash, _buckets.Length)];
+            while (slot is { } current)
             {
-                Volatile.Write<object?>(ref slot, replacement);
-                return true;
-            }
-            while (slot is Collision link)
-            {
-                if (ReferenceEquals(link.Head, entry))
+                if (ReferenceEquals(current, entry))
                 {
-                    Volatile.Write(
-                        ref slot,
-                        replacement is null ? link.Next : new Collision(replacement, link.Next!)
-                    );
+                    if (replacement is not null)
+                        replacement.HashNext = current.HashNext;
+                    Volatile.Write(ref slot, replacement ?? current.HashNext);
+                    var writer = Writer(entry.Hash);
+                    Volatile.Write(ref writer.Unlinks, unchecked(writer.Unlinks + 1));
+                    Volatile.Write(ref current.HashNext, null);
                     return true;
                 }
-                if (ReferenceEquals(link.Next, entry))
-                {
-                    if (replacement is null)
-                        Volatile.Write(ref slot, link.Head);
-                    else
-                        Volatile.Write(ref link.Next, replacement);
-                    return true;
-                }
-                slot = ref link.Next;
+                slot = ref current.HashNext;
             }
             return false;
         }
 
+        // The caller owns the key or policy, either of which excludes growth.
         internal bool IsCurrent(Entry entry)
         {
-            object?[] table = Volatile.Read(ref _buckets);
-            object? slot = Volatile.Read(ref table[Index(entry.Hash, table.Length)]);
-            while (slot is Collision link)
+            var writer = Writer(entry.Hash);
+            ref var head = ref _buckets[Index(entry.Hash, _buckets.Length)];
+            long stamp;
+            do
             {
-                if (ReferenceEquals(link.Head, entry))
-                    return true;
-                slot = Volatile.Read(ref link.Next);
-            }
-            return ReferenceEquals(slot, entry);
+                stamp = Volatile.Read(ref writer.Unlinks);
+                var current = Volatile.Read(ref head);
+                while (current is not null)
+                {
+                    if (ReferenceEquals(current, entry))
+                        return true;
+                    current = Volatile.Read(ref current.HashNext);
+                }
+            } while (stamp != Volatile.Read(ref writer.Unlinks));
+            return false;
         }
 
         // Capture the old buckets now, before returning the lazy traversal.
@@ -399,18 +461,18 @@ internal sealed partial class CacheEngine<TKey, TValue>
         // and retirement can traverse the detached table without any splices.
         internal IEnumerable<Entry> DetachAll()
         {
-            object?[] previous = _buckets;
+            Entry?[] previous = _buckets;
             if (Count == 0 && previous.Length == InitialSize)
                 return [];
 
-            Volatile.Write(ref _buckets, new object?[InitialSize]);
+            Volatile.Write(ref _buckets, new Entry?[InitialSize]);
             foreach (var stripe in _writers)
             {
                 stripe.Count = 0;
                 Volatile.Write(ref stripe.Ready, 0);
             }
             SetBudgets();
-            return Enumerate(previous);
+            return Enumerate(previous, detach: true);
         }
     }
 

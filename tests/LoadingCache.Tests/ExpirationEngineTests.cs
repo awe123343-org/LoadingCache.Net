@@ -313,9 +313,8 @@ public sealed class ExpirationEngineTests
             cache.TryGet(key, out _).Should().BeTrue();
         }
 
-        // Every node is due at its original deadline, but each entry has a
-        // later access deadline.  The bounded wheel pass must reschedule each
-        // exact node without recursively advancing itself.
+        // The original access bounds are due. Repair the touched entries
+        // in bounded passes without recursively advancing expiration.
         clock.Advance(TimeSpan.FromMilliseconds(500));
         cache.CleanUp();
         cache.CleanUp();
@@ -413,9 +412,7 @@ public sealed class ExpirationEngineTests
                 .BeTrue();
             releaseArm.Set();
             await Task.WhenAll(staleArm, shorterArm).WaitAsync(Watchdog, CancellationToken.None);
-            // The wheel arms at the beginning of the containing bucket (currently
-            // 960 ms for a one-second deadline); it must not restore the stale
-            // ten-second delay computed by the paused request.
+            // A paused submission must not restore its ten-second delay.
             timeProvider.LastDueTime.Should().BeLessThan(TimeSpan.FromSeconds(2));
         }
         finally

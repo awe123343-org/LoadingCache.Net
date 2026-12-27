@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.8.0 — experimental
+
+The public API and minimum .NET 8 requirement are unchanged.
+
+- Change a fixed TTL or TTI without walking the cache or locking key
+  stripes. The new limit applies to recorded timestamps immediately.
+  Extending a limit can keep a retained entry alive until removal
+  commits. Physical cleanup still proceeds in bounded passes.
+- Keep independent writers on separate stripes with prompt fixed
+  expiration. Reuse an earlier alarm when it covers both clocks.
+  A failed timer submission can only roll back its own publication.
+- Defer allocating a shared flight for eligible synchronous loads
+  until another caller joins. Recursive load protection still applies.
+- Reduce allocation during eviction and retain more observations of hot
+  keys during concurrent writes. Admission decisions can change.
+
+See the [Server GC results](docs/benchmarks/churn-0.8/README.md) and
+[expiration measurements](docs/benchmarks/churn-0.8/fixed-maintenance.md)
+for the measured gains and regressions. Some concurrent hits with TTI
+cost more. Single-writer loads still trail Caffeine on the test host.
+
 ## 0.7.0 — experimental
 
 The public API is unchanged.
