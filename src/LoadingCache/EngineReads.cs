@@ -24,8 +24,12 @@ internal sealed partial class CacheEngine<TKey, TValue>
         refreshEligible = false;
         while (_entries.TryPeek(key, hash, out var entry, out int generation))
         {
-            // Only atomic mappings can have a reusable identity.
             if (!_useAtomicResidentReads)
+            {
+                // A deadline check can touch the entry or schedule its
+                // removal. Keep the identity before reading any time state.
+                if (!entry.TryKeepIdentity(generation))
+                    continue;
                 return TryReadTimedOrLocked(
                     entry,
                     key,
@@ -33,6 +37,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
                     out readyEntry,
                     out refreshEligible
                 );
+            }
 
             bool ready = Volatile.Read(ref entry.IsReady);
             value = ready ? entry.ReadStrongValueAtomic() : default!;
@@ -90,8 +95,9 @@ internal sealed partial class CacheEngine<TKey, TValue>
         FixedWritePublication? publication = _useFixedWriteSnapshots
             ? Volatile.Read(ref timed.PublishedWrite)
             : null;
-        long writeBound = Volatile.Read(ref _writeFreshBound);
-        long accessBound = Volatile.Read(ref _expireAfterAccessFreshBound);
+        Durations durations = Volatile.Read(ref _durations);
+        long writeBound = durations.WriteBound;
+        long accessBound = durations.AccessBound;
         TValue snapshotValue;
         long writeTimestamp;
         if (!_useFixedWriteSnapshots && !Entry.SupportsAtomicStrongValue)
@@ -127,6 +133,9 @@ internal sealed partial class CacheEngine<TKey, TValue>
                 accessBound >= 0
                 && (
                     publication is { Updating: true }
+                    // A delayed sample must not touch under an old TTI
+                    // once a shorter duration has already taken effect.
+                    || durations != Volatile.Read(ref _durations)
                     || unchecked(now - accessTimestamp) >= accessBound
                 )
             )
@@ -141,7 +150,8 @@ internal sealed partial class CacheEngine<TKey, TValue>
                 !_hasAutomaticRefresh
                 && publication is not { Updating: true }
                 && _coarseExpirationClock is null
-                && IsFixedExpired(in writeTimestamp, in timed.AccessTimestamp, now)
+                && durations == Volatile.Read(ref _durations)
+                && IsFixedExpired(in writeTimestamp, in timed.AccessTimestamp, now, durations)
                 && IsCurrentFixedWrite(timed, publication, revision)
                 && (!_useFixedWriteSnapshots || entry.ReadPendingFlight() is null)
             )
@@ -195,7 +205,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
     ) =>
         _useFixedWriteSnapshots
             ? ReferenceEquals(publication, Volatile.Read(ref entry.PublishedWrite))
-                && !Volatile.Read(ref entry.Retired)
+                && Volatile.Read(ref entry.DeadlineVersion) > 0
             : revision > 0 && revision == Volatile.Read(ref entry.DeadlineVersion);
 
     private bool TryReadReadyLocked(
@@ -242,8 +252,11 @@ internal sealed partial class CacheEngine<TKey, TValue>
                 // Sample the monotonic clock while holding the entry snapshot lock.
                 // This keeps access/write timestamps and the freshness decision from
                 // observing a torn value during replacement.
-                long now = _requiresReadTime ? _timeProvider.GetTimestamp() : 0;
-                if (!Volatile.Read(ref entry.IsReady) || IsExpired(entry, now))
+                var sample = _requiresReadTime
+                    ? SampleExpiration()
+                    : new ExpirationSample(0, Durations.Disabled);
+                long now = sample.Now;
+                if (!Volatile.Read(ref entry.IsReady) || IsExpired(entry, sample))
                 {
                     value = default!;
                     observedPublicationRevision = entry.PublicationRevision;
@@ -253,7 +266,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
                 }
                 else
                 {
-                    if (Volatile.Read(ref _expireAfterAccessTicks) >= 0)
+                    if (_fixedExpiration is { TracksAccess: true })
                     {
                         TouchWithoutLock(entry, now);
                     }
@@ -283,7 +296,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
                             );
                         }
                         readyEntry = entry;
-                        refreshEligible = IsRefreshEligibleLocked(entry, now);
+                        refreshEligible = IsRefreshEligibleLocked(entry, sample);
                     }
                 }
             }
@@ -341,16 +354,18 @@ internal sealed partial class CacheEngine<TKey, TValue>
             )
                 return;
 
-            notification = valueCollected switch
+            lock (entry.Sync)
             {
-                true when !entry.TryGetValue(out _) => RemoveCurrentEntryLocked(
-                    entry,
-                    collected: true
-                ),
-                false when IsExpired(entry, _timeProvider.GetTimestamp()) =>
-                    RemoveExpiredEntryLocked(entry),
-                _ => null,
-            };
+                notification = valueCollected switch
+                {
+                    true when !entry.TryGetValue(out _) => RemoveCurrentEntryLocked(
+                        entry,
+                        collected: true
+                    ),
+                    false when IsExpiredForRemovalLocked(entry) => RemoveExpiredEntryLocked(entry),
+                    _ => null,
+                };
+            }
         }
         if (notification is { } eviction)
             DispatchSynchronousEviction(eviction);
@@ -394,7 +409,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
                     )
                     {
                         long commitTimestamp = _timeProvider.GetTimestamp();
-                        if (IsExpired(entry, commitTimestamp))
+                        if (IsVariableExpired(entry, commitTimestamp))
                         {
                             RemoveExpiredEntryLocked(entry);
                         }

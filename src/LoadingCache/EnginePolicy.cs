@@ -27,10 +27,9 @@ internal sealed partial class CacheEngine<TKey, TValue>
                     else
                     {
                         _policy.BeginPublication(token);
-                        AdvanceExpirationForChangesLocked();
-                        // Advancing can expire this entry when a change
-                        // shortened a deadline that the wheel already passed.
-                        ReconcileLocked(token);
+                        AdvanceExpirationForChangesLocked(token);
+                        // An edit may already have made this entry due.
+                        ReconcileLatestLocked(token);
                         _policy.FinishChanges();
                     }
                 }
@@ -48,7 +47,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
 
     // A change names an entry, never a transition. Follow its latest state, so
     // that a repeated or overtaken change does nothing.
-    private void ReconcileLocked(Entry entry)
+    private void ReconcileLatestLocked(Entry entry)
     {
         // Removal sets Retired, then clears PolicyDetached. Read them in the
         // other order, or a removed entry could look live between the two.
@@ -60,10 +59,19 @@ internal sealed partial class CacheEngine<TKey, TValue>
     private void ReconcileLocked(Entry entry, bool retired)
     {
         _policy.Reconcile(entry, retired);
-        if (_expirationWheel is null)
+        if (!_hasExpiration)
             return;
         if (retired)
             RetireExpirationNodeLocked(entry);
+        else if (_fixedExpiration is { } index)
+        {
+            // A stripe records the exact published mapping. Indexing
+            // needs only its timestamps. A racing detach or rollback
+            // follows in the journal. Expiration rechecks membership,
+            // both clocks and the value version under the key owner.
+            if (entry.Node is not null)
+                index.Schedule((TimedEntry)entry);
+        }
         else
             ScheduleExpirationNodeLocked(entry, _expirationNow);
     }
@@ -128,7 +136,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
             {
                 if (
                     Volatile.Read(ref entry.IsReady)
-                    && !IsExpired(entry, _timeProvider.GetTimestamp())
+                    && !IsExpired(entry, SampleExpiration())
                     && entry.TryGetValue(out value)
                 )
                 {
@@ -258,7 +266,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
                             entry.Retired
                             || !Volatile.Read(ref entry.IsReady)
                             || entry.PolicyDetached
-                            || engine.IsExpired(entry, engine._timeProvider.GetTimestamp())
+                            || engine.IsExpired(entry, engine.SampleExpiration())
                         )
                         {
                             continue;

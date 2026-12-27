@@ -20,14 +20,8 @@ internal sealed partial class CacheEngine<TKey, TValue> : IDisposable
     private readonly Action<TValue>? _onValueRetired;
     private readonly int _maxConcurrentLoads;
     private readonly bool _supportsBulkLoading;
-    private long _expireAfterWriteTicks;
-    private long _expireAfterAccessTicks;
-
-    // Raw timestamp deltas below these bounds are certainly fresh; -1 means disabled.
-    private long _writeFreshBound;
-    private long _expireAfterAccessFreshBound;
+    private Durations _durations;
     private readonly long _accessTouchToleranceCap;
-    private long _refreshAfterWriteTicks;
     private readonly long _loadTimeoutTicks;
     private readonly long _refreshFailureBackoffTicks;
     private readonly IExpiry<TKey, TValue>? _expiry;
@@ -44,20 +38,20 @@ internal sealed partial class CacheEngine<TKey, TValue> : IDisposable
     // Every write of these configurations is due for maintenance at once.
     private readonly bool _assistImmediateWrites;
     private readonly bool _recordStatistics;
-    private readonly bool _enableExpirationScheduler;
     private readonly ITimer? _expirationTimer;
     private readonly MemoryPressureController<TKey, TValue>? _memoryPressureController;
     private readonly object _expirationTimerGate = new();
+    private readonly FixedExpirationIndex? _fixedExpiration;
+    private readonly bool _hasExpiration;
     private TimerWheel<Entry>? _expirationWheel;
-    private long _expirationOriginTimestamp;
+    private readonly long _expirationOriginTimestamp;
     private ulong _expirationNow;
 
     // The clock sample behind _expirationNow. One policy pass uses it throughout.
     private long _expirationTimestamp;
-    private bool _expirationClockInitialized;
     private int _expirationTimerRunning;
     private int _expirationTimerRearmRequested;
-    private long _expirationArmRevision;
+    private readonly FixedAlarm? _fixedAlarm;
     private const int ExpirationAdvanceBudget = 128;
     private const long NormalizedExpirationTickMilliseconds = 1;
     private readonly LoadingCacheTestHooks? _testHooks;
@@ -215,23 +209,23 @@ internal sealed partial class CacheEngine<TKey, TValue> : IDisposable
             options.MaxPendingLoadKeys,
             options.MaximumBulkKeys
         );
-        _expireAfterWriteTicks = options.ExpireAfterWrite?.Ticks ?? -1;
-        _expireAfterAccessTicks = options.ExpireAfterAccess?.Ticks ?? -1;
-        _refreshAfterWriteTicks = options.RefreshAfterWrite?.Ticks ?? -1;
         _loadTimeoutTicks = options.LoadTimeout?.Ticks ?? -1;
         _refreshFailureBackoffTicks = options.RefreshFailureBackoff.Ticks;
         _expiry = options.Expiry;
         _timeProvider = options.TimeProvider;
         _hasAutomaticRefresh = options.RefreshAfterWrite.HasValue;
-        _writeFreshBound = WriteFreshBound(_expireAfterWriteTicks, _refreshAfterWriteTicks);
-        _expireAfterAccessFreshBound = ToFreshTimestampBound(_expireAfterAccessTicks);
+        _durations = CreateDurations(
+            options.ExpireAfterWrite?.Ticks ?? -1,
+            options.ExpireAfterAccess?.Ticks ?? -1,
+            options.RefreshAfterWrite?.Ticks ?? -1
+        );
         // The policy view exposes only features enabled at construction, so a cache without
         // these policies cannot acquire a read-side clock dependency through policy mutation.
-        _requiresReadTime =
+        _hasExpiration =
             options.Expiry is not null
             || options.ExpireAfterWrite.HasValue
-            || options.ExpireAfterAccess.HasValue
-            || options.RefreshAfterWrite.HasValue;
+            || options.ExpireAfterAccess.HasValue;
+        _requiresReadTime = _hasExpiration || _hasAutomaticRefresh;
         _useAtomicResidentReads =
             !_requiresReadTime
             && options is { WeakKeys: false, WeakValues: false, OnValueRetired: null }
@@ -262,10 +256,9 @@ internal sealed partial class CacheEngine<TKey, TValue> : IDisposable
                 ? options.TestHooks?.CoarseExpirationClock ?? CoarseExpirationClock.Shared
                 : null;
         _recordStatistics = options.RecordStatistics;
-        _enableExpirationScheduler = options.EnableExpirationScheduler;
         _testHooks = options.TestHooks;
-        int maintenanceReadStripeCount = options.MaintenanceReadStripeCount
-            ?? DefaultMaintenanceReadStripeCount();
+        int processorStripes = ProcessorStripeCount();
+        int maintenanceReadStripeCount = options.MaintenanceReadStripeCount ?? processorStripes;
         int maintenanceReadStripeCapacity = options.MaintenanceReadStripeCapacity ?? 64;
         bool enableColdStart = CanUseColdStartPolicy(options);
         _deferWriteMaintenance =
@@ -281,33 +274,35 @@ internal sealed partial class CacheEngine<TKey, TValue> : IDisposable
                     EvictionListener: null,
                 };
         _assistImmediateWrites = !_deferWriteMaintenance && options.MaintenanceScheduler is null;
-        // The rest runs a lease or a timer with every change, or changes
-        // identity without one, so its callers would only wait later.
+        // Fixed deadlines can share an earlier alarm across stripes.
+        // A prompt variable wheel still needs the policy owner on each change.
         bool independent =
-            options is
-            {
-                SupportsBulkLoading: false,
-                WeakKeys: false,
-                WeakValues: false,
-                OnValueRetired: null,
-                EnableExpirationScheduler: false,
-                MaintenanceScheduler: null,
-            };
-        // A private load has no pause between installation and start.
-        _deferSyncFlight =
-            independent && _loadTimeoutTicks < 0 && _testHooks?.AfterFlightInstalled is null;
+            options
+                is {
+                    SupportsBulkLoading: false,
+                    WeakKeys: false,
+                    WeakValues: false,
+                    OnValueRetired: null,
+                    MaintenanceScheduler: null,
+                }
+            && (!options.EnableExpirationScheduler || (_hasExpiration && options.Expiry is null));
         // A replacement can publish a removal and an insertion under
         // the same key lock. Tiny or irregular internal buffers keep
         // their configured FIFO instead of rounding up their bound.
-        int bufferCapacity = options.MaintenanceWriteBufferCapacity ?? DefaultWriteCapacity;
-        independent &=
-            bufferCapacity >= 4 * StripeCount
-            && System.Numerics.BitOperations.IsPow2(bufferCapacity);
-        int stripes = independent ? StripeCount : 1;
         int maximum = options.MaximumSize ?? options.MaximumResidentCount!.Value;
-        _stripeCapacity = independent
-            ? (options.MaintenanceWriteBufferCapacity ?? ConcurrentWriteCapacity(maximum)) / stripes
-            : 0;
+        int journalCapacity = options.MaintenanceWriteBufferCapacity
+            ?? ConcurrentWriteCapacity(maximum);
+        bool canStripe =
+            journalCapacity >= 4 * MinimumStripeCount
+            && System.Numerics.BitOperations.IsPow2(journalCapacity);
+        _deferSyncFlight =
+            independent
+            && (!options.EnableExpirationScheduler || canStripe)
+            && _loadTimeoutTicks < 0
+            && _testHooks?.AfterFlightInstalled is null;
+        independent &= canStripe;
+        int stripes = independent ? KeyStripeCount(journalCapacity, processorStripes) : 1;
+        _stripeCapacity = independent ? journalCapacity / stripes : 0;
         _singleLoadLimit = independent
             ? Math.Min(_maxConcurrentLoads, _bulkPendingKeyLimit)
             : int.MaxValue;
@@ -328,7 +323,13 @@ internal sealed partial class CacheEngine<TKey, TValue> : IDisposable
         // Workstation collects the surviving window frequently during churn.
         // Server GC amortizes allocation across heaps and measured faster with
         // fresh identities. Keep the process's own collector and settings.
-        if (independent && _useAtomicResidentReads && Atomic<TKey>.Supported)
+        bool fixedExpiry = _useFixedResidentReads && !_hasAutomaticRefresh;
+        if (
+            independent
+            && (_useAtomicResidentReads || fixedExpiry)
+            && Entry.SupportsAtomicStrongValue
+            && Atomic<TKey>.Supported
+        )
         {
             // The journal floor covers concurrent publishers even on a tiny
             // cache. Spare storage needs no floor. Budget at most N/8 in all.
@@ -348,7 +349,7 @@ internal sealed partial class CacheEngine<TKey, TValue> : IDisposable
             options.TestHooks?.BeforeMaintenanceSignalClear,
             maintenanceReadStripeCount,
             maintenanceReadStripeCapacity,
-            bufferCapacity,
+            options.MaintenanceWriteBufferCapacity ?? DefaultWriteCapacity,
             coordinationGate: _gate,
             enableColdStart: enableColdStart,
             unitWeight: options.MaximumWeight is null && _weigher is null,
@@ -371,19 +372,22 @@ internal sealed partial class CacheEngine<TKey, TValue> : IDisposable
         Policy = new CachePolicyView(this, options.MaximumWeight.HasValue);
         _epoch = _nextEpoch = 1;
 
-        if (
-            options.Expiry is not null
-            || options.ExpireAfterWrite.HasValue
-            || options.ExpireAfterAccess.HasValue
-        )
+        if (_hasExpiration)
         {
             _expirationOriginTimestamp = _timeProvider.GetTimestamp();
             _oldestDictionaryWrite = _oldestDictionaryAccess = _expirationOriginTimestamp;
             _expirationTimestamp = _expirationOriginTimestamp;
-            _expirationClockInitialized = true;
-            _expirationWheel = new TimerWheel<Entry>();
-            if (_enableExpirationScheduler)
+            if (_expiry is not null)
+                _expirationWheel = new TimerWheel<Entry>();
+            else
+                _fixedExpiration = new FixedExpirationIndex(
+                    options.ExpireAfterWrite.HasValue,
+                    options.ExpireAfterAccess.HasValue
+                );
+            if (options.EnableExpirationScheduler)
             {
+                if (_expiry is null)
+                    _fixedAlarm = new FixedAlarm();
                 _expirationTimer = CreateExpirationTimer();
             }
         }
@@ -445,7 +449,7 @@ internal sealed partial class CacheEngine<TKey, TValue> : IDisposable
                 RefreshAfterWrite: null,
             };
 
-    private static int DefaultMaintenanceReadStripeCount()
+    private static int ProcessorStripeCount()
     {
         int processorCount = Math.Max(1, Environment.ProcessorCount);
         int powerOfTwo = 1;
@@ -462,7 +466,13 @@ internal sealed partial class CacheEngine<TKey, TValue> : IDisposable
         get
         {
             ThrowIfDisposed();
-            return _entries.CountMaterialized(_weakValues);
+            if (!_weakKeys && !_weakValues)
+                return _entries.ResidentCount;
+
+            // Weak configurations already use this owner for all mutations.
+            // Do not count a live suffix twice while its buckets are moving.
+            lock (_gate)
+                return _entries.CountMaterialized();
         }
     }
 
