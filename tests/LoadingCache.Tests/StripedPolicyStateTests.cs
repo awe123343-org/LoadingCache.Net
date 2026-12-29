@@ -53,9 +53,14 @@ public sealed class StripedPolicyStateTests
     }
 
     [Test]
-    [Arguments(2)]
-    [Arguments(17)]
-    public async Task TimedReplacementOfASelectedVictimSurvivesItsRetirement(int otherKey)
+    [Arguments(2, false)]
+    [Arguments(17, false)]
+    [Arguments(2, true)]
+    [Arguments(17, true)]
+    public async Task TimedReplacementOfASelectedVictimSurvivesItsRetirement(
+        int otherKey,
+        bool variable
+    )
     {
         await using var selected = new BlockingTestHook(Watchdog);
         int victim = 0;
@@ -63,7 +68,8 @@ public sealed class StripedPolicyStateTests
             new CacheEngineOptions<int, int>
             {
                 MaximumSize = 2,
-                ExpireAfterWrite = TimeSpan.FromMinutes(1),
+                ExpireAfterWrite = variable ? null : TimeSpan.FromMinutes(1),
+                Expiry = variable ? new RemainingExpiry() : null,
                 TimeProvider = new FakeTimeProvider(),
                 RecordStatistics = true,
                 TestHooks = new LoadingCacheTestHooks
@@ -754,16 +760,30 @@ public sealed class StripedPolicyStateTests
     }
 
     [Test]
-    public async Task MixedWritersKeepEntriesPolicyAndDeadlinesConsistent()
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task MixedWritersKeepEntriesPolicyAndDeadlinesConsistent(bool variable)
     {
         var clock = new FakeTimeProvider();
         var policy = new PolicyHold();
         int notified = 0;
+        int maximum = variable ? 256 * ushort.MaxValue : 256;
         await using var engine = Create(
             clock,
             policy,
-            timed: true,
-            maximumWeight: 256,
+            timed: !variable,
+            expiry: variable ? new RemainingExpiry { AfterRead = TimeSpan.FromMinutes(1) } : null,
+            maximumWeight: maximum,
+            weigher: variable
+                ? static (_, value) =>
+                    value switch
+                    {
+                        1 => 0,
+                        2 => 1,
+                        3 => ushort.MaxValue,
+                        _ => 2L * ushort.MaxValue,
+                    }
+                : null,
             listener: _ => Interlocked.Increment(ref notified)
         );
         await policy.BufferWrites(engine);
@@ -786,7 +806,7 @@ public sealed class StripedPolicyStateTests
         await Task.WhenAll(writers).WaitAsync(TimeSpan.FromSeconds(60));
         SpinWait.SpinUntil(() => !engine.HasActiveFlights, Watchdog).Should().BeTrue();
         engine.CleanUp();
-        engine.Policy.Eviction!.WeightedSize.Should().BeLessThanOrEqualTo(256);
+        engine.Policy.Eviction!.WeightedSize.Should().BeLessThanOrEqualTo(maximum);
         engine.AssertInvariants();
 
         clock.Advance(TimeSpan.FromMinutes(5));

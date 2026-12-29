@@ -80,6 +80,9 @@ opportunistic maintenance leaves a busy key for a later pass.
 Explicit cleanup and the optional scheduler can wait for that key.
 Reclaiming thousands of expired entries still takes multiple passes.
 
+[ADR 0024](0024-weighted-admission-and-renewal.md) adjusts the budget
+for opportunistic expiry while replaying captured journal batches.
+
 Renewing most keys can leave a single cold key behind many stale bounds.
 When the owner drains reads without replaying journal writes, it checks
 the oldest block of each clock and stops at the first accurate minimum.

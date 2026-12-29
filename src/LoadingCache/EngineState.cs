@@ -355,6 +355,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
         {
             // Generation stays negative until the new directory link is visible.
             ResetForReuse();
+            LatestWeight = 1;
             Node = null;
             Atomic<TKey>.Write(ref _strongKey, key);
             PublicationRevision = 0;
@@ -383,8 +384,8 @@ internal sealed partial class CacheEngine<TKey, TValue>
         }
         internal long ResidentWeight
         {
-            get => PublishedWeight;
-            set => PublishedWeight = value;
+            get => LatestWeight;
+            set => LatestWeight = value;
         }
 
         // Monotonic identity for a value publication on this entry.  Unlike

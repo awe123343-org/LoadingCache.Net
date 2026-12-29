@@ -1,46 +1,52 @@
 # Release readiness
 
-**0.8.0 is experimental.** The public API matches 0.7.0 and may change
+**0.9.0 is experimental.** The public API matches 0.8.0 and may change
 before 1.0. The release has no support SLA.
 
-## Upgrading from 0.7.0
+## Upgrading from 0.8.0
 
-Changing a fixed TTL or TTI now takes constant work per publication
-attempt. A shorter limit hides expired entries immediately under
-precise checks. A longer limit can keep a retained entry alive until
-removal commits. Physical cleanup still takes work proportional to the
-entries it examines. See [expiry semantics](semantics.md#expiration-and-refresh)
-and the [changelog](../CHANGELOG.md).
+Recheck hit rates if eviction order matters to your application. Both
+size and weight limits can now displace old protected entries when the
+working set changes. Sustained shifts benefit most. Short bursts can
+lose hits. Exact expiry and the count limit on zero-weight entries
+still apply. See the [changelog](../CHANGELOG.md) and
+[admission design](adr/0024-weighted-admission-and-renewal.md).
 
-## 0.8.0 coverage
+## 0.9.0 coverage
 
-The [local checks](benchmarks/churn-0.8/release.md) identify the tested
-sources and binaries on macOS arm64. For the merged source, see
+The [local checks](benchmarks/weighted-0.9/release.md) identify the
+tested sources and binaries on macOS arm64. See
 [Correctness](https://github.com/awe123343-org/LoadingCache.Net/actions/workflows/ci.yml)
-and [NuGet release](https://github.com/awe123343-org/LoadingCache.Net/actions/workflows/publish-nuget.yml).
-The release workflow builds and tests the packages before uploading them.
+for hosted checks and
+[NuGet release](https://github.com/awe123343-org/LoadingCache.Net/actions/workflows/publish-nuget.yml)
+for package verification on the merged commit.
 
-| Check               | Local evidence                                                                                                                                                      |
-| ------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| API and correctness | Unchanged baselines. All 3,951 core, DI and stress results passed on .NET 8, 10 and 11. The .NET 10 Workstation repeat passed 1,306 core and stress tests.          |
-| Loading admission   | All 12 runs passed. Worst normal p99 was 41.28 ms against 250 ms.                                                                                                   |
-| Stability           | All twelve 30-minute cases passed. The eight-hour .NET 10 run completed 44.5 billion operations. Retained memory grew by 12,510 B/hour against 1 MiB/hour.          |
-| Packaging           | Six package consumers and eight trim and Native AOT checks passed. The .NET 8 native builds warned about `-ld_classic`. AOT outside macOS arm64 remains unverified. |
+- Managed tests and package consumers passed on .NET 8, 10 and 11.
+  Trimming and Native AOT passed on macOS arm64 on .NET 8 and 10.
+  No other Native AOT platform was tested.
+- All 12 loading admission runs and all 12 half-hour soak cases passed.
+  The [eight-hour .NET 10 run](benchmarks/weighted-0.9/release.md#stability)
+  passed with no surviving old targets. Eight-hour endurance on .NET 8
+  was not run.
+- All 3.6 million measured HTTP requests completed. The
+  [5% CPU and p99 budget](benchmarks/weighted-0.9/release.md#resident-http-service)
+  remains inconclusive on both runtimes because identical uncached
+  controls differed by more than 5%.
 
 ## Performance limits
 
-- [Server GC results](benchmarks/churn-0.8/README.md) and
-  [expiry measurements](benchmarks/churn-0.8/fixed-maintenance.md)
-  show gains under concurrent writes. Single-writer loads still trail
-  Caffeine. Some concurrent reads with TTI enabled regressed.
-- The [paired profiles](benchmarks/churn-0.8/release.md#server-gc-regression-profiles)
-  showed no repeated cost increase above 10% across all three rounds.
-  Size churn CPU remains inconclusive.
-- The [resident HTTP budget](benchmarks/churn-0.8/release.md#resident-http-service)
-  remains **inconclusive**. Identical controls varied by more than 5%.
-  The client rejected 113 arrivals in one .NET 10 TTI run.
+- The [Server GC results](benchmarks/weighted-0.9/README.md) cover
+  weighted traffic with and without TTL, hot set changes, fresh loads
+  and variable deadlines. Single-writer loads and some expiry workloads
+  still trail Caffeine.
+- The [policy replays](benchmarks/weighted-0.9/shifts.csv) cover the
+  cost of replacing protected entries before a short burst ends.
+  Measure your own loader cost and demand distribution.
+- Under ten continuous weighted writers, pooled p99.99 rose from 2.81
+  to 3.34 ms. The number of calls over 10 ms fell. See the [paired
+  results](benchmarks/weighted-0.9/README.md#memory-and-stalls).
 
 The [performance requirements](v1-performance-gates.md) and
 [acceptance matrix](acceptance-matrix.md) still apply to 1.0. See the
-[0.7.0 release ledger](https://github.com/awe123343-org/LoadingCache.Net/blob/v0.7.0/docs/release-readiness.md)
+[0.8.0 release ledger](https://github.com/awe123343-org/LoadingCache.Net/blob/v0.8.0/docs/release-readiness.md)
 for the previous version.

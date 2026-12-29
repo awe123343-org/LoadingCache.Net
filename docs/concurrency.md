@@ -149,8 +149,17 @@ Variable expiration keeps one identity timer node on each scheduled
 entry. Advance and due processing run under the policy gate. A detached
 node retires permanently and cannot clear a newer reference. Clear and
 disposal tear down the directory, both fixed indexes, any wheel links
-and pending continuations. Each normal expiration pass has a budget
-of 128. Teardown can visit every entry.
+and pending continuations. An expiration pass normally visits up to
+128 candidates. During a captured write batch, fixed expiry can visit
+up to 1,024. Only journals with captured work contribute to that
+budget. Teardown can visit every entry.
+
+The policy owner installs a variable wheel visit while holding the entry
+monitor that protects the sampled deadline. A striped writer can leave
+that visit alone when the new deadline is no earlier. An earlier visit
+always rechecks the current duration. An uncovered earlier deadline goes
+through the key owner and its reliable journal. The prompt variable
+scheduler remains coordinated.
 
 One terminal record supports synchronous monitor waits and a lazy shared Task created with `RunContinuationsAsynchronously`. Public ValueTasks are per-call containers. The synchronous path never blocks on an arbitrary user task. No lock contains await, `.Wait()` or `.Result`.
 
@@ -181,9 +190,18 @@ Publication, retirement and `Updating` checks still precede any coalescing decis
 
 Stable replacement requires strong references and no flight. An untimed weight change also requires striped ownership and an immediate policy claim under the key. A selected victim, a busy policy or an oversized value takes physical replacement. Update the value, revision and task view under entry ownership. Old recency events still describe continuous residency. Dictionary, pressure and rollback operations must validate the value revision.
 
-Timed renewal requires a live striped mapping, unchanged weight and no automatic refresh, detachment or pending publication. With fixed durations the key and entry owners release a new publication revision or snapshot. The previous recorded times stay valid lower bounds. Maintenance takes the key and follows the current clocks. A selected victim is physically replaced. A variable update validates the deadline revision too, takes policy ownership without waiting and reschedules if needed. In either case a conflicting writer can replace the mapping physically. Expired-read cleanup and a late refresh cannot remove or overwrite a newer publication.
+Timed renewal requires a live striped mapping, unchanged weight and no automatic refresh, detachment or pending publication. With fixed durations the key and entry owners release a new publication revision or snapshot. The previous recorded times stay valid lower bounds. Maintenance takes the key and follows the current clocks. A selected victim is physically replaced. Expired-read cleanup and a late refresh cannot remove or overwrite a newer publication.
 
-Entry-only replacement requires an untimed mapping, equal weight, no removal listener or owned callback and construction-time absence of bulk capability. Striped caches may have an eviction listener. Inside the entry monitor, recheck disposal, epoch, readiness, retirement, detachment, publication, flight and weight. Every structural removal of an independently writable entry marks it retired under this same monitor, including Clear. That handoff proves membership without a repeat lookup. Mark a same-key dictionary transform as mutated, publish the value, then record counters and recency after unlocking. A bulk-capable cache always coordinates mutations with the prefetch journal even if no group is active.
+A variable Put can renew under the entry monitor alone when the previous
+schedule covers the new deadline. It takes the expiry callback outside
+locks and revalidates the epoch, publication, deadline revision, readiness,
+flight, retirement, eviction, weight and time. Replacement clears the
+materialized task and queues a replacement notification. Read callbacks
+check the observed timestamp and deadline revision. A live refresh forces
+deadline edits through the key owner until the refresh commits or fails.
+See [ADR 0024](adr/0024-weighted-admission-and-renewal.md).
+
+For untimed mappings, entry-only replacement requires equal weight, no removal listener or owned callback and construction-time absence of bulk capability. Striped caches may have an eviction listener. Inside the entry monitor, recheck disposal, epoch, readiness, retirement, detachment, publication, flight and weight. Every structural removal of an independently writable entry marks it retired under this same monitor, including Clear. That handoff proves membership without a repeat lookup. Mark a same-key dictionary transform as mutated, publish the value, then record counters and recency after unlocking. A bulk-capable cache always coordinates mutations with the prefetch journal even if no group is active.
 
 `PublicationPending` is set before mapping/value visibility and cleared only after policy and expiration bookkeeping succeeds. Failure leaves it set so later replacement performs physical repair. Conditional compare/update/remove holds the same entry ownership from final version/freshness validation through commit/retirement. Equality/weight/expiry callbacks are outside locks.
 
@@ -301,6 +319,11 @@ current entry and the exact node it still owns.
 
 ### Independent key writers
 
+A strong untimed lookup can install or join a pending load even when the
+journal is full. Its placeholder consumes a directory slot and a loader
+reservation. Publication acquires journal space before the value becomes
+visible. A lookup that can remove a stale mapping still reserves a slot.
+
 Each key stripe has one producer at a time. Inline changes and journal
 replay share the same admission code. A stripe that starts buffering
 stays buffered across cleanup, resize and clear. Publication and removal
@@ -359,6 +382,13 @@ path. The consumer accounts for the combined frequency and moves the node
 once. The observation order is approximate. Hard expiry and request counters
 remain independent of that order.
 
+The weighted path requires at least 256 positive window entries and a
+hit on the window tail before arming recent counters. The policy owner
+checks the tail before moving the observed node.
+Before an admission can move any counted candidate into probation, the
+owner replays the affected counts. It flushes on reweigh, count pressure,
+arithmetic overflow risk or a transfer too long for a bounded check.
+
 Both inline and buffered writers can fold reads of protected mappings
 in a [bounded FIFO](adr/0022-directory-and-read-replay.md).
 An ordinary offer first pins the identity. The slot id and the generation
@@ -372,6 +402,11 @@ settles the oldest slot. It can renew an active protected mapping at the
 tail. A full FIFO gives the slot to the newcomer. A worker that just
 replayed writes leaves newly opened slots for subsequent hits. Explicit
 cleanup settles counted hits under the policy gate.
+
+Outside the plain cold-start path, opening or renewing a protected slot
+requires a run of 256 already protected observations at replay. A window
+or probation observation breaks that run. Recorded hits still contribute
+to the frequency sketch when a slot closes without renewal.
 
 Bulk hit recording offers a batch up to the first full stripe, charges each omitted observation as a full drop when recording is enabled, and requests one drain. Large batches rotate the starting point by the progress already made. Expiration touches and request counters are independent of the lossy read transport.
 

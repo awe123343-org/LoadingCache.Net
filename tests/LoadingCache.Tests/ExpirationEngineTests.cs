@@ -114,6 +114,39 @@ public sealed class ExpirationEngineTests
     }
 
     [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task VariableUpdateUsesTheCurrentIdentityAndDurationAfterAConflict(bool clear)
+    {
+        var clock = new FakeTimeProvider(DateTimeOffset.UnixEpoch);
+        var expiry = new TestExpiry();
+        await using var cache = CreateVariableCache(clock, expiry);
+        cache.Put(1, "old");
+        var policy = cache.Policy.VariableExpiration!;
+        var remaining = new List<TimeSpan>();
+        expiry.OnUpdate = duration =>
+        {
+            remaining.Add(duration);
+            if (remaining.Count != 1)
+                return;
+            if (clear)
+            {
+                cache.Clear();
+                cache.Put(1, "replacement", TimeSpan.FromSeconds(7));
+            }
+            else
+                policy.SetExpiresAfter(1, TimeSpan.FromSeconds(7)).Should().BeTrue();
+        };
+        cache.Put(1, "latest");
+        remaining.Should().Equal(expiry.CreateDuration, TimeSpan.FromSeconds(7));
+        clock.Advance(TimeSpan.FromSeconds(7));
+        cache.CleanUp();
+        cache.Policy.TryGetQuietly(1, out var current).Should().BeTrue();
+        current.Should().Be("latest");
+        policy.GetExpiresAfter(1).Should().Be(expiry.UpdateDuration - TimeSpan.FromSeconds(7));
+    }
+
+    [Test]
     public void VariableAndFixedExpirationAreMutuallyExclusive()
     {
         Action action = () =>
@@ -172,14 +205,16 @@ public sealed class ExpirationEngineTests
     }
 
     [Test]
-    public async Task StaleReadCallbackCannotOverwriteSameTimestampRuntimeUpdate()
+    [Arguments(1)]
+    [Arguments(120)]
+    public async Task StaleReadCallbackCannotOverwriteSameTimestampRuntimeUpdate(int seconds)
     {
         var clock = new FakeTimeProvider(DateTimeOffset.UnixEpoch);
         await using BlockingTestHook callback = new(Watchdog);
         var expiry = new TestExpiry
         {
             CreateDuration = TimeSpan.FromMinutes(1),
-            ReadDuration = TimeSpan.FromSeconds(1),
+            ReadDuration = TimeSpan.FromSeconds(seconds),
             OnRead = callback.Invoke,
         };
         await using IAsyncLoadingCache<int, string> cache = CreateVariableCache(clock, expiry);
@@ -211,6 +246,161 @@ public sealed class ExpirationEngineTests
                 await read.WaitAsync(Watchdog, CancellationToken.None);
             }
         }
+    }
+
+    [Test]
+    public async Task OnlyAnEarlierVariableDeadlineNeedsToReachTheBusyWheel()
+    {
+        var clock = new FakeTimeProvider(DateTimeOffset.UnixEpoch);
+        await using var held = new BlockingTestHook(Watchdog);
+        int changes = 0;
+        Action? pause = null;
+        using var engine = new CacheEngine<int, string>(
+            new CacheEngineOptions<int, string>
+            {
+                MaximumSize = 256,
+                SupportsBulkLoading = false,
+                TimeProvider = clock,
+                Expiry = new TestExpiry
+                {
+                    UpdateDuration = TimeSpan.FromMinutes(2),
+                    ReadDurationFactory = call => TimeSpan.FromMinutes(call == 1 ? 1 : 3),
+                },
+                TestHooks = new LoadingCacheTestHooks
+                {
+                    BeforePolicyMaintenance = () => Interlocked.Exchange(ref pause, null)?.Invoke(),
+                    BeforePolicyChange = () => Interlocked.Increment(ref changes),
+                },
+            }
+        );
+        engine.Put(1, "old");
+        engine.Put(2, "other");
+        engine.TryGetTask(1, out var old).Should().BeTrue();
+        engine.CleanUp();
+        int before = changes;
+        pause = held.Invoke;
+        Task cleanup = Task.Run(engine.CleanUp);
+        try
+        {
+            await held.Entered.WaitAsync(Watchdog);
+            await Task.Run(() =>
+                {
+                    engine.Put(1, "new");
+                    engine.TryGet(1, out string? value).Should().BeTrue();
+                    value.Should().Be("new");
+                    engine
+                        .Policy.VariableExpiration!.GetExpiresAfter(1)
+                        .Should()
+                        .Be(TimeSpan.FromMinutes(3));
+                    changes.Should().Be(before);
+                    engine
+                        .Policy.VariableExpiration.SetExpiresAfter(2, TimeSpan.FromSeconds(1))
+                        .Should()
+                        .BeTrue();
+                    changes.Should().Be(before + 1);
+                })
+                .WaitAsync(Watchdog);
+        }
+        finally
+        {
+            held.Release();
+            await cleanup.WaitAsync(Watchdog);
+        }
+        held.TimedOut.Should().BeFalse();
+        (await old!.WaitAsync(Watchdog)).Should().Be("old");
+        engine.TryGetTask(1, out var current).Should().BeTrue();
+        (await current!.WaitAsync(Watchdog)).Should().Be("new");
+        clock.Advance(TimeSpan.FromMinutes(1));
+        engine.CleanUp();
+        engine.EstimatedCount.Should().Be(1);
+        engine.Policy.TryGetQuietly(1, out var live).Should().BeTrue();
+        live.Should().Be("new");
+        clock.Advance(TimeSpan.FromMinutes(2));
+        engine.CleanUp();
+        engine.EstimatedCount.Should().Be(0);
+        engine.AssertInvariants();
+    }
+
+    [Test]
+    [Arguments("put")]
+    [Arguments("set")]
+    [Arguments("read")]
+    public void AShortenedDeadlineCanReuseOnlyAnEarlierWheelVisit(string operation)
+    {
+        var clock = new FakeTimeProvider(DateTimeOffset.UnixEpoch);
+        int changes = 0;
+        var shortened = TimeSpan.FromMilliseconds(8);
+        using var engine = new CacheEngine<int, string>(
+            new CacheEngineOptions<int, string>
+            {
+                MaximumSize = 256,
+                SupportsBulkLoading = false,
+                TimeProvider = clock,
+                Expiry = new TestExpiry
+                {
+                    CreateDuration = TimeSpan.FromMilliseconds(10),
+                    UpdateDuration = shortened,
+                    ReadDuration = shortened,
+                },
+                TestHooks = new LoadingCacheTestHooks
+                {
+                    BeforePolicyChange = () => Interlocked.Increment(ref changes),
+                },
+            }
+        );
+        engine.Put(1, "old");
+        int before = changes;
+        var policy = engine.Policy.VariableExpiration!;
+        clock.Advance(TimeSpan.FromMilliseconds(3));
+        policy.SetExpiresAfter(1, TimeSpan.FromMilliseconds(20)).Should().BeTrue();
+        // The new deadline is at 11 ms. The original visit at 10 ms suffices.
+        if (operation == "set")
+            policy.SetExpiresAfter(1, shortened).Should().BeTrue();
+        else if (operation == "read")
+            engine.TryGet(1, out _).Should().BeTrue();
+        else
+            engine.Put(1, "new");
+        changes.Should().Be(before);
+        policy.GetExpiresAfter(1).Should().Be(shortened);
+        clock.Advance(TimeSpan.FromMilliseconds(7));
+        engine.CleanUp();
+        engine.Policy.TryGetQuietly(1, out var value).Should().BeTrue();
+        value.Should().Be(operation == "put" ? "new" : "old");
+        policy.GetExpiresAfter(1).Should().Be(TimeSpan.FromMilliseconds(1));
+        clock.Advance(TimeSpan.FromMilliseconds(1));
+        engine.CleanUp();
+        engine.EstimatedCount.Should().Be(0);
+        engine.AssertInvariants();
+    }
+
+    [Test]
+    public async Task FractionalClockAndDurationCannotHideAnEarlierWheelVisit()
+    {
+        var clock = new FakeTimeProvider(DateTimeOffset.UnixEpoch);
+        var expiry = new TestExpiry
+        {
+            CreateDuration = TimeSpan.FromMilliseconds(10),
+            UpdateDuration = TimeSpan.FromMicroseconds(5_250),
+        };
+        await using var cache = CreateVariableCache(clock, expiry);
+        cache.Put(1, "old");
+        cache.CleanUp();
+        clock.Advance(TimeSpan.FromMicroseconds(3_750));
+        cache
+            .Policy.VariableExpiration!.SetExpiresAfter(1, TimeSpan.FromSeconds(1))
+            .Should()
+            .BeTrue();
+
+        // 3.75 + 5.25 is 9 ms. Rounding both terms up would reuse the
+        // original 10 ms visit and leave the expired entry in the directory.
+        cache.Put(1, "new");
+        clock.Advance(expiry.UpdateDuration - TimeSpan.FromTicks(1));
+        cache.CleanUp();
+        cache.Policy.TryGetQuietly(1, out var value).Should().BeTrue();
+        value.Should().Be("new");
+        clock.Advance(TimeSpan.FromTicks(1));
+        cache.CleanUp();
+        cache.EstimatedCount.Should().Be(0);
     }
 
     [Test]
@@ -492,6 +682,7 @@ public sealed class ExpirationEngineTests
         internal Func<int, TimeSpan>? ReadDurationFactory { get; init; }
         internal bool ThrowOnRead { get; set; }
         internal Action? OnCreate { get; set; }
+        internal Action<TimeSpan>? OnUpdate { get; set; }
         internal Action? OnRead { get; set; }
 
         internal int CreateCalls;
@@ -508,6 +699,7 @@ public sealed class ExpirationEngineTests
         public TimeSpan ExpireAfterUpdate(int key, string value, TimeSpan currentDuration)
         {
             Interlocked.Increment(ref UpdateCalls);
+            OnUpdate?.Invoke(currentDuration);
             return UpdateDuration;
         }
 

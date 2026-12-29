@@ -56,6 +56,8 @@ launcher=benchmarks/jvm/build/install/jvm-benchmarks/bin/jvm-benchmarks
 "$launcher" scaling caffeine stream-put 65536 4 5 10 131072 7
 "$launcher" scaling caffeine stream-put 65536 4 5 10 131072 0 eviction
 "$launcher" scaling caffeine stream-get 65536 4 5 10 131072 7 shared
+"$launcher" scaling caffeine stream-put 65536 20 9 1 1048576 7 weight-ttl
+"$launcher" scaling caffeine stream-get 65536 20 9 10 1048576 7 weight-ttl shared
 ```
 
 The first three numbers are the parent count or trace capacity, warmup
@@ -82,7 +84,9 @@ by `operations` including lookups. Compute the lookup hit ratio from
 For this form, `caffeine-direct` is an additional inline-executor control.
 Use `caffeine` for the ordinary asynchronous maintenance comparison.
 On Caffeine, the optional mode after the read count selects `ttl`, `tti`,
-`eviction`, `weight` or `shared` as in the .NET stream. The shared mode
+`eviction`, `weight` or `weight-ttl` as in the .NET stream. The last mode
+combines weight two per mapping with one-hour write expiration.
+Append `shared` with or without a mode to share hot keys. This
 fills to capacity and warms the first eighth of those keys for all workers.
 Both drivers drain every 16 accesses during warmup to fit the read buffers.
 

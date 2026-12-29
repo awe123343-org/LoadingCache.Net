@@ -169,7 +169,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
             // miss is enough to start its callback. Commit still checks the
             // epoch and absence under key ownership, including a racing load.
             long epoch = Volatile.Read(ref _epoch);
-            if (!_entries.TryGetValue(key, hash, out _))
+            if (!_entries.TryGetValue(key, hash, out Entry? observed))
                 return new(
                     DictionaryTransformState.Missing,
                     null,
@@ -181,6 +181,33 @@ internal sealed partial class CacheEngine<TKey, TValue>
                     default,
                     TimeSpan.MaxValue
                 );
+
+            // An unconditional variable Put needs only a duration for its
+            // callback. The commit checks membership and both revisions.
+            // Weak, pending and expired values use the structural path.
+            if (HasKeyStripes && observed is TimedEntry timed)
+            {
+                lock (timed.Sync)
+                {
+                    if (
+                        timed.IsReady
+                        && !timed.Retired
+                        && !timed.PolicyDetached
+                        && timed.Epoch == epoch
+                    )
+                    {
+                        long now = _timeProvider.GetTimestamp();
+                        var left = GetRemainingDuration(timed, now, ExpirationKind.Variable);
+                        if (left > TimeSpan.Zero)
+                            return Snapshot(
+                                DictionaryTransformState.Present,
+                                timed,
+                                timed.ImmutableStrongValue,
+                                left
+                            );
+                    }
+                }
+            }
         }
         using (EnterKey(hash, 1))
         {
@@ -229,7 +256,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
             new(
                 state,
                 entry,
-                _epoch,
+                entry?.Epoch ?? _epoch,
                 entry?.PublicationRevision ?? 0,
                 entry?.DeadlineRevision ?? 0,
                 hash,

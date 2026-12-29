@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.9.0 — experimental
+
+The public API and minimum .NET 8 requirement are unchanged.
+
+- Adapt admission sooner when a new hot set replaces an old one. Under
+  sustained pressure, reuse in both the window and probation can now
+  displace older protected entries. Eviction order can change for both
+  size and weight limits. Short bursts can lose hits.
+- Batch repeated reads in weighted caches and replay them before their
+  entries move out of the window. Reduce per-entry storage for weights
+  below 65,535 and skip runs of zero weights during weight eviction.
+  The independent count limit still includes zero-weight entries.
+- Renew eligible variable deadlines in place when the next scheduled
+  visit is early enough. Check the exact deadline on every read.
+  Under concurrent writes, fixed expiry can reclaim more entries in
+  one maintenance pass.
+- Let a strong, untimed striped load start while the write journal
+  is full. Publication still waits for space. Same-key callers share
+  the load and recursive loads remain detectable across tasks.
+
+See the [Server GC measurements](docs/benchmarks/weighted-0.9/README.md)
+for miss rates, time, memory and remaining gaps.
+
 ## 0.8.0 — experimental
 
 The public API and minimum .NET 8 requirement are unchanged.

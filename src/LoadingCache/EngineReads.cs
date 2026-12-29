@@ -344,18 +344,15 @@ internal sealed partial class CacheEngine<TKey, TValue>
         RemovalNotification<TKey, TValue>? notification;
         using (EnterKey(entry.Hash, 1))
         {
-            // All timed and weak publications need the key. A refresh can
-            // change the version in place, and a duration change can make
-            // this exact publication fresh. Removal locks and splices it.
-            if (
-                entry.Retired
-                || entry.PublicationRevision != revision
-                || !_entries.IsCurrent(entry)
-            )
+            if (!_entries.IsCurrent(entry))
                 return;
 
             lock (entry.Sync)
             {
+                // A refresh or variable replacement can publish in place.
+                // A duration edit can make this exact publication fresh.
+                if (entry.Retired || entry.PublicationRevision != revision)
+                    return;
                 notification = valueCollected switch
                 {
                     true when !entry.TryGetValue(out _) => RemoveCurrentEntryLocked(
@@ -391,6 +388,28 @@ internal sealed partial class CacheEngine<TKey, TValue>
         // the engine gate or the entry snapshot lock.  It may re-enter the
         // cache, block, or throw without corrupting the data plane.
         TimeSpan nextDuration = _expiry.ExpireAfterRead(key, value, currentDuration);
+
+        if (HasKeyStripes && nextDuration > TimeSpan.Zero)
+        {
+            // The callback can run past the previous deadline or change
+            // the entry itself. Revalidate the publication and clock.
+            var current = (TimedEntry)entry;
+            bool updated;
+            lock (entry.Sync)
+            {
+                if (
+                    current.DeadlineVersion != variableRevision
+                    || current.VariableTimestamp != variableTimestamp
+                )
+                    return;
+                updated = TryChangeCoveredDeadlineLocked(current, nextDuration);
+            }
+            if (updated)
+            {
+                InvokeHook(_testHooks?.AfterReadExpiryUpdate);
+                return;
+            }
+        }
 
         bool changed = false;
         bool reschedule = false;

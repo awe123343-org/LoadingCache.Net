@@ -61,8 +61,9 @@ non-sliding 1 ms timer target, subject to clock resolution and scheduling.
 
 A single insertion into a full size cache can consume one batch of up to
 256 published reads before admission. The batch limit also bounds assistance
-when the read producers outpace the writer. The adaptive controller adds
-one 64-bit counter per policy. For eligible mixed traffic the writer can
+when the read producers outpace the writer. Each weighted policy tracks
+positive admissions, accepted positive hits and weight pressure since
+the last sample. For eligible mixed traffic the writer can
 also visit up to 128 recent slots. The reference array is allocated only
 on use and reused across batches. The existing observation stamp encodes
 up to 15 pending hits per slot. Buffered writers can collect the same
@@ -70,10 +71,13 @@ bounded count on queued entries awaiting admission. A statistics snapshot
 can scan the 128 recent slots, one producer batch per stripe and the
 occupied span of the optional protected-read FIFO. These observations
 are estimates. Cleanup releases counted references. Clear and disposal
-discard the pending events and arrays.
+discard the pending events and arrays. A weighted admission can inspect
+up to 128 outgoing positive mappings before deciding to replay the counts.
+Reweighing replays these counts first.
 
-A large size policy can also index up to 8,192 already pinned
-protected mappings when the protected budget reaches 32,768. The FIFO
+A large policy can also index up to 8,192 already pinned
+protected mappings when the protected budget reaches 32,768. A weighted
+policy also requires at least 32,768 resident entries to open slots. The FIFO
 is allocated on demand and holds at most 64 KiB of references on a
 64-bit runtime. The slot and hit count share the existing observation
 word. A protected slot holds up to 63 hits. Replaying the oldest slot
@@ -82,6 +86,13 @@ mapping can return at the tail. A full FIFO settles one slot per new
 occupant. Adaptation and read maintenance can settle up to 256 more slots.
 Explicit cleanup, order snapshots and resizing can settle the entire
 fixed FIFO. No hard deadline depends on this work.
+
+Each mapping stores published and applied weights up to 65,534 inline.
+A wider value, a paired endpoint of a zero-weight run or a second
+admission can allocate one extra record on a node. Once installed, this record can
+outlive the need for the extra fields until the node is collected or
+reset for reuse. The worst case remains linear in the resident count.
+See [ADR 0024](adr/0024-weighted-admission-and-renewal.md).
 
 On the coordinated path, after a full drain budget of eligible writes under the same capacity conditions, a single writer can service a batch at the usual threshold or one isolated admission under pressure while holding the gate. The policy can reuse a temporary victim list between batches. A list with capacity above 256 is discarded, and every returned list releases its element references. Reentrant processing cannot borrow a list still in use.
 
@@ -161,9 +172,12 @@ and limits submitted to the timer. A successful arm can allocate a new
 confirmation. Later publications reuse it without allocating a timer
 or a confirmation per key.
 
-Each expiration pass budgets 128 candidates. A fixed index examines at
-most 16 slots per group and charges even a stale group against the
-budget. Separately, read maintenance without journal writes can repair
+Expiration normally budgets 128 candidates per pass. A fixed index
+with a due root during journal replay allows half the capacity of each
+contributing stripe, clamped to 128–1,024 candidates in total. The
+policy owner reads each captured cursor pair at most once for this
+calculation. Each group holds up to 16 slots. A stale group consumes
+one unit. Separately, read maintenance without journal writes can repair
 up to 16 groups per configured clock, stopping at the first accurate
 minimum. This repair allocates no storage and performs no retirement.
 Variable expiry spends the budget on wheel nodes. Without a

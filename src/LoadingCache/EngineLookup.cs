@@ -244,14 +244,19 @@ internal sealed partial class CacheEngine<TKey, TValue>
         out ReadyRead read
     )
     {
-        using SynchronousEvictionScope evictionScope = BeginSynchronousEvictionScope();
+        // Strong untimed keys can only return, join, or install a placeholder.
+        // None of those operations writes a policy record or evicts an entry.
+        // Reserve journal room at publication, after the loader has run.
+        int required = HasKeyStripes && !_hasExpiration ? 0 : 1;
+        using SynchronousEvictionScope evictionScope =
+            required == 0 ? default : BeginSynchronousEvictionScope();
         flight = null;
         installed = null;
         read = default;
         bool created = false;
         bool hit = false;
         RemovalNotification<TKey, TValue>? pendingEviction = null;
-        using (EnterKey(hash, 1))
+        using (EnterKey(hash, required))
         {
             ThrowIfDisposedLocked();
             if (_entries.TryGetValue(key, hash, out Entry? current))
