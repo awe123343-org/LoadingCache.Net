@@ -1,7 +1,7 @@
 # V1 HTTP service admission profile
 
 The design frozen on 16 September 2026 measures the [5% CPU and p99 budget](v1-performance-gates.md)
-for resident lookups. See the [0.8.0 comparison](benchmarks/churn-0.8/release.md#resident-http-service)
+for resident lookups. See the [0.9.0 comparison](benchmarks/weighted-0.9/release.md#resident-http-service)
 for the precision limits of the controls.
 
 ## Workload fixed before measurement

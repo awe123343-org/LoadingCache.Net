@@ -167,10 +167,10 @@ internal sealed partial class CacheEngine<TKey, TValue>
             throw new ArgumentNullException(nameof(key));
         }
         ThrowIfDisposed();
+        uint hash = _entries.Hash(key);
         using SynchronousEvictionScope evictionScope = BeginSynchronousEvictionScope();
         bool reschedule = false;
         bool result;
-        uint hash = _entries.Hash(key);
         using (EnterKey(hash, 1))
         {
             ThrowIfDisposedLocked();
@@ -183,11 +183,11 @@ internal sealed partial class CacheEngine<TKey, TValue>
             }
             else
             {
-                long now = _timeProvider.GetTimestamp();
                 bool expired;
                 bool collected;
                 lock (entry.Sync)
                 {
+                    long now = _timeProvider.GetTimestamp();
                     bool ready = Volatile.Read(ref entry.IsReady);
                     collected =
                         ready
@@ -204,16 +204,19 @@ internal sealed partial class CacheEngine<TKey, TValue>
                     else
                     {
                         var timed = (TimedEntry)entry;
+                        reschedule =
+                            duration > TimeSpan.Zero
+                            && (
+                                !HasKeyStripes
+                                || duration == TimeSpan.MaxValue
+                                || !IsVariableDeadlineCovered(timed, now, duration)
+                            );
                         timed.VariableTimestamp = now;
                         timed.VariableDuration = duration;
                         timed.DeadlineVersion++;
                         if (duration <= TimeSpan.Zero)
                         {
                             RemoveExpiredEntryLocked(entry);
-                        }
-                        else
-                        {
-                            reschedule = true;
                         }
                     }
                 }
@@ -245,6 +248,49 @@ internal sealed partial class CacheEngine<TKey, TValue>
         return result;
     }
 
+    // The next wheel visit can predate the live deadline after a renewal.
+    // A subsequent reduction can still use that visit. Round both terms
+    // down so a sub-millisecond reduction cannot be lost.
+    private bool IsVariableDeadlineCovered(TimedEntry entry, long now, TimeSpan duration)
+    {
+        var remaining = GetRemainingDuration(entry, now, ExpirationKind.Variable);
+        if (remaining <= TimeSpan.Zero)
+            return false;
+        if (duration >= remaining)
+            return true;
+        if (entry.TimerNode is not { } node || remaining == TimeSpan.MaxValue)
+            return false;
+
+        long ticks = GetElapsedTime(_expirationOriginTimestamp, now).Ticks;
+        return ticks >= 0
+            && node.Deadline
+                <= (ulong)(ticks / TimeSpan.TicksPerMillisecond)
+                    + (ulong)(duration.Ticks / TimeSpan.TicksPerMillisecond);
+    }
+
+    private bool TryChangeCoveredDeadlineLocked(TimedEntry entry, TimeSpan duration)
+    {
+        // Refresh validates its deadline revision under the key before
+        // committing the result. During that interval keep edits on the key.
+        if (
+            !entry.IsReady
+            || entry.Retired
+            || entry.PolicyDetached
+            || entry.Flight is not null
+            || Volatile.Read(ref entry.PublicationPending)
+            || entry.Epoch != Volatile.Read(ref _epoch)
+            || Volatile.Read(ref _disposed) != 0
+        )
+            return false;
+        long now = _timeProvider.GetTimestamp();
+        if (!IsVariableDeadlineCovered(entry, now, duration))
+            return false;
+        entry.VariableTimestamp = now;
+        entry.VariableDuration = duration;
+        entry.DeadlineVersion++;
+        return true;
+    }
+
     // User callbacks can themselves change the deadline. Bound retries
     // so a perpetual conflict cannot strand a caller or a load reservation.
     private const int MaxExpiryAttempts = 32;
@@ -268,9 +314,73 @@ internal sealed partial class CacheEngine<TKey, TValue>
                 snapshot.State == DictionaryTransformState.Present
                     ? ComputeUpdateDuration(key, value, snapshot.Duration)
                     : ComputeCreateDuration(key, value);
+            if (
+                HasKeyStripes
+                && !_hasAutomaticRefresh
+                && duration != TimeSpan.MaxValue
+                && duration > TimeSpan.Zero
+                && snapshot.State == DictionaryTransformState.Present
+                && snapshot.Entry is TimedEntry entry
+                && TryRenewCoveredPublication(entry, key, value, weight, duration, snapshot)
+            )
+            {
+                _policy.OnAccess(entry);
+                return;
+            }
             if (TryApplyMutation(key, snapshot, CacheMutation.Set(value), weight, duration))
                 return;
         }
+    }
+
+    // The next visit covers the new publication. All structural changes
+    // retire this identity under the entry monitor or advance the epoch.
+    private bool TryRenewCoveredPublication(
+        TimedEntry entry,
+        TKey key,
+        TValue value,
+        long weight,
+        TimeSpan duration,
+        in MutationSnapshot snapshot
+    )
+    {
+        lock (entry.Sync)
+        {
+            if (
+                Volatile.Read(ref _disposed) != 0
+                || Volatile.Read(ref _epoch) != snapshot.Epoch
+                || entry.Retired
+                || !entry.IsReady
+                || entry.Flight is not null
+                || entry.PolicyDetached
+                || Volatile.Read(ref entry.PublicationPending)
+                || entry.ResidentWeight != weight
+                || entry.IsEvicted
+                || entry.PublicationRevision != snapshot.PublicationRevision
+                || entry.DeadlineRevision != snapshot.DeadlineRevision
+            )
+                return false;
+            var now = GetPublicationTimestamp();
+            if (!IsVariableDeadlineCovered(entry, now, duration))
+                return false;
+            _testHooks?.BeforeEntryMutationCommit?.Invoke(entry.Sync);
+            MarkDictionaryTransformScopeMutation(key);
+            ReplaceVariableValue(entry, value, weight, now, duration);
+            return true;
+        }
+    }
+
+    private void ReplaceVariableValue(
+        Entry entry,
+        TValue value,
+        long weight,
+        long now,
+        TimeSpan duration
+    )
+    {
+        TValue old = entry.ImmutableStrongValue;
+        entry.SharedTask = null;
+        entry.SetPublication(value, weak: false, weight, now, duration);
+        QueueReplacementNotificationLocked(entry.StrongKey, old, weight);
     }
 
     // The transform still owns the validated key and entry. Keep the
@@ -291,32 +401,22 @@ internal sealed partial class CacheEngine<TKey, TValue>
             || entry.PolicyDetached
             || entry.PublicationPending
             || entry.ResidentWeight != weight
-            || !Monitor.TryEnter(_gate)
+            || entry.IsEvicted
         )
             return false;
 
-        try
-        {
-            if (entry.IsEvicted)
-                return false;
-
-            MarkDictionaryTransformMutation(key, entry.Hash);
-            TValue old = entry.ImmutableStrongValue;
-            long now = GetPublicationTimestamp();
-            bool reschedule =
-                duration == TimeSpan.MaxValue
-                || duration < GetRemainingDuration(entry, now, ExpirationKind.Variable);
-            entry.SharedTask = null;
-            entry.SetPublication(value, weak: false, weight, now, duration);
-            QueueReplacementNotificationLocked(entry.StrongKey, old, weight);
-            if (reschedule)
-                RescheduleEntryLocked(entry);
-            return true;
-        }
-        finally
-        {
-            Monitor.Exit(_gate);
-        }
+        // A later selection must acquire this same key before retirement.
+        // Only a shorter deadline needs a new wheel position. The journal
+        // carries that change when another thread owns the wheel.
+        MarkDictionaryTransformMutation(key, entry.Hash);
+        long now = GetPublicationTimestamp();
+        bool reschedule =
+            duration == TimeSpan.MaxValue
+            || duration < GetRemainingDuration(entry, now, ExpirationKind.Variable);
+        ReplaceVariableValue(entry, value, weight, now, duration);
+        if (reschedule)
+            RescheduleEntryLocked(entry);
+        return true;
     }
 
     private TimeSpan ComputeCreateDuration(TKey key, TValue value) =>
@@ -608,7 +708,6 @@ internal sealed partial class CacheEngine<TKey, TValue>
             return;
         }
 
-        TimeSpan remaining;
         bool collected;
         lock (entry.Sync)
         {
@@ -626,20 +725,28 @@ internal sealed partial class CacheEngine<TKey, TValue>
                 _fixedExpiration!.Schedule((TimedEntry)entry);
                 return;
             }
-            remaining = collected
-                ? TimeSpan.Zero
-                : GetRemainingDuration(entry, _expirationTimestamp, ExpirationKind.Variable);
+            if (!collected)
+            {
+                // Publish the wheel position with the exact deadline we
+                // sampled. A concurrent edit can then rely on that visit.
+                var wheel = _expirationWheel!;
+                var remaining = GetRemainingDuration(
+                    entry,
+                    _expirationTimestamp,
+                    ExpirationKind.Variable
+                );
+                ScheduleDeadlineLocked(
+                    wheel,
+                    entry,
+                    Math.Max(normalizedNow, wheel.CurrentTime),
+                    remaining
+                );
+                return;
+            }
         }
 
-        if (collected)
-        {
-            RetireExpirationNodeLocked(entry);
-            RemoveCurrentEntryLocked(entry, collected: true);
-            return;
-        }
-
-        var wheel = _expirationWheel!;
-        ScheduleDeadlineLocked(wheel, entry, Math.Max(normalizedNow, wheel.CurrentTime), remaining);
+        RetireExpirationNodeLocked(entry);
+        RemoveCurrentEntryLocked(entry, collected: true);
     }
 
     private void ScheduleDeadlineLocked(

@@ -134,6 +134,50 @@ public sealed class ConcurrentMutationTests
     }
 
     [Test]
+    public async Task AFullStripeDelaysPublicationButCanStartAnUntimedLoad()
+    {
+        var gates = new Gates();
+        using var cache = Create(gates);
+        await using var held = new BlockingTestHook(Watchdog);
+        gates.Maintenance = held.Invoke;
+        Task cleanup = Start(cache.CleanUp);
+        Task? load = null;
+        int calls = 0;
+        try
+        {
+            await held.Entered.WaitAsync(Watchdog);
+            load = Start(() =>
+            {
+                for (int i = 0; i < 4; i++)
+                {
+                    cache.Put(2, i);
+                    cache.Invalidate(2).Should().BeTrue();
+                }
+                cache
+                    .GetOrAdd(2, _ =>
+                    {
+                        Interlocked.Increment(ref calls);
+                        return 42;
+                    })
+                    .Should()
+                    .Be(42);
+            });
+            await gates.Full.Task.WaitAsync(Watchdog);
+            Volatile.Read(ref calls).Should().Be(1);
+            cache.TryGet(2, out _).Should().BeFalse();
+        }
+        finally
+        {
+            held.Release();
+            await Task.WhenAll(cleanup, load ?? Task.CompletedTask).WaitAsync(Watchdog);
+        }
+        held.TimedOut.Should().BeFalse();
+        cache.TryGet(2, out int value).Should().BeTrue();
+        value.Should().Be(42);
+        Check(cache);
+    }
+
+    [Test]
     public async Task AnInlineAdmissionCannotBlockTheWriterOfItsVictim()
     {
         var gates = new Gates();

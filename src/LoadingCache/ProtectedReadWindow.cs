@@ -34,12 +34,12 @@ internal sealed class ProtectedReadWindow(WindowTinyLfuPolicy<PolicyEntry> polic
 
     // A shift to a scan may produce no more hits. Limit the delay to one
     // protected segment's worth of admissions even in that case.
-    internal void OnAdmission()
+    internal void OnAdmission(bool renew = true)
     {
         if (_span != 0 && ++_admissions == AdmissionsPerSlot)
         {
             _admissions = 0;
-            ConsumeFirst(renew: true);
+            ConsumeFirst(renew);
         }
     }
 

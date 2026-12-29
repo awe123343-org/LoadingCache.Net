@@ -101,7 +101,28 @@ internal class PolicyEntry(uint hash = 0) : PolicyNode<PolicyEntry>(1, hash)
     // links it updates, without visiting the value half of a new entry.
     internal bool Retired;
 
-    internal long LatestWeight => PublishedWeight;
+    private ushort _published = 1;
+
+    // Publish a wide payload before its marker. A concurrent policy reader
+    // that saw an earlier marker can still read that complete payload.
+    internal long LatestWeight
+    {
+        get
+        {
+            ushort weight = Volatile.Read(ref _published);
+            return weight == ushort.MaxValue ? WidePublication : weight;
+        }
+        private protected set
+        {
+            if ((ulong)value < ushort.MaxValue)
+                Volatile.Write(ref _published, (ushort)value);
+            else
+            {
+                WidePublication = value;
+                Volatile.Write(ref _published, ushort.MaxValue);
+            }
+        }
+    }
 
     private volatile Admission _admission;
 
@@ -109,6 +130,7 @@ internal class PolicyEntry(uint hash = 0) : PolicyNode<PolicyEntry>(1, hash)
     {
         None,
         Admitted,
+        Readmitted,
         Evicted,
     }
 
@@ -124,11 +146,26 @@ internal class PolicyEntry(uint hash = 0) : PolicyNode<PolicyEntry>(1, hash)
     // collector one reference to relocate for every survivor.
     internal PolicyNode<PolicyEntry>? Node
     {
-        get => _admission == Admission.Admitted ? Readmitted ?? this : null;
+        get =>
+            _admission switch
+            {
+                Admission.Admitted => this,
+                Admission.Readmitted => Readmitted,
+                _ => null,
+            };
         set
         {
-            _admission = value is null ? Admission.None : Admission.Admitted;
-            Readmitted = ReferenceEquals(value, this) ? null : value;
+            if (value is not null && !ReferenceEquals(value, this))
+            {
+                Readmitted = value;
+                _admission = Admission.Readmitted;
+            }
+            else
+            {
+                if (_admission == Admission.Readmitted)
+                    Readmitted = null;
+                _admission = value is null ? Admission.None : Admission.Admitted;
+            }
         }
     }
 }

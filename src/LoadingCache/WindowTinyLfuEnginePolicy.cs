@@ -67,6 +67,8 @@ internal sealed class WindowTinyLfuEnginePolicy : IDisposable
     private int _nextRecent;
     private ProtectedReadWindow? _protectedReads;
     private bool _observeProtected;
+    private bool _windowTailHit;
+    private int _establishedReads;
 
     internal WindowTinyLfuEnginePolicy(
         long maximum,
@@ -141,6 +143,7 @@ internal sealed class WindowTinyLfuEnginePolicy : IDisposable
         {
             ResetReadBurstLocked();
             FlushRecentLocked();
+            _establishedReads = 0;
             _protectedReads?.Replay();
             FlushWritesLocked();
             DrainAccessesLocked(MaximumReadDrainPerPass);
@@ -348,10 +351,10 @@ internal sealed class WindowTinyLfuEnginePolicy : IDisposable
             FlushRecentLocked();
         if (!_pendingAccesses.HasPublished)
             return;
+        _windowTailHit = false;
         _observeProtected =
-            _unitWeight
-            && _coldStartEnabled
-            && _policy.ProtectedMaximum >= ProtectedReadWindow.MinimumProtectedSize;
+            _policy.ProtectedMaximum >= ProtectedReadWindow.MinimumProtectedSize
+            && (_unitWeight || _policy.ResidentCount >= ProtectedReadWindow.MinimumProtectedSize);
         try
         {
             DrainAccessesLocked(MaximumReadDrainPerPass);
@@ -360,7 +363,7 @@ internal sealed class WindowTinyLfuEnginePolicy : IDisposable
         {
             _observeProtected = false;
         }
-        if (inline)
+        if (inline && (_unitWeight || _windowTailHit))
             EnableRecentIfEligible();
     }
 
@@ -379,11 +382,43 @@ internal sealed class WindowTinyLfuEnginePolicy : IDisposable
 
     private void EnableRecentIfEligible()
     {
-        if (_unitWeight && _readMode == Buffered && _policy.WindowMaximum >= 2 * RecentCapacity)
+        if (
+            _readMode == Buffered
+            && (_unitWeight ? _policy.WindowMaximum : _policy.PositiveWindowCount)
+                >= 2 * RecentCapacity
+        )
         {
             _recent ??= new PolicyEntry?[RecentCapacity];
             Volatile.Write(ref _readMode, Recent);
         }
+    }
+
+    // Weight can move a whole prefix of the window into probation. Replay
+    // before any of those candidates can pass a counted hit. The walk is
+    // bounded even for a single insertion as large as the whole cache.
+    private bool WeightedAdmissionNeedsReplay(long weight)
+    {
+        long window = _policy.WindowWeight;
+        if (
+            _policy.ResidentCount >= _maximumResidentCount
+            || weight > Maximum - window
+            || weight > long.MaxValue - _policy.WeightedSize
+            || window > _policy.WindowMaximum
+        )
+            return true;
+
+        long transfer = weight - (_policy.WindowMaximum - window);
+        var candidate = _policy.FirstWeightedCandidate;
+        int budget = RecentCapacity;
+        while (transfer > 0)
+        {
+            if (candidate is null || candidate.Value.Observed < 0 || budget-- == 0)
+                return true;
+            transfer -= candidate.Weight;
+            if (transfer > 0)
+                candidate = candidate.PositiveNext;
+        }
+        return false;
     }
 
     // Follow the latest state of one identity. A retired publish cancels even
@@ -406,14 +441,23 @@ internal sealed class WindowTinyLfuEnginePolicy : IDisposable
         if (token.Node is { } current)
         {
             if (current.Weight != weight)
+            {
+                FlushRecentLocked();
                 FinishAdmissionLocked(current, _policy.UpdateWeightDeferred(current, weight));
+            }
             return;
         }
-        _protectedReads?.OnAdmission();
+        _protectedReads?.OnAdmission(
+            _coldStartEnabled || _establishedReads >= MaximumReadDrainPerPass
+        );
         if (_readMode == Recent)
         {
             ReplayRecentLocked(_nextRecent);
-            if (_policy.WindowHead?.Value.Observed is < 0)
+            if (
+                _unitWeight
+                    ? _policy.WindowHead?.Value.Observed is < 0
+                    : WeightedAdmissionNeedsReplay(weight)
+            )
                 FlushRecentLocked();
         }
         var node = NewNode(token, weight);
@@ -460,7 +504,7 @@ internal sealed class WindowTinyLfuEnginePolicy : IDisposable
             && _unitWeight
             && _writeCapacityPressure != 0
             && _pendingWrites.Queued == 0
-            && token.OwnerId == 0
+            && token.Owner is null
             && token.PendingPolicyWrites == 0
             && !_evictionPending
             && !_readDrainRequested
@@ -1085,7 +1129,7 @@ internal sealed class WindowTinyLfuEnginePolicy : IDisposable
     // An entry is its own first node. A retired node cannot be admitted again.
     private static PolicyNode<PolicyEntry> NewNode(PolicyEntry token, long weight)
     {
-        if (token.OwnerId != 0)
+        if (token.Owner is not null)
             return new PolicyNode<PolicyEntry>.Standalone(token, weight, token.Hash);
         token.SetWeight(weight);
         return token;
@@ -1146,6 +1190,7 @@ internal sealed class WindowTinyLfuEnginePolicy : IDisposable
         _recent = null;
         _nextRecent = 0;
         _protectedReads = null;
+        _establishedReads = 0;
         WindowTinyLfuPolicy<PolicyEntry> replacement = CreatePolicy();
         while (_policy.RetireFirst() is { } node)
         {
@@ -1173,6 +1218,22 @@ internal sealed class WindowTinyLfuEnginePolicy : IDisposable
     {
         if (token.Node is { IsAlive: true } node)
         {
+            // A run of existing protected hits identifies a stable working
+            // set. A promotion or window hit needs immediate recency feedback.
+            // Plain caches retain their original cold-start policy.
+            if (!_coldStartEnabled)
+            {
+                if (node.Queue != PolicyQueue.Protected)
+                {
+                    _establishedReads = 0;
+                    // Check before RecordAccess moves the node. An access at
+                    // the newest end gives evidence of recent reuse.
+                    if (!_unitWeight && node is { Queue: PolicyQueue.Window, Next: null })
+                        _windowTailHit = true;
+                }
+                else if (_establishedReads < MaximumReadDrainPerPass)
+                    _establishedReads++;
+            }
             // A saturated counter or lost CAS can reach the ordinary ring.
             // Consume its completed hits but keep a protected slot armed.
             int hits = 1;
@@ -1190,6 +1251,7 @@ internal sealed class WindowTinyLfuEnginePolicy : IDisposable
             if (
                 _policy.RecordAccess(node, hits)
                 && _observeProtected
+                && (_coldStartEnabled || _establishedReads >= MaximumReadDrainPerPass)
                 && stamp >= 0
                 && node.Queue == PolicyQueue.Protected
                 && token.Generation == 0

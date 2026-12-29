@@ -520,9 +520,9 @@ internal sealed partial class CacheEngine<TKey, TValue>
                 );
                 using (EnterFlight(flight, 1))
                 {
-                    // All deadline commits take the engine gate. Validate
-                    // before claiming terminal ownership so a timeout or
-                    // shutdown can still win during the next callback.
+                    // A refresh forces deadline edits through the same key.
+                    // Validate before claiming terminal ownership so a timeout
+                    // or shutdown can still win during the next callback.
                     if (
                         _expiry is not null
                         && _disposed == 0

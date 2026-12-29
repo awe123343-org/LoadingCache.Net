@@ -357,6 +357,18 @@ internal sealed partial class CacheEngine<TKey, TValue>
         return true;
     }
 
+    // A captured journal can admit up to half its ring while the other
+    // half refills. Allow that much expiry work per contributing stripe.
+    // Head and Cut belong to the policy owner, even as Tail advances.
+    private int ExpirationBudgetForBatch()
+    {
+        int budget = 0;
+        foreach (var stripe in _stripes)
+            if (stripe.Head != stripe.Cut)
+                budget += _stripeCapacity / 2;
+        return Math.Clamp(budget, ExpirationAdvanceBudget, MaxConcurrentWriteCapacity / 2);
+    }
+
     private void Replay(KeyStripe stripe)
     {
         var changes = stripe.Changes;

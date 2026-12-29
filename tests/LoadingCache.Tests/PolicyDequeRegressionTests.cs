@@ -6,6 +6,88 @@ namespace LoadingCache.Tests;
 public sealed class PolicyDequeRegressionTests
 {
     [Test]
+    [MatrixDataSource]
+    public void OnlySustainedReuseCanDisplaceAnOldProtectedSet(
+        [Matrix(false, true)] bool unitWeight,
+        [Matrix(false, true)] bool reuseWindow,
+        [Matrix(1, 4)] int hits
+    )
+    {
+        const int capacity = 1024;
+        int weight = unitWeight ? 1 : 2;
+        var direct = Replay(fast: true);
+        var general = Replay(fast: false);
+        direct.Should().Equal(general);
+
+        List<int> Replay(bool fast)
+        {
+            var policy = new WindowTinyLfuPolicy<int>(
+                capacity * weight,
+                seed: 919,
+                maximumCount: capacity * weight,
+                unitWeight: unitWeight
+            );
+            var victims = new List<int>();
+            var zero = new PolicyNode<int>.Standalone(-1, 0, 713);
+            if (!unitWeight)
+                policy.Add(zero);
+            int next = 0;
+            PolicyNode<int> NewNode()
+            {
+                int id = next++;
+                return new PolicyNode<int>.Standalone(
+                    id,
+                    weight,
+                    unchecked((uint)id * 0x9E3779B9u)
+                );
+            }
+
+            void Insert()
+            {
+                var node = NewNode();
+                if (!fast)
+                    victims.Add(policy.Add(node).Single().Value);
+                else if (unitWeight)
+                    victims.Add(policy.AdmitOne(node).Value);
+                else
+                {
+                    policy.AddDeferred(node);
+                    policy.TryFinishWeightedAdmission(out var victim).Should().BeTrue();
+                    victims.Add(victim!.Value);
+                }
+            }
+
+            for (int i = 0; i < capacity; i++)
+                policy.Add(NewNode());
+            Insert();
+            var old = policy.Snapshot(false, capacity / 2);
+            foreach (var node in old)
+                policy.RecordAccess(node, hits);
+            if (reuseWindow)
+                policy.RecordAccess(
+                    policy
+                        .Snapshot(true, capacity * 2)
+                        .First(n => n.Queue == PolicyQueue.Window && n.Weight > 0)
+                );
+            if (!unitWeight)
+                policy.RecordAccess(zero, 2048);
+
+            // A full probe followed by a scan. Promotions alone can come
+            // from a cycle, and a zero-weight key cannot demonstrate reuse.
+            for (int i = 0; i < capacity / 4; i++)
+                Insert();
+            old.Should().OnlyContain(n => n.IsAlive);
+            for (int i = 0; i < capacity; i++)
+                Insert();
+            old.Count(n => !n.IsAlive).Should().Be(reuseWindow && hits == 1 ? capacity / 4 : 0);
+            if (!unitWeight)
+                zero.IsAlive.Should().BeTrue();
+            policy.AssertInvariants();
+            return victims;
+        }
+    }
+
+    [Test]
     [Arguments(7, 5)]
     [Arguments(128, 512)]
     public void WeightedAdmissionMatchesFullReplayAcrossMultipleVictims(int maximum, int limit)

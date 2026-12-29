@@ -108,8 +108,8 @@ internal sealed partial class CacheEngine<TKey, TValue>
         // retirement attempt or block repaired without a due candidate.
         internal void Advance(CacheEngine<TKey, TValue> owner, long now, bool opportunistic)
         {
-            int budget = ExpirationAdvanceBudget;
-            while (budget > 0)
+            int budget = 0;
+            while (true)
             {
                 Durations limits = Volatile.Read(ref owner._durations);
                 bool afterAccess;
@@ -125,8 +125,17 @@ internal sealed partial class CacheEngine<TKey, TValue>
                     afterAccess = true;
                 else
                     break;
+                // Check the journals only once, after finding a due bound.
+                if (budget == 0)
+                    budget =
+                        opportunistic && owner._batchVictims
+                            ? owner.ExpirationBudgetForBatch()
+                            : ExpirationAdvanceBudget;
                 long duration = afterAccess ? limits.Access : limits.Write;
-                if (!SweepBlock(owner, now, afterAccess, duration, opportunistic, ref budget))
+                if (
+                    !SweepBlock(owner, now, afterAccess, duration, opportunistic, ref budget)
+                    || budget == 0
+                )
                     return;
             }
         }

@@ -90,15 +90,30 @@ collapse guard still uses M. See the
 
 Keep fractional steps; truncate only the integer adjustment. A permanent one-unit minimum would prevent convergence. Long sample counters need checked/saturating arithmetic and reset at the threshold. Insufficient samples do not choose a new direction, but existing residual transfers can progress.
 
-Growth quota is `min(adjustment,P)`; shrink quota is `min(-adjustment,W-1)`. Move whole nodes from probation (then protected where allowed) into the window, or window LRU into probation; demote protected overflow first. Charge full weight, never split nodes. A too-heavy head may permit the other upstream-defined head, not an unbounded search. Roll back unapplied capacity changes and retain signed residual work, including across maintenance without a fresh sample.
+Growth quota is `min(adjustment,P)`. Shrink quota reserves at least one
+unit in the window. [ADR 0024](0024-weighted-admission-and-renewal.md)
+reserves a whole positive mapping in a large weighted window when one
+is present. Demote protected overflow first. Transfer whole nodes from
+probation or protected to the window, or from the window to probation.
+Roll back unused quota. A budget cutoff carries signed work into the
+next pass. An empty source or a head heavier than the remaining quota
+ends the transfer so it cannot block future samples.
 
-A transfer visits at most 1,000 nodes and the caller's remaining maintenance budget, including demotions and zero-weight scans. Preserve incomplete work and re-arm; repeated quiescent cleanup converges. Engine removal always checks the exact node/generation.
+A transfer visits at most 1,000 nodes and respects the caller's remaining
+maintenance budget, including demotions. The positive order skips runs
+of zero weights. Engine removal always checks the exact node and generation.
 
 Runtime resize scales the existing split then clamps legal geometry, rather than resetting every increase to 1%. Reinitialise step/sample and discard residuals from the old geometry. This is a local contract, not exact upstream resize equivalence.
 
 ## Sketch and admission
 
-Four packed 4-bit saturating counters estimate frequency by their minimum, capped at 15. Accept a candidate with greater frequency than the victim. Otherwise accept with probability 1/128 only when candidate frequency≥6; reject low-frequency ties. Use a per-cache BCL random source and reproducible internal test seeds; neither public fixed seeds nor low LCG bits provide HashDoS protection.
+Four packed 4-bit saturating counters estimate frequency by their minimum, capped at 15. In an ordinary contest, accept a candidate with greater frequency than the victim. Otherwise accept with probability 1/128 only when candidate frequency≥6. Reject low-frequency ties. Use a per-cache BCL random source and reproducible internal test seeds. Neither public fixed seeds nor low LCG bits provide HashDoS protection.
+
+In 0.9 the adaptive policy can temporarily displace the oldest
+positive protected entry when probation promotions and window reuse
+indicate a change of working set. [ADR 0024](0024-weighted-admission-and-renewal.md#recognise-a-change-of-working-set)
+defines the bounded exception and its reset conditions. The sketch
+continues to age normally throughout.
 
 Hash arithmetic explicitly wraps with `unchecked`. Age every nibble by halving, correct observation count for odd counters and clamp it non-negative. When shrinking the sample, set count to `min(count,S-1)` to retain ageing progress and avoid premature or unreachable reset under repeated weighted estimates.
 

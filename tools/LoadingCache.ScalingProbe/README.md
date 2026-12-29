@@ -66,7 +66,7 @@ and reports key survival, so it runs directly through the probe.
 
 ## Capacity pressure and misses
 
-`stream-get|stream-put capacity warmups runs workers additions [readsPerAddition [ttl|tti|weight|eviction|shared]]` visits
+`stream-get|stream-put capacity warmups runs workers additions [readsPerAddition [ttl|tti|weight|weight-ttl|eviction] [shared]]` visits
 preallocated, distinct reference keys. By default each sample starts with a new
 size-bounded cache and twice its capacity in seed insertions, followed by
 cleanup and an exact occupancy check. Workers start together and receive
@@ -86,15 +86,16 @@ two up to 32 that fits the worker's history, including the current key.
 The JVM uses the identical sequence with `getIfPresent`. A lookup miss
 never runs the loader.
 
-The optional final argument enables one feature in both LoadingCache and Caffeine.
+The optional mode after the read count configures both LoadingCache and Caffeine.
 `ttl` and `tti` set a one-hour lifetime on the production clock so churn exercises
 timer maintenance without expiring the working set. `weight` assigns weight two
 to every mapping with a budget of twice the capacity and checks the final weight.
 The LoadingCache count limit is twice the capacity and cannot bind first.
+`weight-ttl` combines that same weight budget with one-hour write expiration.
 `eviction` checks one synchronous atomic counter increment for every eviction,
 including the seed insertions. Guava accepts only the original streams.
 
-`shared` directs lookups to the same hot set for every worker. Supply
+Append `shared` with or without a mode to direct every worker to the same hot set. Supply
 at least one read and a power-of-two capacity of at least eight. Fill to
 capacity once and touch the first eighth of the seed keys twice, draining
 every 16 accesses and at the end. A larger batch can lose observations
@@ -125,6 +126,8 @@ dotnet "$probe" stream-put 65536 4 5 1 262144
 dotnet "$probe" stream-get 65536 4 5 10 131072 7
 dotnet "$probe" stream-put 65536 4 5 10 131072 7
 dotnet "$probe" stream-get 65536 3 5 10 1048576 7
+dotnet "$probe" stream-put 65536 8 9 1 1048576 7 weight-ttl
+dotnet "$probe" stream-get 65536 8 9 10 1048576 7 weight-ttl shared
 dotnet "$probe" await-miss 327680 9 5 off
 dotnet "$probe" task-miss 327680 9 5 off
 ```

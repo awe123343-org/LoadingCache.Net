@@ -457,6 +457,65 @@ public sealed class DynamicExpirationTests
     }
 
     [Test]
+    [Arguments(false, 1)]
+    [Arguments(true, 1)]
+    [Arguments(false, 256)]
+    [Arguments(true, 256)]
+    public async Task ExpirationKeepsPaceWithCapturedPublications(bool access, int writes)
+    {
+        var clock = new FakeTimeProvider();
+        await using var paused = new BlockingTestHook(Watchdog);
+        Action? onPass = null;
+        await using var engine = Create(
+            clock,
+            new LoadingCacheTestHooks
+            {
+                BeforePolicyMaintenance = () => Interlocked.Exchange(ref onPass, null)?.Invoke(),
+                WritePacingClock = new FakeTimeProvider(),
+                InitialWriteCursor = int.MaxValue - 1,
+            },
+            maximumSize: 65_536
+        );
+        Policy(engine, access).SetDuration(Second);
+        for (int key = 0; key < 1024; key++)
+            engine.Put(key, key);
+
+        // The initial cleanup has already sampled the clock. Keep the
+        // consumer parked while a burst fills the previously empty journals.
+        onPass = paused.Invoke;
+        var cleanup = Task.Run(engine.CleanUp);
+        try
+        {
+            await paused.Entered.WaitAsync(Watchdog);
+            clock.Advance(Second);
+            await Task.Run(() =>
+                {
+                    for (int key = 1024; key < 1024 + writes; key++)
+                        engine.Put(key, key);
+                })
+                .WaitAsync(Watchdog);
+            cleanup.IsCompleted.Should().BeFalse();
+        }
+        finally
+        {
+            paused.Release();
+            await cleanup.WaitAsync(Watchdog);
+        }
+        paused.TimedOut.Should().BeFalse();
+
+        // Reading the applied weight replays one batch. It does not run
+        // an additional, explicit expiration pass.
+        engine.GetStatistics().WriteBufferBacklog.Should().Be(writes);
+        int expired = writes == 1 ? 128 : 1024;
+        engine.Policy.Eviction!.WeightedSize.Should().Be(1024 - expired + writes);
+        engine.GetStatistics().ExpiredRemovals.Should().Be(expired);
+        engine.GetStatistics().WriteBufferBacklog.Should().Be(0);
+        engine.Policy.TryGetQuietly(1024, out int fresh).Should().BeTrue();
+        fresh.Should().Be(1024);
+        engine.AssertInvariants();
+    }
+
+    [Test]
     public async Task ScheduledPublicationsCanFinishAheadOfPolicyReplay()
     {
         var clock = new FakeTimeProvider();

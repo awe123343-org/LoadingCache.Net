@@ -1,19 +1,8 @@
 namespace LoadingCache.Policy;
 
-internal static class PolicyOwnerIds
-{
-    // Zero marks an unclaimed node. Every clear and dispose retires its
-    // nodes, so an identity reused after 2^32 policies has no live holder.
-    internal static uint Next()
-    {
-        uint id;
-        do id = Interlocked.Increment(ref _next);
-        while (id == 0);
-        return id;
-    }
-
-    private static uint _next;
-}
+// One token per policy. A mapping names the token directly unless it
+// needs space for wide weights, sparse links or a second admission.
+internal class PolicyOwner;
 
 internal enum PolicyQueue : byte
 {
@@ -56,19 +45,10 @@ internal abstract class PolicyNode<T>
 
     internal abstract T Value { get; }
 
-    // Unit-weight nodes need no weight metadata. A weighted publication
-    // can be ahead of its replay, so those two weights are independent.
-    internal long Weight => _weights?.Applied ?? 1;
-
-    private protected long PublishedWeight
-    {
-        get => _weights?.Published ?? 1;
-        set
-        {
-            if (value != 1 || _weights is not null)
-                Weights.Published = value;
-        }
-    }
+    // The policy owns the applied weight. The key owner may already have
+    // published the next weight. Reserve one value for the full Int64 range.
+    private ushort _applied;
+    internal long Weight => _applied == ushort.MaxValue ? WeightsIfPresent!.Applied : _applied;
 
     internal uint Hash { get; private protected set; }
 
@@ -82,64 +62,110 @@ internal abstract class PolicyNode<T>
 
     internal bool IsCandidate { get; set; }
 
-    internal uint OwnerId { get; private set; }
+    internal PolicyOwner? Owner =>
+        _state switch
+        {
+            WeightState weight => weight.Owner,
+            var owner => owner,
+        };
 
-    // Only weighted policies need independent orders that skip zero weights.
-    // Unit entries leave this unset unless they are admitted a second time.
-    // Weight changes can cross zero repeatedly during one node's lifetime.
-    private sealed class WeightState
+    // Only wide weights, jumps across zero-weight runs and re-admission
+    // need extra storage. A publication and a policy edit can race to
+    // install it. Once installed it stays with the identity.
+    private sealed class WeightState(PolicyOwner? owner) : PolicyOwner
     {
+        internal PolicyOwner? Owner = owner;
         internal long Applied = 1;
         internal long Published = 1;
-        internal PolicyNode<T>? Previous;
-        internal PolicyNode<T>? Next;
+        internal PolicyNode<T>? Partner;
         internal PolicyNode<T>? Readmitted;
     }
 
-    private WeightState? _weights;
+    private PolicyOwner? _state;
+    private WeightState? WeightsIfPresent => _state as WeightState;
 
-    // The key owner publishes a weight while the policy owner applies one.
-    private WeightState Weights =>
-        _weights ?? Interlocked.CompareExchange(ref _weights, new WeightState(), null) ?? _weights;
+    private WeightState Weights
+    {
+        get
+        {
+            var state = Volatile.Read(ref _state);
+            while (state is not WeightState)
+            {
+                var extra = new WeightState(state);
+                var prior = Interlocked.CompareExchange(ref _state, extra, state);
+                if (ReferenceEquals(prior, state))
+                    return extra;
+                state = prior;
+            }
+            return (WeightState)state;
+        }
+    }
+
+    private protected long WidePublication
+    {
+        get => Volatile.Read(ref WeightsIfPresent!.Published);
+        set => Volatile.Write(ref Weights.Published, value);
+    }
 
     // A second admission is rare and only happens on the coordinated path.
     private protected PolicyNode<T>? Readmitted
     {
-        get => _weights?.Readmitted;
+        get => WeightsIfPresent?.Readmitted;
         set
         {
-            if (value is not null || _weights is not null)
+            if (value is not null || WeightsIfPresent is not null)
                 Weights.Readmitted = value;
         }
     }
 
-    internal PolicyNode<T>? PositivePrevious
+    // A closed run of two or more zeros pairs its endpoints. The
+    // trailing run is open until a positive node follows it.
+    internal PolicyNode<T>? ZeroPartner
     {
-        get => _weights?.Previous;
-        set => _weights!.Previous = value;
+        get => WeightsIfPresent?.Partner;
+        set
+        {
+            if (value is not null || WeightsIfPresent is not null)
+                Weights.Partner = value;
+        }
     }
+
+    internal PolicyNode<T>? PositivePrevious =>
+        Weight == 0 ? null
+        : Previous is { Weight: 0 } zero ? (zero.ZeroPartner ?? zero).Previous
+        : Previous;
 
     internal PolicyNode<T>? PositiveNext
     {
-        get => _weights?.Next;
-        set => _weights!.Next = value;
+        get
+        {
+            if (Weight == 0)
+                return null;
+            if (Next is not { Weight: 0 } zero)
+                return Next;
+            var next = (zero.ZeroPartner ?? zero).Next;
+            // A second zero without a jump belongs to the open suffix.
+            return next is { Weight: 0 } ? null : next;
+        }
     }
 
-    internal void Claim(uint ownerId, bool unitWeight)
+    internal void Claim(PolicyOwner owner, bool unitWeight)
     {
-        if (ownerId == 0)
-        {
-            ArgumentOutOfRangeException.ThrowIfZero(ownerId);
-        }
-
-        if (OwnerId != 0 || !IsAlive || Queue != PolicyQueue.None)
-        {
+        if (Queue != PolicyQueue.None)
             throw new InvalidOperationException("A policy node can only be added once.");
-        }
 
-        if (!unitWeight)
-            _ = Weights;
-        OwnerId = ownerId;
+        // Unit mappings have no producer-side weight changes.
+        if (unitWeight && _state is null)
+        {
+            _state = owner;
+            return;
+        }
+        var state = _state ?? Interlocked.CompareExchange(ref _state, owner, null);
+        if (state is null)
+            return;
+        if (state is not WeightState { Owner: null } extra)
+            throw new InvalidOperationException("A policy node can only be added once.");
+        extra.Owner = owner;
     }
 
     internal void SetWeight(long weight)
@@ -153,8 +179,13 @@ internal abstract class PolicyNode<T>
             );
         }
 
-        if (weight != 1 || _weights is not null)
+        if (weight < ushort.MaxValue)
+            _applied = (ushort)weight;
+        else
+        {
             Weights.Applied = weight;
+            _applied = ushort.MaxValue;
+        }
     }
 
     // Only the engine can reclaim the storage of an unobserved
@@ -164,29 +195,21 @@ internal abstract class PolicyNode<T>
         System.Diagnostics.Debug.Assert(
             Queue == PolicyQueue.Retired
                 && Previous is null
-                && _weights?.Previous is null
-                && _weights?.Next is null
-                && _weights?.Readmitted is null
+                && WeightsIfPresent?.Partner is null
+                && WeightsIfPresent?.Readmitted is null
         );
-        if (_weights is not null)
-        {
-            _weights.Published = 1;
-            _weights.Applied = 1;
-        }
+        _applied = 1;
         Next = null;
         Queue = PolicyQueue.None;
-        OwnerId = 0;
+        _state = null;
     }
 
     internal void Retire()
     {
         // Retired nodes can still participate in removal notifications or
         // weight accounting. Release neighbours but retain the final weights.
-        if (_weights is { } weights)
-        {
-            weights.Previous = null;
-            weights.Next = null;
-        }
+        if (WeightsIfPresent is { } weights)
+            weights.Partner = null;
         IsCandidate = false;
         Queue = PolicyQueue.Retired;
         Previous = null;

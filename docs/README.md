@@ -18,9 +18,10 @@ The [changelog](../CHANGELOG.md) covers behaviour changes. Follow the
 
 ## Performance and qualification
 
+- [0.9 Server GC results](benchmarks/weighted-0.9/README.md), [admission quality](benchmarks/weighted-0.9/quality.csv) and [experiments](benchmarks/weighted-0.9/controls.md)
 - [0.8 Server GC results](benchmarks/churn-0.8/README.md), [fixed expiration and contention](benchmarks/churn-0.8/fixed-maintenance.md) and [Workstation GC checks](benchmarks/churn-0.8/workstation.md)
 - [0.7 results](benchmarks/foundation-0.7/candidate.md), [regressions](benchmarks/foundation-0.7/self.md) and [hit rates](benchmarks/foundation-0.7/policy.md)
-- [Release readiness](release-readiness.md), [0.8.0 release checks](benchmarks/churn-0.8/release.md) and [performance gates](v1-performance-gates.md)
+- [Release readiness](release-readiness.md), [0.9.0 release checks](benchmarks/weighted-0.9/release.md) and [performance gates](v1-performance-gates.md)
 - [Benchmark methodology and earlier studies](benchmark-methodology.md), [simulator results](simulator-results.md) and [benchmark tools](../benchmarks/LoadingCache.Benchmarks/README.md)
 
 ## Contributing and releasing
