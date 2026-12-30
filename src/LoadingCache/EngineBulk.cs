@@ -682,8 +682,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
             weigher is not null || expiry is not null ? new(output.Length) : null;
         foreach (var (key, value) in values)
         {
-            ArgumentNullException.ThrowIfNull(key);
-            ArgumentNullException.ThrowIfNull(value);
+            Validate(key, value);
             if (count == limit)
                 throw new InvalidOperationException(
                     $"A bulk loader returned more than {limit} distinct keys."
@@ -736,6 +735,14 @@ internal sealed partial class CacheEngine<TKey, TValue>
         }
         group.Publications = publications;
         return output[0];
+
+        static void Validate(TKey key, TValue value)
+        {
+            if (key is null)
+                throw new ArgumentNullException(nameof(key));
+            if (value is null)
+                throw new ArgumentNullException(nameof(value));
+        }
 
         static InvalidOperationException DuplicateBulkKey() =>
             new("A bulk loader returned duplicate comparer-equivalent keys.");

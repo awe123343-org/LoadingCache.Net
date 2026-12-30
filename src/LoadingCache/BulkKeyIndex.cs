@@ -48,12 +48,18 @@ internal sealed class BulkKeyIndex<TKey>
                     nameof(keys),
                     $"A bulk operation cannot examine more than {limit} input keys."
                 );
-            ArgumentNullException.ThrowIfNull(key);
+            Validate(key);
             index.Add(key, bound, initial != 0);
         }
         if (index._count != index._keys.Length)
             Array.Resize(ref index._keys, index._count);
         return index;
+    }
+
+    private static void Validate(TKey key)
+    {
+        if (key is null)
+            throw new ArgumentNullException(nameof(key));
     }
 
     internal int this[TKey key] =>
@@ -63,7 +69,7 @@ internal sealed class BulkKeyIndex<TKey>
 
     internal bool TryGetValue(TKey key, out int position)
     {
-        ArgumentNullException.ThrowIfNull(key);
+        Validate(key);
         position = _count == 0 ? -1 : Find(key, Bin(key));
         return position >= 0;
     }
