@@ -659,6 +659,43 @@ public sealed class EntryDirectoryTests
     }
 
     [Test]
+    [Arguments(0)]
+    [Arguments(1)]
+    public void AChangeInWeightMixCanOutgrowTheInitialDirectoryEstimate(int lighterWeight)
+    {
+        const int heavyCount = 8_192;
+        const int capacity = heavyCount * 4;
+        int transfers = 0;
+        using var engine = new CacheEngine<int, int>(
+            new CacheEngineOptions<int, int>
+            {
+                MaximumWeight = capacity,
+                MaximumResidentCount = capacity,
+                Weigher = static (_, value) => value,
+                Comparer = EqualityComparer<int>.Create(static (x, y) => x == y, static x => x / 2),
+                TestHooks = new LoadingCacheTestHooks { BeforeDirectorySwap = () => transfers++ },
+            }
+        );
+        for (int key = 0; key < heavyCount; key++)
+            engine.Put(key, 4);
+        engine.CleanUp();
+        int heavyTransfers = transfers;
+        heavyTransfers.Should().BePositive();
+        for (int key = 0; key < capacity; key++)
+            engine.Put(key, lighterWeight);
+        engine.CleanUp();
+
+        transfers.Should().BeGreaterThan(heavyTransfers);
+        engine.EstimatedCount.Should().Be(capacity);
+        for (int key = 0; key < capacity; key++)
+        {
+            engine.Policy.TryGetQuietly(key, out int actual).Should().BeTrue();
+            actual.Should().Be(lighterWeight);
+        }
+        engine.AssertInvariants();
+    }
+
+    [Test]
     [Arguments(16_384, 512)]
     [Arguments(32_768, 1024)]
     [Arguments(65_536, 2048)]

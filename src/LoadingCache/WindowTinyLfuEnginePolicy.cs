@@ -126,6 +126,17 @@ internal sealed class WindowTinyLfuEnginePolicy : IDisposable
 
     public long Maximum { get; private set; }
 
+    // Called only while checking directory capacity under the policy gate.
+    // A weight bound may fill long before the resident count limit.
+    internal int EstimateFullCount()
+    {
+        Debug.Assert(Monitor.IsEntered(_policyGate));
+        int limit = _maximumResidentCount.GetValueOrDefault();
+        if (_unitWeight || _policy.WeightedSize == 0)
+            return limit;
+        return (int)Math.Min(limit, (double)_policy.ResidentCount * Maximum / _policy.WeightedSize);
+    }
+
     internal bool IsSketchInitialized => Volatile.Read(ref _policy).IsSketchInitialized;
 
     public int ResidentCount

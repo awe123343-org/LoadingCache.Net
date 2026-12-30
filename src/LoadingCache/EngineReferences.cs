@@ -54,13 +54,22 @@ internal sealed partial class CacheEngine<TKey, TValue>
             }
         }
 
-        internal void CheckCapacity(Action? beforeSwap = null)
+        internal void CheckCapacity(Action? beforeSwap = null, int expectedCount = 0)
         {
             int count = Count;
-            if (count > _buckets.Length - (_buckets.Length >> 2))
-                Grow(count, beforeSwap);
-            else
+            if (count <= _buckets.Length - (_buckets.Length >> 2))
+            {
                 SetBudgets();
+                return;
+            }
+
+            // A grow holds every writer. Combine the last two transfers on
+            // a sustained fill, while keeping sparse directories proportional
+            // to actual occupancy. A poor estimate never limits admission.
+            if (count >= 1024 && count < expectedCount && expectedCount <= 3L * count)
+                Grow(expectedCount, beforeSwap, nearCapacity: true);
+            else
+                Grow(count, beforeSwap);
         }
 
         // Spend only currently unused space. A skewed stripe can ask
@@ -343,20 +352,14 @@ internal sealed partial class CacheEngine<TKey, TValue>
             Grow((long)Count + count);
         }
 
-        private void Grow(long requested, Action? beforeSwap = null)
+        private void Grow(long requested, Action? beforeSwap = null, bool nearCapacity = false)
         {
-            // The largest usable count is capacity - floor(capacity / 4).
-            int size = HashTableSizes.AtLeast((requested - 1) * 4 / 3 + 1);
-            if (_writers.Length > 1)
-            {
-                // Keep a prime number of buckets per writer so that
-                // regular strides still distribute inside each stripe.
-                long perStripe = HashTableSizes.AtLeast(
-                    (requested - 1) * 4 / (3 * _writers.Length) + 1
-                );
-                size = (int)
-                    Math.Min(Array.MaxLength & -_writers.Length, perStripe * _writers.Length);
-            }
+            // Keep a prime number of buckets per writer. The largest
+            // usable count is capacity - floor(capacity / 4).
+            int stripes = _writers.Length;
+            long minimum = (requested - 1) * 4 / (3 * stripes) + 1;
+            long perStripe = HashTableSizes.AtLeast(minimum, nearCapacity);
+            int size = (int)Math.Min(Array.MaxLength & -stripes, perStripe * stripes);
             if (size <= _buckets.Length)
             {
                 foreach (var writer in _writers)
@@ -378,6 +381,16 @@ internal sealed partial class CacheEngine<TKey, TValue>
             Volatile.Write(ref _growing, next);
             foreach (var first in _buckets)
             {
+                if (first is null)
+                    continue;
+                if (first.HashNext is null)
+                {
+                    ref var target = ref next[Index(first.Hash, size)];
+                    if (target is not null)
+                        Volatile.Write(ref first.HashNext, target);
+                    Volatile.Write(ref target, first);
+                    continue;
+                }
                 int depth = 0;
                 for (var current = first; current is not null; current = current.HashNext)
                     bin[depth++] = current;

@@ -250,7 +250,10 @@ internal sealed partial class CacheEngine<TKey, TValue>
                 return;
             try
             {
-                _entries.CheckCapacity(_testHooks?.BeforeDirectorySwap);
+                _entries.CheckCapacity(
+                    _testHooks?.BeforeDirectorySwap,
+                    _policy.EstimateFullCount()
+                );
             }
             catch (OutOfMemoryException)
             {
