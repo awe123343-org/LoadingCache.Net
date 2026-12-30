@@ -79,10 +79,24 @@ internal class LoadCompletion<TValue>
             if (_completed)
                 return SharedTask;
 
-            var waiter = new Waiter(this) { Next = _first };
-            if (_first is not null)
-                _first.Previous = waiter;
-            _first = waiter;
+            // Equal tokens can span a source reset. Only share the
+            // pending result if we can replace its live registration.
+            Waiter waiter;
+            if (
+                _first is { } head
+                && head.Registration.Token == token
+                && head.Registration.Unregister()
+            )
+            {
+                waiter = head;
+            }
+            else
+            {
+                waiter = new Waiter(this) { Next = _first };
+                if (_first is not null)
+                    _first.Previous = waiter;
+                _first = waiter;
+            }
             // Registration can immediately reenter Cancel. Link first,
             // so the same unlink works when cancellation has already won.
             waiter.Registration = token.UnsafeRegister(

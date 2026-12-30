@@ -621,6 +621,36 @@ public sealed class AsyncLoadOwnershipTests
         cache.ReservedLoadCount.Should().Be(0);
     }
 
+    [Test]
+    public async Task ResetSeparatesWaitersEvenWhenTheTokensCompareEqual()
+    {
+        using var request = new CancellationTokenSource();
+        var gate = new TaskCompletionSource<int>(
+            TaskCreationOptions.RunContinuationsAsynchronously
+        );
+        await using var cache = CacheBuilder
+            .Create<int, int>(64)
+            .RecordStatistics()
+            .BuildAsyncLoading((_, _) => gate.Task);
+
+        var original = cache.GetAsync(1, request.Token).AsTask();
+        request.TryReset().Should().BeTrue();
+        var next = cache.GetAsync(1, request.Token).AsTask();
+        var duplicate = cache.GetAsync(1, request.Token).AsTask();
+        var other = cache.GetAsync(1).AsTask();
+        await request.CancelAsync();
+
+        await AssertCanceled(next, request.Token);
+        await AssertCanceled(duplicate, request.Token);
+        original.IsCompleted.Should().BeFalse();
+        other.IsCompleted.Should().BeFalse();
+        gate.SetResult(23);
+        (await original.WaitAsync(Timeout)).Should().Be(23);
+        (await other.WaitAsync(Timeout)).Should().Be(23);
+        cache.Statistics.LoadsStarted.Should().Be(1);
+        cache.Statistics.CoalescedWaiters.Should().Be(3);
+    }
+
     private static async Task AssertCanceled(Task<int> task, CancellationToken token)
     {
         var canceled = await FluentActions
