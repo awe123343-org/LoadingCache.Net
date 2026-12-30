@@ -10,6 +10,60 @@ public sealed class FixedWritePublicationTests
     private static readonly TimeSpan TimeToLive = TimeSpan.FromSeconds(10);
 
     [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task AReadAcrossRefreshAndPutCannotReuseTheOriginalDeadline(bool access)
+    {
+        await using var timestamp = new BlockingTestHook(Watchdog);
+        var clock = new ReaderGatedTimeProvider(timestamp);
+        var engine = new CacheEngine<int, string>(
+            new CacheEngineOptions<int, string>
+            {
+                MaximumResidentCount = 1024,
+                MaximumWeight = 2048,
+                Weigher = static (_, _) => 2,
+                ExpireAfterWrite = access ? null : TimeToLive,
+                ExpireAfterAccess = access ? TimeToLive : null,
+                TimeProvider = clock,
+            }
+        );
+        await using var cache = CreateCache(engine, "initial", "refreshed");
+        cache.Put(1, "initial");
+        cache.TryGetTask(1, out var initial).Should().BeTrue();
+        clock.Advance(TimeSpan.FromSeconds(7));
+        var read = Task.Run(() =>
+            clock.ReadAtNextTimestamp(() => cache.TryGet(1, out var value) ? value : null)
+        );
+        try
+        {
+            // The reader has captured the original value and a null marker.
+            await timestamp.Entered.WaitAsync(Watchdog);
+            (await cache.RefreshAsync(1).AsTask().WaitAsync(Watchdog)).Should().Be("refreshed");
+            cache.TryGetTask(1, out var refreshed).Should().BeTrue();
+            clock.Advance(TimeSpan.FromSeconds(1));
+            cache.Put(1, "last");
+            cache.TryGetTask(1, out var last).Should().BeTrue();
+            (await initial!).Should().Be("initial");
+            (await refreshed!).Should().Be("refreshed");
+            (await last!).Should().Be("last");
+            // The marker is null again. Only the original deadline has passed.
+            clock.Advance(TimeSpan.FromSeconds(3));
+        }
+        finally
+        {
+            timestamp.Release();
+        }
+
+        (await read.WaitAsync(Watchdog)).Should().Be("last");
+        clock.Advance(TimeSpan.FromSeconds(7));
+        engine.Policy.TryGetQuietly(1, out _).Should().Be(access);
+        clock.Advance(TimeSpan.FromSeconds(3));
+        cache.TryGet(1, out _).Should().BeFalse();
+        engine.CleanUp();
+        engine.AssertInvariants();
+    }
+
+    [Test]
     [MatrixDataSource]
     public async Task RenewalFencesTheOldReadTaskAndTimer(
         [Matrix("write", "access", "both")] string expiration,

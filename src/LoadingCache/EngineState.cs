@@ -167,10 +167,10 @@ internal sealed partial class CacheEngine<TKey, TValue>
             }
         }
 
-        internal void RenewFixed(TValue value, long timestamp, bool useSnapshot)
+        internal void RenewFixed(TValue value, long timestamp)
         {
             SharedTask = null;
-            if (useSnapshot)
+            if (!SupportsAtomicStrongValue)
             {
                 PrepareWriteSnapshotUpdate();
                 SetPublication(value, false, ResidentWeight, timestamp, TimeSpan.MaxValue);
@@ -178,11 +178,12 @@ internal sealed partial class CacheEngine<TKey, TValue>
                 return;
             }
 
-            // Atomic manual values have no refresh or rollback. Close the
-            // current revision with a full fence before changing any field.
-            // Readers that see a conflict take the entry monitor. The next
-            // positive revision publishes all three fields together.
+            // This ordinary replacement cannot roll back. Close the revision
+            // before dropping a previous refresh snapshot or changing any
+            // payload. Readers validate both the marker and the revision.
             Interlocked.Exchange(ref DeadlineVersion, -1);
+            if (PublishedWrite is not null)
+                Volatile.Write(ref PublishedWrite, null);
             SetValue(value, weak: false);
             Volatile.Write(ref WriteTimestamp, timestamp);
             Volatile.Write(ref AccessTimestamp, timestamp);
@@ -191,10 +192,8 @@ internal sealed partial class CacheEngine<TKey, TValue>
 
         internal void PrepareWriteSnapshotUpdate()
         {
-            // Initial atomic fields are immutable until this full fence. Readers
-            // validate the null marker after acquiring both fields; subsequent
-            // mutations cannot become visible before the snapshot replaces it.
-            // Every update installs a new identity because access time is mutable.
+            // A refresh or rollback can pause with a partially updated value.
+            // Keep the last complete publication readable across that interval.
             Interlocked.Exchange(
                 ref PublishedWrite,
                 new FixedWritePublication(_strongValue, WriteTimestamp, updating: true)

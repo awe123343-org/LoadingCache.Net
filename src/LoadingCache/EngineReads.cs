@@ -65,12 +65,11 @@ internal sealed partial class CacheEngine<TKey, TValue>
         out bool refreshEligible
     )
     {
-        // A manual fixed deadline publishes readiness, renewal and
+        // A fixed deadline publishes readiness, renewal and
         // retirement with one version. Other modes retain the ready flag.
-        long revision =
-            _useFixedResidentReads && !_useFixedWriteSnapshots
-                ? Volatile.Read(ref ((TimedEntry)entry).DeadlineVersion)
-                : 0;
+        long revision = _useFixedResidentReads
+            ? Volatile.Read(ref ((TimedEntry)entry).DeadlineVersion)
+            : 0;
         if (revision == 0 && !Volatile.Read(ref entry.IsReady))
         {
             value = default!;
@@ -221,8 +220,8 @@ internal sealed partial class CacheEngine<TKey, TValue>
         // Duration was observed while this publication was current. Precise time
         // sampled afterwards is conservative; opt-in coarse TTL checks may detect
         // expiration late. Revalidation prevents combining an old value
-        // with a duration extended only after refresh/replacement. Rollback always
-        // publishes a new reference, so it cannot conceal an intervening version.
+        // with a duration extended only after refresh/replacement. Even if
+        // a later Put restores the null marker, the revision has advanced.
         // Coalesce nearby accesses only on this validated fixed-expiry path. The
         // recorded access may lag by this tolerance, capped at one millisecond;
         // locked touches remain exact, including the near-deadline fallback.
@@ -247,10 +246,12 @@ internal sealed partial class CacheEngine<TKey, TValue>
         FixedWritePublication? publication,
         long revision
     ) =>
-        _useFixedWriteSnapshots
-            ? ReferenceEquals(publication, Volatile.Read(ref entry.PublishedWrite))
-                && Volatile.Read(ref entry.DeadlineVersion) > 0
-            : revision > 0 && revision == Volatile.Read(ref entry.DeadlineVersion);
+        revision > 0
+        && (
+            !_useFixedWriteSnapshots
+            || ReferenceEquals(publication, Volatile.Read(ref entry.PublishedWrite))
+        )
+        && revision == Volatile.Read(ref entry.DeadlineVersion);
 
     // Strong variable reads and unconditional writes both call user code with
     // a remaining duration. Capture its timestamp, value and both revisions

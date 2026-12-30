@@ -1028,8 +1028,8 @@ internal sealed partial class CacheEngine<TKey, TValue>
         }
     }
 
-    // Advances access time for a validated lock-free hit. A writer changes access time only
-    // after replacing the publication with a full fence, so retry only while it is unchanged.
+    // Writers fence changes to the access clock with a snapshot or a closed
+    // revision. Retry a touch only while both still name the validated hit.
     private void TouchPublished(
         TimedEntry timed,
         FixedWritePublication? publication,

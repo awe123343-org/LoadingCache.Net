@@ -455,7 +455,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
 
                     // The previous timestamps remain safe lower bounds.
                     // Maintenance checks the renewed ages under this key.
-                    ((TimedEntry)entry).RenewFixed(value, sample.Now, _useFixedWriteSnapshots);
+                    ((TimedEntry)entry).RenewFixed(value, sample.Now);
                 }
                 else
                 {
