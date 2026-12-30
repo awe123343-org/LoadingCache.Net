@@ -905,7 +905,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
             }
 
             Value = liveValue!;
-            _weakValue = entry.WeakValue is not null;
+            _weakValue = entry.WeakValue.IsWeak;
             Weight = entry.ResidentWeight;
             _sharedTask = entry.SharedTask;
             PolicyDetached = entry.PolicyDetached;

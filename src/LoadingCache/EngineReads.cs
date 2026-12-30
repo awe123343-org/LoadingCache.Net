@@ -78,6 +78,18 @@ internal sealed partial class CacheEngine<TKey, TValue>
             refreshEligible = false;
             return false;
         }
+        if (_immutableWeakReads && entry.TryGetValue(out var live))
+        {
+            // The directory has matched the exact key, and IsReady
+            // publishes both handles. Keep the target in this read.
+            // A failed weak read still needs identity-checked cleanup.
+            value = live;
+            readyEntry = entry;
+            refreshEligible = false;
+            RecordHit();
+            _policy.OnAccess(entry);
+            return true;
+        }
         if (!_useFixedResidentReads)
         {
             return TryReadReadyLocked(

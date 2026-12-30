@@ -8,19 +8,17 @@ namespace LoadingCache.ReferenceStorage;
 internal sealed class ReferenceKey<TKey>
     where TKey : notnull
 {
-    private readonly WeakReference<object> _weakTarget;
+    private readonly WeakTarget<TKey> _weakTarget;
 
     private ReferenceKey(TKey key, int identityHash)
     {
         ArgumentNullException.ThrowIfNull(key);
-        if (typeof(TKey).IsValueType)
-            throw new InvalidOperationException("Weak keys require a reference type.");
         IdentityHash = identityHash;
-        _weakTarget = new WeakReference<object>(key);
+        _weakTarget = new WeakTarget<TKey>(key);
     }
 
     internal int IdentityHash { get; }
-    internal bool IsCollected => !_weakTarget.TryGetTarget(out _);
+    internal bool IsCollected => _weakTarget.IsCollected;
 
     internal static ReferenceKey<TKey> CreateWeak(TKey key) =>
         new(key, RuntimeHelpers.GetHashCode(key));
@@ -28,17 +26,8 @@ internal sealed class ReferenceKey<TKey>
     internal static ReferenceKey<TKey> CreateWeakForTesting(TKey key, int identityHash) =>
         new(key, identityHash);
 
-    internal bool TryGetTarget([MaybeNullWhen(false)] out TKey target)
-    {
-        if (_weakTarget.TryGetTarget(out object? value) && value is TKey typed)
-        {
-            target = typed;
-            return true;
-        }
-
-        target = default!;
-        return false;
-    }
+    internal bool TryGetTarget([MaybeNullWhen(false)] out TKey target) =>
+        _weakTarget.TryGetValue(out target);
 
     /// <summary>
     /// Tests whether a live candidate is the same object as this key target.

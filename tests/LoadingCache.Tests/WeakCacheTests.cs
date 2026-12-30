@@ -7,6 +7,58 @@ namespace LoadingCache.Tests;
 public sealed class WeakCacheTests
 {
     [Test]
+    [Arguments(true, false)]
+    [Arguments(true, true)]
+    [Arguments(false, true)]
+    public async Task AnUntimedWeakReadCanFinishBeforeReplacementCommits(
+        bool weakKeys,
+        bool weakValues,
+        CancellationToken cancellationToken
+    )
+    {
+        var timeout = TimeSpan.FromSeconds(10);
+        await using var commit = new BlockingTestHook(timeout + timeout);
+        var builder = CacheBuilder.Create<Key, Value>(8).RecordStatistics();
+        if (weakKeys)
+            builder.WeakKeys();
+        if (weakValues)
+            builder.WeakValues();
+        Action? pause = null;
+        using var engine = builder.CreateEngine(
+            new LoadingCacheTestHooks
+            {
+                BeforeEntryMutationCommit = _ => Interlocked.Exchange(ref pause, null)?.Invoke(),
+            },
+            supportsBulkLoading: false,
+            supportsRefresh: false
+        );
+        var key = new Key(1);
+        var before = new Value();
+        var after = new Value();
+        engine.Put(key, before);
+        pause = commit.Invoke;
+        var writer = Task.Run(() => engine.Put(key, after), CancellationToken.None);
+        try
+        {
+            await commit.Entered.WaitAsync(timeout, cancellationToken);
+            var reader = Task.Run(
+                () => engine.TryGet(key, out var current) ? current : null,
+                CancellationToken.None
+            );
+            (await reader.WaitAsync(timeout, cancellationToken)).Should().BeSameAs(before);
+        }
+        finally
+        {
+            commit.Release();
+            await writer.WaitAsync(timeout, cancellationToken);
+        }
+
+        engine.TryGet(key, out var value).Should().BeTrue();
+        value.Should().BeSameAs(after);
+        GC.KeepAlive(key);
+    }
+
+    [Test]
     public void WeakKeysUseReferenceIdentityInsteadOfKeyEquality()
     {
         using ICache<Key, Value> cache = CacheBuilder

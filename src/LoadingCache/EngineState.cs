@@ -214,17 +214,17 @@ internal sealed partial class CacheEngine<TKey, TValue>
     private sealed class WeakEntry(TKey key, long epoch, bool weakKey)
         : Entry(weakKey ? default : key, epoch)
     {
-        private protected override ReferenceKey<TKey>? WeakKey { get; } =
-            weakKey ? ReferenceKey<TKey>.CreateWeak(key) : null;
-        internal override ReferenceValue<TValue>? WeakValue { get; set; }
+        private protected override WeakTarget<TKey> WeakKey { get; } =
+            weakKey ? new WeakTarget<TKey>(key) : default;
+        internal override WeakTarget<TValue> WeakValue { get; set; }
     }
 
     private sealed class TimedWeakEntry(TKey key, long epoch, bool weakKey)
         : VariableOrRefreshEntry(weakKey ? default : key, epoch)
     {
-        private protected override ReferenceKey<TKey>? WeakKey { get; } =
-            weakKey ? ReferenceKey<TKey>.CreateWeak(key) : null;
-        internal override ReferenceValue<TValue>? WeakValue { get; set; }
+        private protected override WeakTarget<TKey> WeakKey { get; } =
+            weakKey ? new WeakTarget<TKey>(key) : default;
+        internal override WeakTarget<TValue> WeakValue { get; set; }
     }
 
     // Only CLR primitives and enums use a matching-width integer operation.
@@ -379,7 +379,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
             RemovalNotified = false;
         }
 
-        private protected virtual ReferenceKey<TKey>? WeakKey => null;
+        private protected virtual WeakTarget<TKey> WeakKey => default;
         internal readonly long Epoch = epoch;
 
         internal bool PolicyDetached;
@@ -390,9 +390,9 @@ internal sealed partial class CacheEngine<TKey, TValue>
         internal bool RemovalNotified;
 
         internal static bool SupportsAtomicStrongValue => Atomic<TValue>.Supported;
-        internal virtual ReferenceValue<TValue>? WeakValue
+        internal virtual WeakTarget<TValue> WeakValue
         {
-            get => null;
+            get => default;
             set =>
                 throw new InvalidOperationException("A strong entry cannot store a weak handle.");
         }
@@ -564,9 +564,9 @@ internal sealed partial class CacheEngine<TKey, TValue>
 
         internal bool TryGetKey([MaybeNullWhen(false)] out TKey key)
         {
-            if (WeakKey is { } weak)
+            if (WeakKey is { IsWeak: true } weak)
             {
-                return weak.TryGetTarget(out key);
+                return weak.TryGetValue(out key);
             }
 
             key = _strongKey!;
@@ -575,7 +575,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
 
         internal bool TryGetValue([MaybeNullWhen(false)] out TValue value)
         {
-            if (WeakValue is { } weak)
+            if (WeakValue is { IsWeak: true } weak)
             {
                 return weak.TryGetValue(out value);
             }
@@ -589,7 +589,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
             ArgumentNullException.ThrowIfNull(value);
             if (weak)
             {
-                WeakValue = ReferenceValue<TValue>.Weak(value);
+                WeakValue = new WeakTarget<TValue>(value);
                 _strongValue = default!;
             }
             else
@@ -608,7 +608,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
         /// </summary>
         internal Task<TValue>? GetOrCreateSharedTaskLocked()
         {
-            if (SharedTask is not null || WeakValue is not null)
+            if (SharedTask is not null || WeakValue.IsWeak)
             {
                 return SharedTask;
             }
@@ -621,6 +621,6 @@ internal sealed partial class CacheEngine<TKey, TValue>
             return SharedTask = Task.FromResult(value);
         }
 
-        internal bool IsValueCollected => WeakValue?.IsCollected == true;
+        internal bool IsValueCollected => WeakValue.IsCollected;
     }
 }

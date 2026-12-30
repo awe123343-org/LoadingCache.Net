@@ -169,9 +169,18 @@ public sealed class ReferenceStorageTests
     }
 
     [Test]
+    public void AnUnassignedTargetHasNoWeakReferenceToCollect()
+    {
+        WeakTarget<Value> target = default;
+        target.IsWeak.Should().BeFalse();
+        target.IsCollected.Should().BeFalse();
+        target.TryGetValue(out _).Should().BeFalse();
+    }
+
+    [Test]
     public void WeakValueReturnsLiveTargetAndDoesNotStronglyRootIt()
     {
-        (ReferenceValue<Value> holder, WeakReference weakValue) = CreateWeakValue();
+        (WeakTarget<Value> holder, WeakReference weakValue) = CreateWeakValue();
         ForceCollection(weakValue);
         holder.IsCollected.Should().BeTrue();
         holder.TryGetValue(out _).Should().BeFalse();
@@ -180,7 +189,7 @@ public sealed class ReferenceStorageTests
     [Test]
     public void WeakValueRejectsValueTypes()
     {
-        Action create = () => ReferenceValue<int>.Weak(42);
+        Action create = () => _ = new WeakTarget<int>(42);
         create.Should().Throw<InvalidOperationException>();
     }
 
@@ -188,7 +197,8 @@ public sealed class ReferenceStorageTests
     public void WeakValueReturnsItsLiveValue()
     {
         Value value = new();
-        ReferenceValue<Value> holder = ReferenceValue<Value>.Weak(value);
+        var holder = new WeakTarget<Value>(value);
+        holder.IsWeak.Should().BeTrue();
         holder.IsCollected.Should().BeFalse();
         holder.TryGetValue(out Value? actual).Should().BeTrue();
         actual.Should().BeSameAs(value);
@@ -198,7 +208,7 @@ public sealed class ReferenceStorageTests
     [Test]
     public void WeakValueRejectsNull()
     {
-        Action create = () => ReferenceValue<Value>.Weak(null!);
+        Action create = () => _ = new WeakTarget<Value>(null!);
         create.Should().Throw<ArgumentNullException>();
     }
 
@@ -216,10 +226,10 @@ public sealed class ReferenceStorageTests
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
-    private static (ReferenceValue<Value> Holder, WeakReference Target) CreateWeakValue()
+    private static (WeakTarget<Value> Holder, WeakReference Target) CreateWeakValue()
     {
         Value value = new();
-        ReferenceValue<Value> holder = ReferenceValue<Value>.Weak(value);
+        var holder = new WeakTarget<Value>(value);
         // The positive assertion needs a live owner. After this helper returns,
         // collection is legal at any point, including before an explicit GC.
         AssertLiveValue(holder);
@@ -240,7 +250,7 @@ public sealed class ReferenceStorageTests
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
-    private static void AssertLiveValue(ReferenceValue<Value> holder)
+    private static void AssertLiveValue(WeakTarget<Value> holder)
     {
         holder.TryGetValue(out Value? liveValue).Should().BeTrue();
         liveValue.Should().NotBeNull();

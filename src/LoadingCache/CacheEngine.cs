@@ -31,6 +31,7 @@ internal sealed partial class CacheEngine<TKey, TValue> : IDisposable
     private readonly bool _useAtomicResidentReads;
     private readonly bool _useConcurrentResidentWrites;
     private readonly bool _useFixedResidentReads;
+    private readonly bool _immutableWeakReads;
     private readonly bool _useFixedWriteSnapshots;
     private readonly bool _hasAutomaticRefresh;
     private readonly bool _deferWriteMaintenance;
@@ -230,6 +231,13 @@ internal sealed partial class CacheEngine<TKey, TValue> : IDisposable
             !_requiresReadTime
             && options is { WeakKeys: false, WeakValues: false, OnValueRetired: null }
             && Entry.SupportsAtomicStrongValue;
+        // Without refresh or a clock, every ready weak mapping is
+        // immutable. Replacement always installs a new identity.
+        _immutableWeakReads =
+            (_weakKeys || _weakValues)
+            && !_requiresReadTime
+            && !options.SupportsRefresh
+            && options.OnValueRetired is null;
         _useFixedResidentReads =
             (
                 _hasAutomaticRefresh
