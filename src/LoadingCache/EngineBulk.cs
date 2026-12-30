@@ -431,6 +431,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
                     ? new BulkSyncFlight(group, sync)
                     : new BulkAsyncFlight(group, asyncLoader!);
 
+                var entries = new Entry[owned.Length];
                 // All fallible user hashes precede installation. Even a late
                 // comparer exception cannot leave a partially installed batch.
                 for (int i = 0; i < owned.Length; ++i)
@@ -438,14 +439,14 @@ internal sealed partial class CacheEngine<TKey, TValue>
                     Entry entry = CreateEntry(owned[i]);
                     entry.Flight = group.Owner;
                     entry.InitializePolicyHash(_entries.Hash(owned[i]));
-                    group.Entries[i] = entry;
+                    entries[i] = entry;
                 }
 
                 plan.AssignOwner(group);
                 _entries.Reserve(owned.Length);
-                foreach (Entry entry in group.Entries)
+                foreach (Entry entry in entries)
                     _entries.Insert(entry);
-                RegisterFlightLocked(group.Owner);
+                RegisterFlightLocked(group.Owner, 0, entries);
                 _bulkPendingKeyCount += owned.Length;
                 _bulkGroupCount++;
                 return plan;
@@ -656,7 +657,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
         CancellationToken cancellationToken
     )
     {
-        var operation = flight.Loader(flight.Group.LoaderKeys, cancellationToken)
+        var operation = flight.Invoke(cancellationToken)
             ?? throw new InvalidOperationException("The bulk loading delegate returned null.");
         var values = await operation.ConfigureAwait(false);
         return PrepareBulkResult(flight.Group, values, limit, weigher, expiry);
@@ -774,27 +775,26 @@ internal sealed partial class CacheEngine<TKey, TValue>
                     _disposed == 0
                     && group.Epoch == _epoch
                     && Volatile.Read(ref group.Owner.PublishRevoked) == 0;
-                if (canPublish)
+                if (canPublish && MappingsLocked(group.Owner) is Entry[] entries)
                 {
                     // No other structural writer can consume this capacity
                     // before the group releases the gate. A prefetch may
                     // replace an absent key and therefore takes the normal path.
                     WindowTinyLfuEnginePolicy? fill =
-                        group.OrderedPrefix + (group.Publications?.Count ?? 0)
-                            == group.Entries.Length
+                        group.OrderedPrefix + (group.Publications?.Count ?? 0) == entries.Length
                         && _deferWriteMaintenance
                         && !_requiresReadTime
                         && !_weakKeys
                         && !_weakValues
                         && _testHooks?.BeforeReadyPublish is null
                         && _testHooks?.BeforeEntryPublicationCommit is null
-                        && _policy.TryBeginFillLocked(group.Entries.Length)
+                        && _policy.TryBeginFillLocked(entries.Length)
                             ? _policy
                             : null;
                     for (int i = 0; i < group.OrderedPrefix; i++)
                         PublishBulkEntryLocked(
                             group,
-                            i,
+                            entries[i],
                             group.Values[i],
                             1,
                             TimeSpan.MaxValue,
@@ -805,7 +805,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
                         if (publication.OwnedIndex >= 0)
                             PublishBulkEntryLocked(
                                 group,
-                                publication.OwnedIndex,
+                                entries[publication.OwnedIndex],
                                 publication.Value,
                                 publication.Weight,
                                 publication.Duration,
@@ -837,14 +837,13 @@ internal sealed partial class CacheEngine<TKey, TValue>
 
     private void PublishBulkEntryLocked(
         BulkGroup group,
-        int index,
+        Entry entry,
         TValue value,
         long weight,
         TimeSpan duration,
         WindowTinyLfuEnginePolicy? fill
     )
     {
-        Entry entry = group.Entries[index];
         if (
             entry.Retired
             || !ReferenceEquals(entry.Flight, group.Owner)
@@ -919,24 +918,27 @@ internal sealed partial class CacheEngine<TKey, TValue>
         // independently complete the group while this exact-owner cleanup runs.
         lock (_gate)
         {
-            for (int i = 0; i < group.Entries.Length; ++i)
-            {
-                Entry entry = group.Entries[i];
-                if (entry.Retired || !_entries.IsCurrent(entry))
-                    continue;
-
-                lock (entry.Sync)
+            if (MappingsLocked(group.Owner) is Entry[] entries)
+                foreach (Entry entry in entries)
                 {
-                    // This group created each placeholder and can publish it
-                    // only once. Every replacement or refresh on the same
-                    // mapping has advanced past that initial value revision.
-                    if (!ReferenceEquals(entry.Flight, group.Owner) && !entry.HasInitialPublication)
+                    if (entry.Retired || !_entries.IsCurrent(entry))
                         continue;
 
-                    _testHooks?.BeforeEntryPublicationCommit?.Invoke(entry.Sync);
-                    RemoveCurrentEntryLocked(entry);
+                    lock (entry.Sync)
+                    {
+                        // This group created each placeholder and can publish it
+                        // only once. Every replacement or refresh on the same
+                        // mapping has advanced past that initial value revision.
+                        if (
+                            !ReferenceEquals(entry.Flight, group.Owner)
+                            && !entry.HasInitialPublication
+                        )
+                            continue;
+
+                        _testHooks?.BeforeEntryPublicationCommit?.Invoke(entry.Sync);
+                        RemoveCurrentEntryLocked(entry);
+                    }
                 }
-            }
         }
 
         CompleteBulkFailure(group, exception);
@@ -1104,11 +1106,13 @@ internal sealed partial class CacheEngine<TKey, TValue>
     ) : AsyncFlight(group.OwnedKeys[0], group.Epoch, null)
     {
         internal BulkGroup Group { get; } = group;
-        internal Func<
-            IReadOnlyCollection<TKey>,
-            CancellationToken,
-            Task<IReadOnlyDictionary<TKey, TValue>>
-        > Loader { get; } = loader;
+
+        internal Task<IReadOnlyDictionary<TKey, TValue>> Invoke(CancellationToken token)
+        {
+            var invoke = loader;
+            loader = null!;
+            return invoke(Group.LoaderKeys, token);
+        }
     }
 
     // Return only immutable request data and the values in caller order.
@@ -1171,6 +1175,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
 
         internal void ReturnAccesses()
         {
+            ReadyReads = null;
             if (AtomicAccesses is not { } entries)
                 return;
             AtomicAccesses = null;
@@ -1263,7 +1268,6 @@ internal sealed partial class CacheEngine<TKey, TValue>
         internal TKey[] OwnedKeys { get; } = ownedKeys;
         internal BulkKeyIndex<TKey> Positions { get; } = index;
         internal IReadOnlyCollection<TKey> LoaderKeys { get; } = new LoaderInput(ownedKeys);
-        internal Entry[] Entries { get; } = new Entry[ownedKeys.Length];
         internal long Epoch { get; } = epoch;
         internal long MutationSequence { get; } = mutationSequence;
         internal object MutationLedgerToken { get; } = mutationLedgerToken;

@@ -57,7 +57,10 @@ internal sealed partial class CacheEngine<TKey, TValue>
     // outstanding work or lose the installer of a detached load.
     private sealed class KeyStripe(int cursor)
     {
-        internal readonly List<Flight> Active = [];
+        // Keep directory links here, on the engine side of the weak observer.
+        // A suspended backend owns its flight, but must not root a hash bucket
+        // or the resident policy queues via a pending entry or a refresh.
+        internal readonly List<(Flight Flight, object? Mappings)> Active = [];
         internal int Reserved;
         internal int Executing;
         internal int Running;

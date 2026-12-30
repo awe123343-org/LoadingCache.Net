@@ -1,11 +1,154 @@
 using System.Runtime.CompilerServices;
 using FluentAssertions;
+using Microsoft.Extensions.Time.Testing;
 
 namespace LoadingCache.Tests;
 
 /// <summary>Checks selected live-root boundaries without relying on allocation counts.</summary>
 public sealed class EngineRetentionTests
 {
+    [Test]
+    [Arguments("load")]
+    [Arguments("refresh")]
+    [Arguments("bulk")]
+    [Arguments("mixed")]
+    public async Task OutstandingLoaderDoesNotRetainUnrelatedResidents(string operation)
+    {
+        var gate = new TaskCompletionSource<Payload>(
+            TaskCreationOptions.RunContinuationsAsynchronously
+        );
+        var (engine, residents, request, pending) = AbandonWhileLoading(operation, gate.Task);
+        var result = new Payload();
+        try
+        {
+            pending.IsCompleted.Should().BeFalse();
+            CollectTargets([engine, request, .. residents]);
+            engine.IsAlive.Should().BeFalse();
+            residents.Count(reference => reference.IsAlive).Should().Be(0);
+            request.IsAlive.Should().BeFalse();
+        }
+        finally
+        {
+            gate.TrySetResult(result);
+        }
+        (await pending.WaitAsync(TimeSpan.FromSeconds(10))).Should().BeSameAs(result);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static (
+        WeakReference Engine,
+        WeakReference[] Residents,
+        WeakReference Request,
+        Task<Payload> Pending
+    ) AbandonWhileLoading(string operation, Task<Payload> gate)
+    {
+        // Force the pending placeholder to point at a populated bucket. No
+        // Clear or Dispose runs before the engine becomes unreachable.
+        var builder = CacheBuilder
+            .Create<int, Payload>(128)
+            .Comparer(EqualityComparer<int>.Create(static (x, y) => x == y, static _ => 0))
+            .MaximumBulkKeys(8);
+        if (operation == "mixed")
+            builder.ExpireAfterWrite(TimeSpan.FromHours(1));
+        var engine = builder.CreateEngine(
+            hasFixedLoader: true,
+            isAsync: true,
+            supportsBulkLoading: operation is "bulk" or "mixed"
+        );
+        engine.Put(0, new Payload());
+        var residents = new WeakReference[64];
+        for (int i = 0; i < residents.Length; i++)
+        {
+            var value = new Payload();
+            residents[i] = new WeakReference(value);
+            engine.Put(i + 1, value);
+        }
+        engine.CleanUp();
+        var request = new Payload();
+        Task<Payload> Invoke()
+        {
+            GC.KeepAlive(request);
+            return gate;
+        }
+        Task<Payload> pending = operation switch
+        {
+            "load" => engine.GetAsync(-1, (_, _) => Invoke()).AsTask(),
+            "refresh" => engine
+                .RefreshAsync(
+                    0,
+                    static (_, _) => throw new InvalidOperationException(),
+                    (_, _, _) => Invoke()
+                )
+                .AsTask(),
+            "bulk" or "mixed" => SelectFirst(
+                engine.GetAllAsync(
+                    static (_, _) => throw new InvalidOperationException(),
+                    null,
+                    (_, _) => Reply(Invoke()),
+                    operation == "mixed" ? [0, -1, -2] : [-1, -2],
+                    CancellationToken.None
+                )
+            ),
+            _ => throw new ArgumentOutOfRangeException(nameof(operation)),
+        };
+        return (new WeakReference(engine), residents, new WeakReference(request), pending);
+
+        static async Task<IReadOnlyDictionary<int, Payload>> Reply(Task<Payload> task) =>
+            new Dictionary<int, Payload> { [-1] = await task, [-2] = new Payload() };
+
+        static async Task<Payload> SelectFirst(
+            ValueTask<IReadOnlyDictionary<int, Payload>> group
+        ) => (await group)[-1];
+    }
+
+    [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task SuspendedBackendReleasesTheManualFactory(bool weighted)
+    {
+        var gate = new TaskCompletionSource<Payload>(
+            TaskCreationOptions.RunContinuationsAsynchronously
+        );
+        await using var cache = (
+            weighted
+                ? CacheBuilder.CreateWeighted<int, Payload>(4, 4, static (_, _) => 1)
+                : CacheBuilder.Create<int, Payload>(4)
+        ).BuildAsync();
+        var (request, pending) = StartManualLoad(cache, gate.Task);
+        var value = new Payload();
+        try
+        {
+            pending.IsCompleted.Should().BeFalse();
+            CollectTargets([request]);
+            request.IsAlive.Should().BeFalse();
+            cache.ReservedLoadCount.Should().Be(1);
+        }
+        finally
+        {
+            gate.TrySetResult(value);
+        }
+        (await pending.WaitAsync(TimeSpan.FromSeconds(10))).Should().BeSameAs(value);
+        cache.TryGetTask(1, out var resident).Should().BeTrue();
+        resident.Should().BeSameAs(pending);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static (WeakReference Request, Task<Payload> Pending) StartManualLoad(
+        IAsyncCache<int, Payload> cache,
+        Task<Payload> backend
+    )
+    {
+        var request = new Payload();
+        var pending = cache
+            .GetOrAddAsync(1, (_, _) =>
+            {
+                GC.KeepAlive(request);
+                return backend;
+            })
+            .AsTask();
+        return (new WeakReference(request), pending);
+    }
+
     [Test]
     public async Task PendingBackendAndCapturedLoadChainDoNotKeepTheirCacheAlive()
     {
@@ -110,7 +253,68 @@ public sealed class EngineRetentionTests
         GC.KeepAlive(cache);
     }
 
-    /// <summary>A detached refresh may retain its old value, but not an old policy chain.</summary>
+    [Test]
+    [Arguments("invalidate")]
+    [Arguments("clear")]
+    [Arguments("replace")]
+    [Arguments("timeout")]
+    public async Task RevokedRefreshReleasesPreviousValueWhileTheBackendStillOwnsItsPermit(
+        string operation
+    )
+    {
+        var clock = new FakeTimeProvider();
+        var backend = new TaskCompletionSource<Payload>(
+            TaskCreationOptions.RunContinuationsAsynchronously
+        );
+        var builder = CacheBuilder.Create<int, Payload>(16).MaxConcurrentLoads(1);
+        if (operation == "timeout")
+            builder.TimeProvider(clock).LoadTimeout(TimeSpan.FromSeconds(1));
+        await using var cache = builder.BuildAsyncLoading((_, _) => backend.Task);
+        var (previous, pending) = StartRefresh(cache);
+        var replacement = new Payload();
+        try
+        {
+            if (operation == "timeout")
+            {
+                clock.Advance(TimeSpan.FromSeconds(1));
+                await FluentActions
+                    .Awaiting(() => pending.WaitAsync(TimeSpan.FromSeconds(10)))
+                    .Should()
+                    .ThrowExactlyAsync<TimeoutException>();
+                pending.IsFaulted.Should().BeTrue();
+            }
+            if (operation == "clear")
+                cache.Clear();
+            else if (operation == "replace")
+                cache.Put(1, replacement);
+            else
+                cache.Invalidate(1).Should().BeTrue();
+            cache.CleanUp();
+            CollectTargets([previous]);
+            previous.IsAlive.Should().BeFalse();
+            cache.ReservedLoadCount.Should().Be(1);
+        }
+        finally
+        {
+            backend.TrySetResult(new Payload());
+            if (operation != "timeout")
+                await pending.WaitAsync(TimeSpan.FromSeconds(10));
+        }
+        cache.TryGet(1, out var current).Should().Be(operation == "replace");
+        if (operation == "replace")
+            current.Should().BeSameAs(replacement);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static (WeakReference Value, Task<Payload> Pending) StartRefresh(
+        IAsyncLoadingCache<int, Payload> cache
+    )
+    {
+        var value = new Payload();
+        cache.Put(1, value);
+        return (new WeakReference(value), cache.RefreshAsync(1).AsTask());
+    }
+
     [Test]
     [Arguments("none")]
     [Arguments("write")]

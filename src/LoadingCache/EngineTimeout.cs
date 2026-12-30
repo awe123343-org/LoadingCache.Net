@@ -111,13 +111,16 @@ internal sealed partial class CacheEngine<TKey, TValue>
                 return;
             }
 
-            Entry? refreshEntry = flight.Mapping;
+            Entry? refreshEntry = MappingLocked(flight);
             bool ownsRefresh =
                 flight.IsRefresh
                 && refreshEntry is not null
                 && IsCurrentRefreshFlightLocked(refreshEntry, flight);
 
-            Volatile.Write(ref flight.PublishRevoked, 1);
+            if (ownsRefresh)
+                RevokeRefreshLocked(flight);
+            else
+                Volatile.Write(ref flight.PublishRevoked, 1);
             timer = deadline.DetachTimer();
             cancellation = deadline.WorkCancellation;
             deadline.WorkCancellation = null;

@@ -37,10 +37,6 @@ internal sealed partial class CacheEngine<TKey, TValue>
         // task. The task still identifies the old value until publication.
         internal volatile Task<TValue>? ResidentTask;
 
-        // The key owner protects this reference. A cold load has one placeholder,
-        // a refresh owns a resident, and a bulk group holds its own array.
-        internal Entry? Mapping;
-
         internal FlightTimeoutState? Deadline;
 
         internal long LoadStartTimestamp;
@@ -67,7 +63,14 @@ internal sealed partial class CacheEngine<TKey, TValue>
     {
         internal Task<TValue>? SuppliedTask { get; } = suppliedTask;
 
-        internal virtual Task<TValue> Load(CancellationToken token) => factory!(Key, token);
+        internal virtual Task<TValue> Load(CancellationToken token)
+        {
+            // Only the start claimant invokes the factory. A manual caller
+            // can capture an entire request that the backend never uses.
+            var invoke = factory!;
+            factory = null;
+            return invoke(Key, token);
+        }
     }
 
     private class SyncFlight(TKey key, long epoch, Func<TKey, TValue>? factory) : Flight(key, epoch)
@@ -127,7 +130,6 @@ internal sealed partial class CacheEngine<TKey, TValue>
     {
         Entry entry = CreateEntry(key);
         entry.Flight = flight;
-        flight.Mapping = entry;
         return entry;
     }
 
@@ -407,7 +409,8 @@ internal sealed partial class CacheEngine<TKey, TValue>
         internal long PublicationRevision;
         internal bool HasInitialPublication => IsReady && PublicationRevision == 1;
 
-        // Cold: self for a private load, Flight after a join or a shared start.
+        // Cold: self for a sync owner, the shared marker for an async
+        // prefix, Flight after a join, suspension or a shared start.
         // Ready: null, a task for the current value, or a refresh carrying it.
         private object? _load;
 
@@ -430,14 +433,34 @@ internal sealed partial class CacheEngine<TKey, TValue>
             }
         }
 
-        internal void StartPrivateLoad() => _load = this;
+        private static readonly object AsyncPrefix = new();
 
-        internal bool IsPrivateLoadRunning => ReferenceEquals(_load, this);
+        internal void StartPrivateLoad(bool asynchronous) =>
+            _load = asynchronous ? AsyncPrefix : this;
+
+        internal bool IsAsyncPrefix => ReferenceEquals(_load, AsyncPrefix);
+
+        internal bool IsPrivateLoadRunning => ReferenceEquals(_load, this) || IsAsyncPrefix;
+
+        internal Flight? ReadTaskOwner(CacheEngine<TKey, TValue> cache)
+        {
+            object? state = Volatile.Read(ref _load);
+            if (!ReferenceEquals(state, AsyncPrefix))
+                return state as Flight;
+            // The factory has started but has yet to return a task. A task
+            // observer needs the same promise as a concurrent GetAsync.
+            using (cache.EnterKey(Hash))
+            {
+                if (IsAsyncPrefix && !Retired && Epoch == cache._epoch && cache._disposed == 0)
+                    return cache.SharePrivateLoadLocked(this);
+                return Flight;
+            }
+        }
 
         internal Flight? Flight
         {
             get => _load as Flight;
-            set => _load = value;
+            set => Volatile.Write(ref _load, value);
         }
 
         internal void MarkReady()

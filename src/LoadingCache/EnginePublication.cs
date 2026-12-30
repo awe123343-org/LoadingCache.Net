@@ -131,7 +131,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
                 entry.InitializePolicyHash(hash);
                 _entries.TryGetValue(key, hash, out Entry? existing);
                 InstallMappingLocked(existing, entry);
-                RegisterFlightLocked(flight);
+                RegisterFlightLocked(flight, entry);
             }
             catch
             {
@@ -204,9 +204,15 @@ internal sealed partial class CacheEngine<TKey, TValue>
 
     private void ClearEntriesLocked()
     {
-        if (HasKeyStripes)
-            foreach (var stripe in _stripes)
+        foreach (var stripe in _stripes)
+        {
+            // Clear releases the high-water capacity of a previous burst.
+            // An active flight still owns its slot and reservation.
+            if (stripe.Active.Count == 0)
+                stripe.Active.Capacity = 0;
+            if (HasKeyStripes)
                 stripe.Clear();
+        }
         _policy.Clear();
         // The epoch has advanced. Publish the empty directory once, before
         // retiring timers, revoking refreshes or handing values to listeners.
@@ -579,10 +585,18 @@ internal sealed partial class CacheEngine<TKey, TValue>
     {
         RetireExpirationNodeLocked(entry);
         entry.MarkRetired();
-        if (entry.RefreshFlight is { } refresh)
+        if (entry.Flight is not { } flight)
+            return;
+        if (flight.IsRefresh)
         {
-            Volatile.Write(ref refresh.PublishRevoked, 1);
+            RevokeRefreshLocked(flight);
             entry.RefreshFlight = null;
+        }
+        else if (ReferenceEquals(MappingLocked(flight), entry))
+        {
+            // Only this placeholder has been detached. Retain the promise
+            // and execution permit until its loader actually completes.
+            ReleaseMappingLocked(flight);
         }
     }
 
@@ -590,7 +604,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
     {
         if (
             flight.Epoch == _epoch
-            && flight.Mapping is { } current
+            && MappingLocked(flight) is { } current
             && !Volatile.Read(ref current.IsReady)
             && ReferenceEquals(current.Flight, flight)
         )

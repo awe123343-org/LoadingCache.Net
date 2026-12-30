@@ -81,9 +81,19 @@ internal sealed partial class CacheEngine<TKey, TValue>
     )
     {
         if (
-            !TryResolveMiss(key, hash, null, factory, out Flight? flight, out _, out ReadyRead read)
+            !TryResolveMiss(
+                key,
+                hash,
+                null,
+                factory,
+                out Flight? flight,
+                out Entry? installed,
+                out ReadyRead read
+            )
         )
             return ValueTask.FromException<TValue>(new CacheLoadRejectedException());
+        if (installed is not null)
+            return RunPrivateAsyncLoad(installed, factory, cancellationToken);
         if (flight is null)
         {
             if (read.RefreshEligible && reloadFactory is not null)
@@ -111,7 +121,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
             // lookup that straddles that handoff can use this same entry.
             if (
                 !Volatile.Read(ref entry.IsReady)
-                && entry.ReadPendingFlight() is { IsRefresh: false } pending
+                && entry.ReadTaskOwner(this) is { IsRefresh: false } pending
             )
             {
                 RecordMiss();
@@ -294,13 +304,13 @@ internal sealed partial class CacheEngine<TKey, TValue>
                         // its loader and may load this key, so leave them a
                         // flight that they can start.
                         if (
-                            syncFactory is not null
-                            && _deferSyncFlight
+                            (syncFactory is not null ? _deferSyncFlight : _deferAsyncFlight)
                             && !evictionScope.HasPending
                         )
                         {
                             installed = RentEntry(key, hash);
                             installed.InitializePolicyHash(hash);
+                            installed.StartPrivateLoad(syncFactory is null);
                             _entries.Insert(installed);
                             StartPrivateLoadLocked(installed);
                         }
@@ -312,7 +322,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
                             Entry entry = CreateLoadingEntry(key, flight);
                             entry.InitializePolicyHash(hash);
                             _entries.Insert(entry);
-                            RegisterFlightLocked(flight);
+                            RegisterFlightLocked(flight, entry);
                         }
                         created = true;
                     }

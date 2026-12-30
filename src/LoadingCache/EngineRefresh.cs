@@ -151,11 +151,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
             throw new InvalidOperationException("A refresh entry no longer has a live key.");
         }
 
-        var flight = new AsyncReload(entryKey, _epoch, reload, previous)
-        {
-            IsRefresh = true,
-            Mapping = entry,
-        };
+        var flight = new AsyncReload(entryKey, _epoch, reload, previous) { IsRefresh = true };
         // A refresh reservation is itself a new publication generation for
         // rollback fencing.  This prevents a late failure from an earlier
         // refresh from restoring over a newer refresh that has already
@@ -175,11 +171,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
             throw new InvalidOperationException("A refresh entry no longer has a live key.");
         }
 
-        var flight = new SyncReload(entryKey, _epoch, reload, previous)
-        {
-            IsRefresh = true,
-            Mapping = entry,
-        };
+        var flight = new SyncReload(entryKey, _epoch, reload, previous) { IsRefresh = true };
         InstallRefreshLocked(entry, flight);
         return flight;
     }
@@ -189,7 +181,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
         try
         {
             _testHooks?.BeforeEntryPublicationCommit?.Invoke(entry.Sync);
-            RegisterFlightLocked(flight);
+            RegisterFlightLocked(flight, entry);
         }
         catch
         {
@@ -256,7 +248,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
             {
                 if (!Volatile.Read(ref current.IsReady))
                 {
-                    flight = (AsyncFlight)current.Flight!;
+                    flight = (AsyncFlight)JoinPendingLocked(current);
                     RecordMiss();
                     RecordCoalescedWaiter();
                 }
@@ -417,7 +409,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
                 Entry entry = CreateLoadingEntry(key, flight);
                 entry.InitializePolicyHash(hash);
                 _entries.Insert(entry);
-                RegisterFlightLocked(flight);
+                RegisterFlightLocked(flight, entry);
                 start = true;
             }
         }
@@ -472,7 +464,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
         {
             if (
                 _disposed != 0
-                || flight.Mapping is not { } entry
+                || MappingLocked(flight) is not { } entry
                 || !IsCurrentRefreshFlightLocked(entry, flight)
             )
                 return TimeSpan.MaxValue;
@@ -526,7 +518,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
                     if (
                         _expiry is not null
                         && _disposed == 0
-                        && flight.Mapping is { } current
+                        && MappingLocked(flight) is { } current
                         && IsCurrentRefreshFlightLocked(current, flight)
                         && current.DeadlineRevision != revision
                     )
@@ -534,7 +526,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
                     claimed = Interlocked.CompareExchange(ref flight.TerminalClaimed, 1, 0) == 0;
                     if (claimed)
                     {
-                        Entry? entry = flight.Mapping;
+                        Entry? entry = MappingLocked(flight);
                         if (
                             _disposed == 0
                             && entry is not null
@@ -664,7 +656,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
         bool requestTimer = false;
         using (EnterFlight(flight, 2))
         {
-            Entry? entry = publishedEntry ?? flight.Mapping;
+            Entry? entry = publishedEntry ?? MappingLocked(flight);
             if (entry is not null && entry.Epoch == _epoch && _entries.IsCurrent(entry))
             {
                 bool restored = false;
@@ -857,7 +849,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
             claimed = Interlocked.CompareExchange(ref flight.TerminalClaimed, 1, 0) == 0;
             if (claimed)
             {
-                Entry? entry = flight.Mapping;
+                Entry? entry = MappingLocked(flight);
                 if (entry is not null && IsCurrentRefreshFlightLocked(entry, flight))
                 {
                     lock (entry.Sync)
@@ -996,8 +988,14 @@ internal sealed partial class CacheEngine<TKey, TValue>
         TValue previous
     ) : AsyncFlight(key, epoch, null)
     {
-        internal override Task<TValue> Load(CancellationToken token) =>
-            reload(Key, previous, token);
+        internal override Task<TValue> Load(CancellationToken token)
+        {
+            var invoke = reload;
+            var value = previous;
+            reload = null!;
+            previous = default!;
+            return invoke(Key, value, token);
+        }
     }
 
     private sealed class SyncReload(

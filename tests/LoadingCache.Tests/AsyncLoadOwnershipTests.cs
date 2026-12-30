@@ -1,0 +1,462 @@
+using FluentAssertions;
+
+namespace LoadingCache.Tests;
+
+public sealed class AsyncLoadOwnershipTests
+{
+    private static readonly TimeSpan Timeout = TimeSpan.FromSeconds(15);
+
+    [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task OutOfOrderCompletionPreservesSingleRefreshAndBulkMappings(
+        bool fail,
+        CancellationToken cancellationToken
+    )
+    {
+        await using var engine = CacheBuilder
+            .Create<int, int>(16)
+            .MaxPendingLoadKeys(8)
+            .MaximumBulkKeys(8)
+            .CreateEngine(hasFixedLoader: true, isAsync: true);
+        var first = new TaskCompletionSource<int>(
+            TaskCreationOptions.RunContinuationsAsynchronously
+        );
+        var second = new TaskCompletionSource<int>(
+            TaskCreationOptions.RunContinuationsAsynchronously
+        );
+        var reload = new TaskCompletionSource<int>(
+            TaskCreationOptions.RunContinuationsAsynchronously
+        );
+        var group = new TaskCompletionSource<IReadOnlyDictionary<int, int>>(
+            TaskCreationOptions.RunContinuationsAsynchronously
+        );
+        engine.Put(3, 3);
+        var a = engine.GetAsync(1, (_, _) => first.Task, CancellationToken.None).AsTask();
+        var b = engine.GetAsync(2, (_, _) => second.Task, CancellationToken.None).AsTask();
+        var refresh = engine
+            .RefreshAsync(3, Reject, (_, _, _) => reload.Task, CancellationToken.None)
+            .AsTask();
+        var batch = engine
+            .GetAllAsync(Reject, null, (_, _) => group.Task, [4, 5], CancellationToken.None)
+            .AsTask();
+        var joined = engine.GetAsync(5, Reject, CancellationToken.None).AsTask();
+        try
+        {
+            engine.ReservedLoadCount.Should().Be(4);
+            engine.AssertInvariants();
+            first.SetResult(10);
+            (await a.WaitAsync(Timeout, cancellationToken)).Should().Be(10);
+            second.SetResult(20);
+            (await b.WaitAsync(Timeout, cancellationToken)).Should().Be(20);
+            engine.ReservedLoadCount.Should().Be(2);
+            engine.AssertInvariants();
+            engine.Put(4, 400);
+            if (fail)
+            {
+                group.SetException(new TestException());
+                await FluentActions
+                    .Awaiting(() => batch.WaitAsync(Timeout, cancellationToken))
+                    .Should()
+                    .ThrowAsync<TestException>();
+                await FluentActions
+                    .Awaiting(() => joined.WaitAsync(Timeout, cancellationToken))
+                    .Should()
+                    .ThrowAsync<TestException>();
+                engine.TryGetTask(5, out _).Should().BeFalse();
+            }
+            else
+            {
+                group.SetResult(new Dictionary<int, int> { [4] = 40, [5] = 50 });
+                (await batch.WaitAsync(Timeout, cancellationToken))[4].Should().Be(40);
+                (await joined.WaitAsync(Timeout, cancellationToken)).Should().Be(50);
+                (await engine.GetAsync(5, Reject, CancellationToken.None)).Should().Be(50);
+            }
+            (await engine.GetAsync(4, Reject, CancellationToken.None)).Should().Be(400);
+            reload.SetResult(30);
+            (await refresh.WaitAsync(Timeout, cancellationToken)).Should().Be(30);
+            (await engine.GetAsync(3, Reject, CancellationToken.None)).Should().Be(30);
+            engine.CleanUp();
+            engine.AssertInvariants();
+        }
+        finally
+        {
+            first.TrySetCanceled(CancellationToken.None);
+            second.TrySetCanceled(CancellationToken.None);
+            reload.TrySetCanceled(CancellationToken.None);
+            group.TrySetCanceled(CancellationToken.None);
+        }
+    }
+
+    private static Task<int> Reject(int key, CancellationToken token) =>
+        throw new InvalidOperationException();
+
+    [Test]
+    [Arguments(false, false)]
+    [Arguments(false, true)]
+    [Arguments(true, false)]
+    [Arguments(true, true)]
+    public async Task TaskViewsAndRefreshJoinBeforeTheLoaderReturnsATask(
+        bool suspend,
+        bool viewFirst,
+        CancellationToken cancellationToken
+    )
+    {
+        await using var prefix = new BlockingTestHook(Timeout);
+        var backend = new TaskCompletionSource<int>(
+            TaskCreationOptions.RunContinuationsAsynchronously
+        );
+        int calls = 0;
+        CancellationToken loaderToken = default;
+        await using var cache = CacheBuilder
+            .Create<string, int>(8)
+            .Comparer(StringComparer.OrdinalIgnoreCase)
+            .MaxConcurrentLoads(1)
+            .RecordStatistics()
+            .BuildAsyncLoading(
+                (_, token) =>
+                {
+                    Interlocked.Increment(ref calls);
+                    loaderToken = token;
+                    prefix.Invoke();
+                    return suspend ? backend.Task : Task.FromResult(101);
+                }
+            );
+        var installer = Task.Run(
+            () => cache.GetAsync("key", CancellationToken.None),
+            CancellationToken.None
+        );
+        Task<int>? first = null;
+        Task<int>? installed = null;
+        try
+        {
+            await prefix.Entered.WaitAsync(Timeout, cancellationToken);
+            if (viewFirst)
+                cache.TryGetTask("KEY", out first).Should().BeTrue();
+            var refresh = cache.RefreshAsync("Key", CancellationToken.None).AsTask();
+            if (!viewFirst)
+                cache.TryGetTask("KEY", out first).Should().BeTrue();
+            refresh.Should().BeSameAs(first);
+            refresh.IsCompleted.Should().BeFalse();
+            cache.ReservedLoadCount.Should().Be(1);
+            cache.Statistics.InFlightLoads.Should().Be(1);
+            using var caller = new CancellationTokenSource();
+            var canceled = cache.GetAsync("KEY", caller.Token).AsTask();
+            await caller.CancelAsync();
+            await FluentActions
+                .Awaiting(() => canceled.WaitAsync(Timeout, cancellationToken))
+                .Should()
+                .ThrowAsync<OperationCanceledException>();
+            loaderToken.IsCancellationRequested.Should().BeFalse();
+            prefix.Release();
+            installed = (await installer.WaitAsync(Timeout, cancellationToken)).AsTask();
+            installed.IsCompleted.Should().Be(!suspend);
+            installed.Should().BeSameAs(first);
+        }
+        finally
+        {
+            prefix.Release();
+            backend.TrySetResult(101);
+        }
+
+        (await installed!.WaitAsync(Timeout, cancellationToken)).Should().Be(101);
+        (await first!.WaitAsync(Timeout, cancellationToken)).Should().Be(101);
+        cache.TryGetTask("key", out var ready).Should().BeTrue();
+        ready.Should().BeSameAs(first);
+        cache.ReservedLoadCount.Should().Be(0);
+        cache.Statistics.LoadSuccesses.Should().Be(1);
+        cache.Statistics.CoalescedWaiters.Should().Be(2);
+        calls.Should().Be(1);
+        prefix.TimedOut.Should().BeFalse();
+    }
+
+    [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task CancelingTheInstallerAfterSuspensionLeavesTheReservationWithTheBackend(
+        bool replace,
+        CancellationToken cancellationToken
+    )
+    {
+        var backend = new TaskCompletionSource<int>(
+            TaskCreationOptions.RunContinuationsAsynchronously
+        );
+        using var caller = new CancellationTokenSource();
+        CancellationToken loaderToken = default;
+        await using var cache = CacheBuilder
+            .Create<int, int>(8)
+            .MaxConcurrentLoads(1)
+            .RecordStatistics()
+            .BuildAsyncLoading(
+                (_, token) =>
+                {
+                    loaderToken = token;
+                    return backend.Task;
+                }
+            );
+        var installer = cache.GetAsync(1, caller.Token).AsTask();
+        Task<int>? joined = null;
+        try
+        {
+            installer.IsCompleted.Should().BeFalse();
+            cache.TryGetTask(1, out joined).Should().BeTrue();
+            await caller.CancelAsync();
+            await FluentActions
+                .Awaiting(() => installer.WaitAsync(Timeout, cancellationToken))
+                .Should()
+                .ThrowAsync<OperationCanceledException>();
+            if (replace)
+                cache.Put(1, 201);
+            joined!.IsCompleted.Should().BeFalse();
+            cache.ReservedLoadCount.Should().Be(1);
+            loaderToken.IsCancellationRequested.Should().BeFalse();
+            await FluentActions
+                .Awaiting(() => cache.GetAsync(2, cancellationToken).AsTask())
+                .Should()
+                .ThrowAsync<CacheLoadRejectedException>();
+        }
+        finally
+        {
+            backend.TrySetResult(101);
+        }
+        (await joined!.WaitAsync(Timeout, cancellationToken)).Should().Be(101);
+        cache.TryGet(1, out var resident).Should().BeTrue();
+        resident.Should().Be(replace ? 201 : 101);
+        cache.ReservedLoadCount.Should().Be(0);
+        cache.Statistics.LoadSuccesses.Should().Be(1);
+        cache.Statistics.LoadCancellations.Should().Be(0);
+    }
+
+    [Test]
+    [Arguments(false, false)]
+    [Arguments(false, true)]
+    [Arguments(true, false)]
+    [Arguments(true, true)]
+    public async Task DetachedAsyncPrefixCannotPublishOrReturnItsPermitEarly(
+        bool clear,
+        bool fail,
+        CancellationToken cancellationToken
+    )
+    {
+        await using var prefix = new BlockingTestHook(Timeout);
+        await using var cache = CacheBuilder
+            .Create<int, string>(8)
+            .MaxConcurrentLoads(1)
+            .BuildAsync();
+        var owner = Task.Run(
+            () =>
+                cache
+                    .GetOrAddAsync(
+                        1,
+                        (_, _) =>
+                        {
+                            prefix.Invoke();
+                            if (fail)
+                                throw new TestException();
+                            return Task.FromResult("stale");
+                        },
+                        CancellationToken.None
+                    )
+                    .AsTask(),
+            CancellationToken.None
+        );
+        try
+        {
+            await prefix.Entered.WaitAsync(Timeout, cancellationToken);
+            if (clear)
+                cache.Clear();
+            else
+                cache.Invalidate(1).Should().BeTrue();
+            cache.Put(1, "new");
+            await FluentActions
+                .Awaiting(() =>
+                    cache
+                        .GetOrAddAsync(2, static (_, _) => Task.FromResult("no"), cancellationToken)
+                        .AsTask()
+                )
+                .Should()
+                .ThrowAsync<CacheLoadRejectedException>();
+            cache.ReservedLoadCount.Should().Be(1);
+        }
+        finally
+        {
+            prefix.Release();
+        }
+        if (fail)
+            await FluentActions
+                .Awaiting(() => owner.WaitAsync(Timeout, cancellationToken))
+                .Should()
+                .ThrowAsync<TestException>();
+        else
+            (await owner.WaitAsync(Timeout, cancellationToken)).Should().Be("stale");
+        cache.ReservedLoadCount.Should().Be(0);
+        cache.TryGet(1, out var current).Should().BeTrue();
+        current.Should().Be("new");
+        prefix.TimedOut.Should().BeFalse();
+    }
+
+    [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task ShutdownReleasesObserversAndKeepsThePrefixCharged(
+        bool observe,
+        CancellationToken cancellationToken
+    )
+    {
+        await using var prefix = new BlockingTestHook(Timeout);
+        await using var cache = CacheBuilder
+            .Create<int, int>(8)
+            .BuildAsyncLoading(
+                (_, _) =>
+                {
+                    prefix.Invoke();
+                    return Task.FromResult(101);
+                }
+            );
+        var owner = Task.Run(
+            () => cache.GetAsync(1, CancellationToken.None).AsTask(),
+            CancellationToken.None
+        );
+        try
+        {
+            await prefix.Entered.WaitAsync(Timeout, cancellationToken);
+            Task<int>? task = null;
+            if (observe)
+                cache.TryGetTask(1, out task).Should().BeTrue();
+            await cache.DisposeAsync().AsTask().WaitAsync(Timeout, cancellationToken);
+            if (task is not null)
+                await FluentActions
+                    .Awaiting(() => task.WaitAsync(Timeout, cancellationToken))
+                    .Should()
+                    .ThrowAsync<ObjectDisposedException>();
+            cache.ReservedLoadCount.Should().Be(1);
+        }
+        finally
+        {
+            prefix.Release();
+        }
+        await FluentActions
+            .Awaiting(() => owner.WaitAsync(Timeout, cancellationToken))
+            .Should()
+            .ThrowAsync<ObjectDisposedException>();
+        cache.ReservedLoadCount.Should().Be(0);
+        prefix.TimedOut.Should().BeFalse();
+    }
+
+    [Test]
+    [Arguments("throw")]
+    [Arguments("fault")]
+    [Arguments("cancel")]
+    [Arguments("null-task")]
+    [Arguments("null-value")]
+    public async Task ObserverOfAFailedPrefixGetsTheSameTerminalTaskAndCanRetry(string failure)
+    {
+        await using var cache = CacheBuilder
+            .Create<int, string>(32)
+            .RecordStatistics()
+            .BuildAsync();
+        Task<string>? observed = null;
+        var installer = cache
+            .GetOrAddAsync(1, (_, _) =>
+            {
+                cache.TryGetTask(1, out observed).Should().BeTrue();
+                return failure switch
+                {
+                    "throw" => throw new TestException(),
+                    "fault" => Task.FromException<string>(new TestException()),
+                    "cancel" => Task.FromCanceled<string>(new CancellationToken(true)),
+                    "null-task" => null!,
+                    _ => Task.FromResult<string>(null!),
+                };
+            })
+            .AsTask();
+        installer.Should().BeSameAs(observed);
+        var outcome = FluentActions.Awaiting(() => installer.WaitAsync(Timeout));
+        if (failure == "cancel")
+            await outcome.Should().ThrowAsync<OperationCanceledException>();
+        else if (failure is "throw" or "fault")
+            await outcome.Should().ThrowAsync<TestException>();
+        else
+            await outcome.Should().ThrowAsync<InvalidOperationException>();
+        cache.ReservedLoadCount.Should().Be(0);
+        cache.Statistics.LoadCancellations.Should().Be(failure == "cancel" ? 1 : 0);
+        cache.Statistics.LoadFailures.Should().Be(failure == "cancel" ? 0 : 1);
+        cache.TryGetTask(1, out _).Should().BeFalse();
+        (await cache.GetOrAddAsync(1, static (_, _) => Task.FromResult("retry")))
+            .Should()
+            .Be("retry");
+    }
+
+    [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task InlinePublicationRestoresTheBackendCompletionContext(bool fail)
+    {
+        var context = new AsyncLocal<string>();
+        // A backend is allowed to run its continuations inside SetResult.
+        var backend = new TaskCompletionSource<int>(TaskCreationOptions.None);
+        await using var cache = CacheBuilder
+            .CreateWeighted<int, int>(64, 32, (_, _) =>
+            {
+                context.Value = "weigher";
+                if (fail)
+                    throw new TestException();
+                return 1;
+            })
+            .BuildAsyncLoading((_, _) => backend.Task);
+        Task<int> pending = cache.GetAsync(1).AsTask();
+        pending.IsCompleted.Should().BeFalse();
+        string? observed = await Task.Run(() =>
+        {
+            context.Value = "backend";
+            backend.SetResult(101);
+            return context.Value;
+        });
+        if (fail)
+            await FluentActions
+                .Awaiting(() => pending.WaitAsync(Timeout))
+                .Should()
+                .ThrowAsync<TestException>();
+        else
+            (await pending.WaitAsync(Timeout)).Should().Be(101);
+        observed.Should().Be("backend");
+    }
+
+    [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task AsyncPublicationIsolatesTheWeigherFromTheCaller(bool fail)
+    {
+        var context = new AsyncLocal<int> { Value = 1 };
+        int calls = 0;
+        await using var cache = CacheBuilder
+            .CreateWeighted<int, int>(64, 32, (_, _) =>
+            {
+                context.Value = 2;
+                calls++;
+                if (fail)
+                    throw new OperationCanceledException();
+                return 1;
+            })
+            .RecordStatistics()
+            .BuildAsyncLoading(static (_, _) => Task.FromResult(101));
+        var result = cache.GetAsync(1).AsTask();
+        context.Value.Should().Be(1);
+        if (fail)
+        {
+            await FluentActions
+                .Awaiting(() => result.WaitAsync(Timeout))
+                .Should()
+                .ThrowAsync<OperationCanceledException>();
+            cache.Statistics.LoadFailures.Should().Be(1);
+            cache.Statistics.LoadCancellations.Should().Be(0);
+            cache.TryGet(1, out _).Should().BeFalse();
+        }
+        else
+            (await result.WaitAsync(Timeout)).Should().Be(101);
+        calls.Should().Be(1);
+        cache.ReservedLoadCount.Should().Be(0);
+    }
+
+    private sealed class TestException : Exception;
+}

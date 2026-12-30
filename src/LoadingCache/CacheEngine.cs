@@ -301,6 +301,17 @@ internal sealed partial class CacheEngine<TKey, TValue> : IDisposable
             && _loadTimeoutTicks < 0
             && _testHooks?.AfterFlightInstalled is null;
         independent &= canStripe;
+        // A completed task can publish like a private synchronous load when
+        // publication requires no user callback or rollback-capable alarm.
+        _deferAsyncFlight =
+            _deferSyncFlight
+            && independent
+            && !options.EnableExpirationScheduler
+            && options.Weigher is null
+            && options.Expiry is null
+            && options.EvictionListener is null
+            && options.RemovalListener is null
+            && ReferenceEquals(options.TimeProvider, TimeProvider.System);
         int stripes = independent ? KeyStripeCount(journalCapacity, processorStripes) : 1;
         _stripeCapacity = independent ? journalCapacity / stripes : 0;
         _singleLoadLimit = independent
@@ -529,7 +540,12 @@ internal sealed partial class CacheEngine<TKey, TValue> : IDisposable
         {
             _epoch = ++_nextEpoch;
             ClearEntriesLocked();
-            flights = [.. _stripes.SelectMany(static stripe => stripe.Active)];
+            flights =
+            [
+                .. _stripes
+                    .SelectMany(static stripe => stripe.Active)
+                    .Select(static item => item.Flight),
+            ];
             timeoutTimers = DetachFlightTimeoutTimersLocked(flights);
         }
 
@@ -622,10 +638,13 @@ internal sealed partial class CacheEngine<TKey, TValue> : IDisposable
                     executing++;
                 else if (
                     entry.Flight is not { IsRefresh: false } current
-                    || (GetBulkGroup(current) is null && !ReferenceEquals(current.Mapping, entry))
                     || ForHash(current.RegistryHash).Active is not { } active
                     || (uint)current.RegistryIndex >= (uint)active.Count
-                    || !ReferenceEquals(active[current.RegistryIndex], current)
+                    || !ReferenceEquals(active[current.RegistryIndex].Flight, current)
+                    || (
+                        GetBulkGroup(current) is null
+                        && !ReferenceEquals(MappingLocked(current), entry)
+                    )
                 )
                 {
                     throw new InvalidOperationException(
@@ -662,7 +681,7 @@ internal sealed partial class CacheEngine<TKey, TValue> : IDisposable
                     );
 
                 int index = 0;
-                foreach (Flight flight in stripe.Active)
+                foreach (var (flight, _) in stripe.Active)
                 {
                     if (
                         flight.RegistryIndex != index++

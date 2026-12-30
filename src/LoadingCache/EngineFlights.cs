@@ -47,12 +47,43 @@ internal sealed partial class CacheEngine<TKey, TValue>
         }
     }
 
-    private void RegisterFlightLocked(Flight flight)
+    private void RegisterFlightLocked(Flight flight, Entry entry) =>
+        RegisterFlightLocked(flight, entry.Hash, entry.Retired ? null : entry);
+
+    private void RegisterFlightLocked(Flight flight, uint hash, object? mappings)
     {
-        flight.RegistryHash = flight.Mapping?.Hash ?? 0;
-        var active = ForHash(flight.RegistryHash).Active;
+        var active = ForHash(hash).Active;
+        flight.RegistryHash = hash;
         flight.RegistryIndex = active.Count;
-        active.Add(flight);
+        active.Add((flight, mappings));
+    }
+
+    // Single flights own one mapping, bulk flights own an array under the
+    // coordinated gate. A late completion may already have been retired.
+    private object? MappingsLocked(Flight flight)
+    {
+        System.Diagnostics.Debug.Assert(Monitor.IsEntered(KeyOwner(flight.RegistryHash)));
+        if (flight.IsRetired)
+            return null;
+        var registration = ForHash(flight.RegistryHash).Active[flight.RegistryIndex];
+        System.Diagnostics.Debug.Assert(ReferenceEquals(registration.Flight, flight));
+        return registration.Mappings;
+    }
+
+    private Entry? MappingLocked(Flight flight) => MappingsLocked(flight) as Entry;
+
+    // Publication can end long before a non-cooperative reload returns.
+    // Keep its reservation, but release the previous value and task view.
+    private void RevokeRefreshLocked(Flight flight)
+    {
+        System.Diagnostics.Debug.Assert(flight.IsRefresh && MappingLocked(flight) is not null);
+        Volatile.Write(ref flight.PublishRevoked, 1);
+        ReleaseMappingLocked(flight);
+    }
+
+    private void ReleaseMappingLocked(Flight flight)
+    {
+        ForHash(flight.RegistryHash).Active[flight.RegistryIndex] = (flight, null);
     }
 
     private void InvokeInstallationHook(Flight flight, Action afterInstall)
@@ -187,9 +218,12 @@ internal sealed partial class CacheEngine<TKey, TValue>
 
     private void ScheduleObservation(AsyncFlight flight, Task<TValue> load)
     {
-        // Snapshot the weak owner before scheduling; do not extend this engine's strong lifetime with a later field read.
-        // ReSharper disable once InlineTemporaryVariable
         WeakReference<CacheEngine<TKey, TValue>> owner = _observationOwner;
+        if (!load.IsCompleted)
+        {
+            ObserveWhenReady(owner, flight, load);
+            return;
+        }
         if (ExecutionContext.IsFlowSuppressed())
         {
             _ = ObserveAsync(owner, flight, load);
@@ -201,6 +235,18 @@ internal sealed partial class CacheEngine<TKey, TValue>
             _ = ObserveAsync(owner, flight, load);
         }
     }
+
+    // Register on the backend task without capturing request state or
+    // mutating the caller's ExecutionContext. The callback holds a weak
+    // engine, and the registry needs no reference back to the backend.
+    private static void ObserveWhenReady(
+        WeakReference<CacheEngine<TKey, TValue>> owner,
+        AsyncFlight flight,
+        Task<TValue> load
+    ) =>
+        load.ConfigureAwait(false)
+            .GetAwaiter()
+            .UnsafeOnCompleted(() => _ = ObserveAsync(owner, flight, load));
 
     private static async Task ObserveAsync(
         WeakReference<CacheEngine<TKey, TValue>> owner,
@@ -300,7 +346,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
                     claimed
                     && _disposed == 0
                     && flight.Epoch == _epoch
-                    && flight.Mapping is { } entry
+                    && MappingLocked(flight) is { } entry
                     && _entries.IsCurrent(entry)
                     && !Volatile.Read(ref entry.IsReady)
                     && ReferenceEquals(entry.Flight, flight)
@@ -640,15 +686,16 @@ internal sealed partial class CacheEngine<TKey, TValue>
         int last = active.Count - 1;
         if (slot != last)
         {
-            Flight moved = active[last];
+            var moved = active[last];
             active[slot] = moved;
-            moved.RegistryIndex = slot;
+            moved.Flight.RegistryIndex = slot;
         }
         active.RemoveAt(last);
+        if (last == 0 && (_disposed != 0 || flight.Epoch != _epoch))
+            active.Capacity = 0;
         ReleaseSingleLoadLocked();
         flight.RegistryIndex = -1;
         flight.Deadline = null;
-        flight.Mapping = null;
         return TryClaimShutdownSourceLocked();
     }
 

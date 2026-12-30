@@ -7,18 +7,16 @@ internal sealed partial class CacheEngine<TKey, TValue>
     where TKey : notnull
     where TValue : notnull
 {
-    // A synchronous caller already owns its stack and the exact placeholder.
-    // It installs and starts under one key lock, so no caller can observe a
-    // private load that still needs a helper. Until another caller can
-    // observe its result, it needs no wait object. Revocation can detach
-    // the entry, so both counts outlive membership.
+    // The installer owns the placeholder until it returns, suspends or
+    // gains a waiter. Installation also claims the only start. Revocation
+    // can detach the entry, so both counts outlive membership.
     private readonly bool _deferSyncFlight;
+    private readonly bool _deferAsyncFlight;
 
     private Flight JoinPendingLocked(Entry entry) => entry.Flight ?? SharePrivateLoadLocked(entry);
 
     private void StartPrivateLoadLocked(Entry entry)
     {
-        entry.StartPrivateLoad();
         var stripe = ForHash(entry.Hash);
         stripe.Reserved++;
         stripe.Running++;
@@ -26,29 +24,37 @@ internal sealed partial class CacheEngine<TKey, TValue>
     }
 
     // Transfer the running permit. No waiter may start the loader again.
-    private SyncFlight SharePrivateLoadLocked(Entry entry)
+    private Flight SharePrivateLoadLocked(Entry entry)
     {
-        if (entry.Flight is SyncFlight existing)
+        if (entry.Flight is { } existing)
             return existing;
 
         Debug.Assert(entry.IsPrivateLoadRunning);
         entry.KeepIdentityLocked();
-        var shared = new SyncFlight(entry.StrongKey, entry.Epoch, null)
-        {
-            Mapping = entry,
-            Executing = true,
-            Started = 1,
-            StartRequested = 1,
-        };
-        entry.Flight = shared;
+        Flight shared = entry.IsAsyncPrefix
+            ? new AsyncFlight(entry.StrongKey, entry.Epoch, null)
+            : new SyncFlight(entry.StrongKey, entry.Epoch, null);
+        shared.Executing = true;
+        shared.Started = 1;
+        shared.StartRequested = 1;
         var stripe = ForHash(entry.Hash);
+        RegisterFlightLocked(shared, entry);
         stripe.Executing--;
         stripe.Reserved--;
-        RegisterFlightLocked(shared);
+        entry.Flight = shared;
         // Shutdown may already have taken its snapshot of the shared registry.
         if (_disposed != 0)
             shared.SetDisposed();
         return shared;
+    }
+
+    private long StartPrivateTimer()
+    {
+        if (_counters is null)
+            return 0;
+        long start = _timeProvider.GetTimestamp();
+        RecordCounter(CacheCounterKind.LoadsStarted);
+        return start;
     }
 
     private TValue RunPrivateLoad(Entry entry, Func<TKey, TValue> factory)
@@ -60,11 +66,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
         TimeSpan duration;
         try
         {
-            if (_counters is not null)
-            {
-                start = _timeProvider.GetTimestamp();
-                RecordCounter(CacheCounterKind.LoadsStarted);
-            }
+            start = StartPrivateTimer();
             using (LoadChain.Enter(entry.StrongKey))
                 value = factory(entry.StrongKey);
             if (value is null)
@@ -75,17 +77,76 @@ internal sealed partial class CacheEngine<TKey, TValue>
         }
         catch (Exception error)
         {
-            SyncFlight shared;
+            Flight shared;
             using (EnterKey(entry.Hash))
                 shared = ShareRunningLocked(entry, start);
             CompleteFailure(shared, error, error is OperationCanceledException);
             return shared.Wait();
         }
 
-        return CompletePrivateLoad(entry, value, weight, timestamp, duration, start);
+        var joined = CompletePrivateLoad(entry, value, weight, timestamp, duration, start);
+        return joined is null ? value : joined.Wait();
     }
 
-    private TValue CompletePrivateLoad(
+    // A caller can observe the prefix before the loader even returns a
+    // Task. Preserve that observer's promise across invalidation and Clear.
+    // Suspension transfers ownership before attaching the weak observer.
+    private ValueTask<TValue> RunPrivateAsyncLoad(
+        Entry entry,
+        Func<TKey, CancellationToken, Task<TValue>> factory,
+        CancellationToken cancellationToken
+    )
+    {
+        TKey key = entry.StrongKey;
+        long start = StartPrivateTimer();
+        Task<TValue> load;
+        try
+        {
+            using var scope = LoadChain.Enter(key);
+            load = factory(key, _shutdownCts.Token)
+                ?? throw new InvalidOperationException(
+                    "The loading delegate returned a null Task."
+                );
+        }
+        catch (Exception error)
+        {
+            AsyncFlight failed;
+            using (EnterKey(entry.Hash))
+                failed = (AsyncFlight)ShareRunningLocked(entry, start);
+            CompleteFailure(failed, error, error is OperationCanceledException);
+            return WaitForFlight(failed, key, cancellationToken);
+        }
+
+        if (!load.IsCompletedSuccessfully || load.Result is not { } value)
+        {
+            AsyncFlight pending;
+            using (EnterKey(entry.Hash))
+                pending = (AsyncFlight)ShareRunningLocked(entry, start);
+            ScheduleObservation(pending, load);
+            return WaitForFlight(pending, key, cancellationToken);
+        }
+
+        try
+        {
+            var joined = CompletePrivateLoad(
+                entry,
+                value,
+                1,
+                GetPublicationTimestamp(),
+                TimeSpan.MaxValue,
+                start
+            );
+            return joined is null
+                ? new ValueTask<TValue>(value)
+                : WaitForFlight((AsyncFlight)joined, key, cancellationToken);
+        }
+        catch (Exception error)
+        {
+            return ValueTask.FromException<TValue>(error);
+        }
+    }
+
+    private Flight? CompletePrivateLoad(
         Entry entry,
         TValue value,
         long weight,
@@ -94,7 +155,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
         long start
     )
     {
-        SyncFlight? shared = null;
+        Flight? shared = null;
         bool force = false;
         using SynchronousEvictionScope evictionScope = BeginSynchronousEvictionScope(
             completePolicyWrites: false
@@ -146,7 +207,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
                         RecordPrivateResult(start, CacheCounterKind.LoadSuccesses);
                         ReleasePrivateLocked(hash);
                         ThrowIfDisposed();
-                        return value;
+                        return null;
                     }
 
                     // An uncovered publication can still fail outside
@@ -164,7 +225,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
         if (shared is not null)
         {
             CompleteSuccess(shared, value, (weight, duration));
-            return shared.Wait();
+            return shared;
         }
 
         // No further join is possible. Hold the permit through the timer
@@ -201,7 +262,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
                 _shutdownCts.Dispose();
         }
         ObjectDisposedException.ThrowIf(disposed, nameof(LoadingCache));
-        return value;
+        return null;
     }
 
     private void RecordPrivateResult(long start, CacheCounterKind outcome)
@@ -222,7 +283,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
         stripe.Running--;
     }
 
-    private SyncFlight ShareRunningLocked(Entry entry, long timestamp)
+    private Flight ShareRunningLocked(Entry entry, long timestamp)
     {
         var flight = SharePrivateLoadLocked(entry);
         if (_counters is not null)
