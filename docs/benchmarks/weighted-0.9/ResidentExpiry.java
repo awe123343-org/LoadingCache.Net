@@ -26,7 +26,8 @@ public final class ResidentExpiry {
             case "edit" -> 1;
             case "read" -> 2;
             case "set" -> 3;
-            default -> throw new IllegalArgumentException("Expected renew, edit, read or set.");
+            case "explicit" -> 4;
+            default -> throw new IllegalArgumentException("Expected renew, edit, read, set or explicit.");
         };
         var keys = new Key[size];
         Arrays.setAll(keys, Key::new);
@@ -48,7 +49,7 @@ public final class ResidentExpiry {
             long start = System.nanoTime();
             for (int pass = 0; pass < OPERATIONS / size; pass++) {
                 clock.addAndGet(SECOND);
-                expiry.next = (mode == 1 || mode == 3) && pass % 2 == 0 ? 20 * SECOND : 10 * SECOND;
+                expiry.next = (mode == 1 || mode == 3 || mode == 4) && pass % 2 == 0 ? 20 * SECOND : 10 * SECOND;
                 if (mode == 2) {
                     for (var key : keys)
                         if (cache.getIfPresent(key) != key)
@@ -58,7 +59,10 @@ public final class ResidentExpiry {
                         view.setExpiresAfter(key, expiry.next, TimeUnit.NANOSECONDS);
                 } else {
                     expected = pass % 2 == 0 ? first : second;
-                    for (int i = 0; i < size; i++) cache.put(keys[i], expected[i]);
+                    for (int i = 0; i < size; i++) {
+                        if (mode == 4) view.put(keys[i], expected[i], expiry.next, TimeUnit.NANOSECONDS);
+                        else cache.put(keys[i], expected[i]);
+                    }
                 }
             }
             cache.cleanUp();

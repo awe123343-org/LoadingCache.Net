@@ -16,7 +16,8 @@ int mode = args[1] switch
     "edit" => 1,
     "read" => 2,
     "set" => 3,
-    _ => throw new ArgumentException("Expected renew, edit, read or set."),
+    "explicit" => 4,
+    _ => throw new ArgumentException("Expected renew, edit, read, set or explicit."),
 };
 Console.Error.WriteLine(RuntimeInformation.FrameworkDescription);
 var keys = Enumerable.Range(0, size).Select(i => new Key(i)).ToArray();
@@ -46,7 +47,7 @@ for (int round = 0; round < rounds; round++)
     for (int pass = 0; pass < Operations / size; pass++)
     {
         clock.Now += TimeSpan.TicksPerSecond;
-        expiry.Next = mode is 1 or 3 && pass % 2 == 0 ? longTime : shortTime;
+        expiry.Next = mode is 1 or 3 or 4 && pass % 2 == 0 ? longTime : shortTime;
         if (mode == 2)
         {
             foreach (var key in keys)
@@ -63,7 +64,10 @@ for (int round = 0; round < rounds; round++)
         {
             expected = pass % 2 == 0 ? first : second;
             for (int i = 0; i < size; i++)
-                cache.Put(keys[i], expected[i]);
+                if (mode == 4)
+                    cache.Put(keys[i], expected[i], expiry.Next);
+                else
+                    cache.Put(keys[i], expected[i]);
         }
     }
     cache.CleanUp();

@@ -13,6 +13,7 @@ int workers = int.Parse(args[0], CultureInfo.InvariantCulture);
 if (workers is < 1 or > 128 || !GCSettings.IsServerGC)
     throw new ArgumentException("Use Server GC and 1 to 128 workers.");
 Console.Error.WriteLine(RuntimeInformation.FrameworkDescription);
+Console.Error.WriteLine(Stopwatch.Frequency);
 
 long callbacks = 0;
 var builder = args[1] switch
@@ -101,6 +102,11 @@ for (int round = 0; round < Rounds; round++)
         throw new InvalidOperationException("Invalid window.");
 
     Array.Sort(ticks);
+    if (args.Length == 3)
+    {
+        using var file = File.Create($"{args[2]}-{round}.bin");
+        file.Write(MemoryMarshal.AsBytes(ticks.AsSpan(Length - 8192)));
+    }
     long pressure = after.WriteBufferPressure - before.WriteBufferPressure;
     int slow = ticks.Count(t => t > Stopwatch.Frequency / 1000);
     Console.WriteLine(

@@ -1,0 +1,189 @@
+using System.Globalization;
+using System.Runtime;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using LoadingCache;
+
+CultureInfo.CurrentCulture = CultureInfo.InvariantCulture;
+Console.Error.WriteLine(
+    $"{RuntimeInformation.FrameworkDescription} server={GCSettings.IsServerGC}"
+);
+int count = int.Parse(args[0], CultureInfo.InvariantCulture);
+int rounds = int.Parse(args[1], CultureInfo.InvariantCulture);
+_ = Live();
+Calibrate(Math.Max(count, 131072));
+var keys = Enumerable.Range(0, count).Select(i => new Key(i)).ToArray();
+var waits = new Task<Key>[count];
+Console.WriteLine("case,count,round,allocated,live,clear,disposed,loadAlloc,readyLive");
+foreach (string kind in args.Skip(2))
+{
+    if (
+        kind
+        is not (
+            "empty"
+            or "plain"
+            or "weight"
+            or "weight-ttl"
+            or "ttl"
+            or "tti"
+            or "both"
+            or "var"
+            or "weight-var"
+            or "infinite"
+            or "task"
+            or "completed"
+            or "pending"
+            or "wait"
+            or "wait8"
+        )
+    )
+        throw new ArgumentException("Unknown memory profile.");
+    for (int round = 0; round < rounds; round++)
+    {
+        var gates = kind is "pending" or "wait" or "wait8"
+            ? keys.Select(_ => new TaskCompletionSource<Key>()).ToArray()
+            : null;
+        using var cancellation = new CancellationTokenSource();
+        var bytes = Fill(keys, waits, kind, gates, cancellation.Token);
+        Console.WriteLine(
+            $"{kind},{count},{round},{bytes.Allocated},{bytes.Live},{bytes.Cleared},{bytes.Disposed},{bytes.LoadAlloc},{bytes.Ready}"
+        );
+        GC.KeepAlive(gates);
+        GC.KeepAlive(waits);
+        GC.KeepAlive(keys);
+    }
+}
+
+[MethodImpl(MethodImplOptions.NoInlining)]
+static long Live()
+{
+    GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, blocking: true, compacting: true);
+    GC.WaitForPendingFinalizers();
+    GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, blocking: true, compacting: true);
+    var info = GC.GetGCMemoryInfo(GCKind.FullBlocking);
+    return info.HeapSizeBytes - info.FragmentedBytes;
+}
+
+[MethodImpl(MethodImplOptions.NoInlining)]
+static void Calibrate(int count)
+{
+    long live = Live();
+    long bytes = GC.GetTotalAllocatedBytes(true);
+    var pool = new Key[count];
+    for (int i = 0; i < pool.Length; i++)
+        pool[i] = new Key(i);
+    long allocated = GC.GetTotalAllocatedBytes(true) - bytes;
+    long retained = Live() - live;
+    GC.KeepAlive(pool);
+    Console.Error.WriteLine($"Control allocated {allocated}, retained {retained}.");
+    if (Math.Abs(retained - allocated) > allocated / 100)
+        throw new InvalidOperationException("Live heap calibration failed.");
+}
+
+[MethodImpl(MethodImplOptions.NoInlining)]
+static (long Allocated, long Live, long Cleared, long Disposed, long LoadAlloc, long Ready) Fill(
+    Key[] keys,
+    Task<Key>[] waits,
+    string kind,
+    TaskCompletionSource<Key>[]? gates,
+    CancellationToken token
+)
+{
+    int n = keys.Length;
+    var requests = kind == "wait8" ? new Task<Key>[n * 7] : [];
+    long live = Live();
+    long bytes = GC.GetTotalAllocatedBytes(true);
+    var builder = kind.StartsWith("weight", StringComparison.Ordinal)
+        ? CacheBuilder.CreateWeighted<Key, Key>(n * 2, n, static (_, _) => 2)
+        : CacheBuilder.Create<Key, Key>(n);
+    if (kind is "ttl" or "weight-ttl" or "both")
+        builder.ExpireAfterWrite(TimeSpan.FromHours(1));
+    if (kind is "tti" or "both")
+        builder.ExpireAfterAccess(TimeSpan.FromHours(1));
+    if (kind is "var" or "weight-var" or "infinite")
+        builder.ExpireAfter(
+            new Rule(kind == "infinite" ? TimeSpan.MaxValue : TimeSpan.FromHours(1))
+        );
+    var cache = builder
+        .RecordStatistics()
+        .BuildAsyncLoading((key, _) => gates is null ? Task.FromResult(key) : gates[key.Id].Task);
+    long start = GC.GetTotalAllocatedBytes(true);
+    if (kind != "empty")
+        foreach (var key in keys)
+        {
+            if (gates is not null)
+            {
+                waits[key.Id] = cache.GetAsync(key, kind == "wait" ? token : default).AsTask();
+                if (kind == "wait8")
+                    for (int j = 0; j < 7; j++)
+                        requests[7 * key.Id + j] = cache.GetAsync(key, token).AsTask();
+            }
+            else if (kind == "completed")
+            {
+                var loaded = cache.GetAsync(key, CancellationToken.None);
+                if (!loaded.IsCompletedSuccessfully || !ReferenceEquals(loaded.Result, key))
+                    throw new InvalidOperationException();
+            }
+            else
+            {
+                cache.Put(key, key);
+                if (kind == "task" && (!cache.TryGetTask(key, out var task) || task.Result != key))
+                    throw new InvalidOperationException();
+            }
+        }
+    cache.CleanUp();
+    long total = GC.GetTotalAllocatedBytes(true);
+    long retained = Live() - live;
+    if (cache.ReservedLoadCount != (gates is null ? 0 : n))
+        throw new InvalidOperationException();
+    long ready = retained;
+    if (gates is not null)
+    {
+        foreach (var key in keys)
+            gates[key.Id].SetResult(key);
+        foreach (var key in keys)
+            if (waits[key.Id].GetAwaiter().GetResult() != key)
+                throw new InvalidOperationException();
+        for (int i = 0; i < requests.Length; i++)
+            if (requests[i].GetAwaiter().GetResult() != keys[i / 7])
+                throw new InvalidOperationException();
+        Array.Clear(waits);
+        Array.Clear(requests);
+        cache.CleanUp();
+        ready = Live() - live;
+    }
+    if (
+        cache.EstimatedCount != (kind == "empty" ? 0 : n)
+        || cache.ReservedLoadCount != 0
+        || cache.Statistics.MaintenanceFaults != 0
+    )
+        throw new InvalidOperationException();
+    cache.Clear();
+    cache.CleanUp();
+    long cleared = Live() - live;
+    if (cache.EstimatedCount != 0)
+        throw new InvalidOperationException();
+    cache.DisposeAsync().AsTask().GetAwaiter().GetResult();
+    long disposed = Live() - live;
+    GC.KeepAlive(requests);
+    GC.KeepAlive(keys);
+    GC.KeepAlive(gates);
+    GC.KeepAlive(cache);
+    return (total - bytes, retained, cleared, disposed, total - start, ready);
+}
+
+sealed class Key(int id)
+{
+    public int Id { get; } = id;
+
+    public override int GetHashCode() => Id;
+}
+
+sealed class Rule(TimeSpan duration) : IExpiry<Key, Key>
+{
+    public TimeSpan ExpireAfterCreate(Key key, Key value, TimeSpan currentDuration) => duration;
+
+    public TimeSpan ExpireAfterUpdate(Key key, Key value, TimeSpan currentDuration) => duration;
+
+    public TimeSpan ExpireAfterRead(Key key, Key value, TimeSpan currentDuration) => duration;
+}
