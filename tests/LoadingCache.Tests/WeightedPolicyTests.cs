@@ -6,6 +6,41 @@ namespace LoadingCache.Tests;
 public sealed class WeightedPolicyTests
 {
     [Test]
+    [Arguments(3, 1, false, false)]
+    [Arguments(1, 1, false, true)]
+    [Arguments(3, 0, true, true)]
+    [Arguments(3, 2, false, true)]
+    public void AHeavyCandidateNeedsEvidenceBeforeDisplacingSeveralResidents(
+        int excess,
+        int collisions,
+        bool reuse,
+        bool admitted
+    )
+    {
+        const uint hash = 0xD17E6A49u;
+        var policy = new WindowTinyLfuPolicy<int>(256, seed: 739);
+        for (int id = 0; id < 253; id++)
+        {
+            uint keyHash = id >= 253 - collisions ? hash : unchecked((uint)id * 0x9E3779B9u);
+            policy.Add(new PolicyNode<int>.Standalone(id, 1, keyHash));
+        }
+        var candidate = new PolicyNode<int>.Standalone(253, 3, hash);
+        policy.Add(candidate);
+        if (reuse)
+            policy.RecordAccess(candidate);
+
+        policy.Frequency(0).Should().Be(1);
+        policy.Frequency(hash).Should().Be(1 + collisions + (reuse ? 1 : 0));
+        var evicted = policy.Add(new PolicyNode<int>.Standalone(254, excess, 0x1234u));
+        if (admitted)
+            evicted.Select(node => node.Value).Should().Equal(Enumerable.Range(0, excess));
+        else
+            evicted.Should().ContainSingle().Which.Should().BeSameAs(candidate);
+        policy.WeightedSize.Should().Be(256);
+        policy.AssertInvariants();
+    }
+
+    [Test]
     [Arguments(1)]
     [Arguments(65535)]
     public void AnUnadmittedEntryAlreadyBelongsToItsOriginalEpoch(int weight)

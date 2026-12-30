@@ -1016,7 +1016,21 @@ internal sealed class WindowTinyLfuPolicy<T>
     {
         int candidateFrequency = _sketch.Frequency(candidate.Hash);
         int victimFrequency = _sketch.Frequency(victim.Hash);
-        if (candidateFrequency > victimFrequency)
+        // A single extra sketch count can come from a collision. Without
+        // recent window reuse, treat that lead as a tie when one heavier
+        // candidate would displace several positive-weight residents.
+        int lead = candidateFrequency - victimFrequency;
+        if (
+            lead > 0
+            && (
+                _unitWeight
+                || lead > 1
+                || _windowReused
+                || candidate.Weight <= victim.Weight
+                || victim.Weight == 0
+                || WeightedSize - Maximum <= victim.Weight
+            )
+        )
         {
             return true;
         }
