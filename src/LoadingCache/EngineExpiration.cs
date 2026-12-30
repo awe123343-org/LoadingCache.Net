@@ -168,6 +168,33 @@ internal sealed partial class CacheEngine<TKey, TValue>
         }
         ThrowIfDisposed();
         uint hash = _entries.Hash(key);
+        // The last wheel time is only a hint to skip an extra lock on
+        // shortening. Recheck the actual visit and expiry under the entry
+        // lock. Striped variable caches have no scheduler to rearm.
+        if (
+            HasKeyStripes
+            && !_hasAutomaticRefresh
+            && duration > TimeSpan.Zero
+            && duration != TimeSpan.MaxValue
+            && _entries.TryGetValue(key, hash, out Entry? current)
+            && current is VariableOrRefreshEntry deadline
+            && (
+                duration >= deadline.VariableDuration
+                || (
+                    deadline.TimerSlot > 0
+                    && deadline.TimerDeadline
+                        <= Volatile.Read(ref _expirationNow)
+                            + (ulong)(duration.Ticks / TimeSpan.TicksPerMillisecond)
+                )
+            )
+        )
+        {
+            lock (deadline.Sync)
+            {
+                if (TryChangeCoveredDeadlineLocked(deadline, duration, default, observedAt: null))
+                    return true;
+            }
+        }
         using SynchronousEvictionScope evictionScope = BeginSynchronousEvictionScope();
         bool reschedule = false;
         bool result;
@@ -319,24 +346,72 @@ internal sealed partial class CacheEngine<TKey, TValue>
         for (int attempt = 0; ; ++attempt)
         {
             CheckExpiryAttempt(attempt);
-            MutationSnapshot snapshot = CaptureMutationSnapshot(key, requireMissingHistory: false);
-            TimeSpan duration =
-                snapshot.State == DictionaryTransformState.Present
-                    ? ComputeUpdateDuration(key, value, snapshot.Duration)
-                    : ComputeCreateDuration(key, value);
-            if (
+            ThrowIfDisposed();
+            uint hash = _entries.Hash(key);
+            long epoch = Volatile.Read(ref _epoch);
+            TimeSpan duration;
+            MutationSnapshot snapshot;
+            if (!_entries.TryGetValue(key, hash, out Entry? current))
+            {
+                // A create duration depends on the proposed value. Check
+                // absence and the epoch under the key after the callback.
+                snapshot = new(
+                    DictionaryTransformState.Missing,
+                    null,
+                    epoch,
+                    0,
+                    0,
+                    hash,
+                    null,
+                    default,
+                    TimeSpan.MaxValue
+                );
+                duration = ComputeCreateDuration(key, value);
+            }
+            else if (
                 HasKeyStripes
                 && !_hasAutomaticRefresh
-                && duration != TimeSpan.MaxValue
-                && duration > TimeSpan.Zero
-                && snapshot.State == DictionaryTransformState.Present
-                && snapshot.Entry is VariableOrRefreshEntry entry
-                && TryRenewCoveredPublication(entry, key, value, weight, duration, snapshot)
+                && current is VariableOrRefreshEntry entry
+                && current.Epoch == epoch
+                && !current.PolicyDetached
+                && TryObserveVariable(entry, out var resident, out var observed)
+                && observed.Remaining > TimeSpan.Zero
             )
             {
-                _policy.OnAccess(entry);
-                return;
+                duration = _expiry!.ExpireAfterUpdate(key, value, observed.Remaining);
+                if (
+                    duration > TimeSpan.Zero
+                    && duration != TimeSpan.MaxValue
+                    && TryRenewCoveredPublication(entry, key, value, weight, duration, observed)
+                )
+                {
+                    _policy.OnAccess(entry);
+                    return;
+                }
+
+                // A shorter deadline, weight change or concurrent mutation needs
+                // key ownership. Do not repeat user code unless the input changed.
+                snapshot = new(
+                    DictionaryTransformState.Present,
+                    entry,
+                    epoch,
+                    observed.Publication,
+                    observed.Revision,
+                    hash,
+                    null,
+                    resident,
+                    observed.Remaining
+                );
             }
+            else
+            {
+                snapshot = CaptureMutationSnapshot(key, hash, requireMissingHistory: false);
+                duration =
+                    snapshot.State == DictionaryTransformState.Present
+                        ? ComputeUpdateDuration(key, value, snapshot.Duration)
+                        : ComputeCreateDuration(key, value);
+            }
+
             if (TryApplyMutation(key, snapshot, CacheMutation.Set(value), weight, duration))
                 return;
         }
@@ -344,20 +419,21 @@ internal sealed partial class CacheEngine<TKey, TValue>
 
     // The next visit covers the new publication. All structural changes
     // retire this identity under the entry monitor or advance the epoch.
+    // Explicit durations have no callback input to validate (revision zero).
     private bool TryRenewCoveredPublication(
         VariableOrRefreshEntry entry,
         TKey key,
         TValue value,
         long weight,
         TimeSpan duration,
-        in MutationSnapshot snapshot
+        in VariableSnapshot snapshot
     )
     {
         lock (entry.Sync)
         {
             if (
                 Volatile.Read(ref _disposed) != 0
-                || Volatile.Read(ref _epoch) != snapshot.Epoch
+                || Volatile.Read(ref _epoch) != entry.Epoch
                 || entry.Retired
                 || !entry.IsReady
                 || entry.Flight is not null
@@ -365,12 +441,20 @@ internal sealed partial class CacheEngine<TKey, TValue>
                 || Volatile.Read(ref entry.PublicationPending)
                 || entry.ResidentWeight != weight
                 || entry.IsEvicted
-                || entry.PublicationRevision != snapshot.PublicationRevision
-                || entry.DeadlineRevision != snapshot.DeadlineRevision
+                || (
+                    snapshot.Revision != 0
+                    && (
+                        entry.PublicationRevision != snapshot.Publication
+                        || entry.DeadlineVersion != snapshot.Revision
+                    )
+                )
             )
                 return false;
             var now = GetPublicationTimestamp();
-            if (!IsVariableDeadlineCovered(entry, now, duration))
+            if (
+                (snapshot.Revision == 0 || now != snapshot.At || duration < snapshot.Remaining)
+                && !IsVariableDeadlineCovered(entry, now, duration)
+            )
                 return false;
             _testHooks?.BeforeEntryMutationCommit?.Invoke(entry.Sync);
             MarkDictionaryTransformScopeMutation(key);
@@ -380,7 +464,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
     }
 
     private void ReplaceVariableValue(
-        Entry entry,
+        VariableOrRefreshEntry entry,
         TValue value,
         long weight,
         long now,
@@ -388,8 +472,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
     )
     {
         TValue old = entry.ImmutableStrongValue;
-        entry.SharedTask = null;
-        entry.SetPublication(value, weak: false, weight, now, duration);
+        entry.RenewVariable(value, now, duration);
         QueueReplacementNotificationLocked(entry.StrongKey, old, weight);
     }
 
@@ -423,7 +506,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
         bool reschedule =
             duration == TimeSpan.MaxValue
             || duration < GetRemainingDuration(entry, now, ExpirationKind.Variable);
-        ReplaceVariableValue(entry, value, weight, now, duration);
+        ReplaceVariableValue((VariableOrRefreshEntry)entry, value, weight, now, duration);
         if (reschedule)
             RescheduleEntryLocked(entry);
         return true;

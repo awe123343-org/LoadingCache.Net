@@ -233,9 +233,23 @@ internal sealed partial class CacheEngine<TKey, TValue>
             return previous;
         }
 
-        internal void ChangeDeadline(long timestamp, TimeSpan duration)
+        // A covered replacement keeps its weight, mapping and wheel visit.
+        // There is no refresh to preserve. Discard only the old task view.
+        internal void RenewVariable(TValue value, long now, TimeSpan duration)
         {
+            SharedTask = null;
             long revision = BeginEdit();
+            Atomic<TValue>.Write(ref _strongValue, value);
+            Volatile.Write(ref PublicationRevision, PublicationRevision + 1);
+            Volatile.Write(ref WriteTimestamp, now);
+            FinishEdit(revision, now, duration);
+        }
+
+        internal void ChangeDeadline(long timestamp, TimeSpan duration) =>
+            FinishEdit(BeginEdit(), timestamp, duration);
+
+        private void FinishEdit(long revision, long timestamp, TimeSpan duration)
+        {
             Volatile.Write(ref AccessTimestamp, timestamp);
             VariableDuration = duration;
             Volatile.Write(ref DeadlineVersion, unchecked(revision + 1));
@@ -464,7 +478,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
             set
             {
                 System.Diagnostics.Debug.Assert(Monitor.IsEntered(Sync));
-                if (_load is Flight { IsRefresh: true } refresh)
+                if (_load is { } owner && owner is Flight { IsRefresh: true } refresh)
                     refresh.ResidentTask = value;
                 else
                     Volatile.Write(ref _load, value);
@@ -497,7 +511,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
 
         internal Flight? Flight
         {
-            get => _load as Flight;
+            get => _load is { } owner ? owner as Flight : null;
             set => Volatile.Write(ref _load, value);
         }
 

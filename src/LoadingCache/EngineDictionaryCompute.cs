@@ -159,53 +159,18 @@ internal sealed partial class CacheEngine<TKey, TValue>
 
     // Capture an exact input for callbacks. The user code runs after both
     // locks are released. A pending load is distinct from an absent key.
-    private MutationSnapshot CaptureMutationSnapshot(TKey key, bool requireMissingHistory = true)
+    private MutationSnapshot CaptureMutationSnapshot(TKey key)
     {
         ThrowIfDisposed();
-        uint hash = _entries.Hash(key);
-        if (!requireMissingHistory)
-        {
-            // A create duration depends on the proposed value. A directory
-            // miss is enough to start its callback. Commit still checks the
-            // epoch and absence under key ownership, including a racing load.
-            long epoch = Volatile.Read(ref _epoch);
-            if (!_entries.TryGetValue(key, hash, out Entry? observed))
-                return new(
-                    DictionaryTransformState.Missing,
-                    null,
-                    epoch,
-                    0,
-                    0,
-                    hash,
-                    null,
-                    default,
-                    TimeSpan.MaxValue
-                );
+        return CaptureMutationSnapshot(key, _entries.Hash(key), requireMissingHistory: true);
+    }
 
-            // An unconditional variable Put needs only a duration for its
-            // callback. The commit checks membership and both revisions.
-            // Weak, pending and expired values use the structural path.
-            if (
-                HasKeyStripes
-                && !_hasAutomaticRefresh
-                && observed is VariableOrRefreshEntry current
-                && current.Epoch == epoch
-                && !current.PolicyDetached
-                && TryObserveVariable(current, out var value, out var captured)
-                && captured.Remaining > TimeSpan.Zero
-            )
-                return new(
-                    DictionaryTransformState.Present,
-                    current,
-                    epoch,
-                    captured.Publication,
-                    captured.Revision,
-                    hash,
-                    null,
-                    value,
-                    captured.Remaining
-                );
-        }
+    private MutationSnapshot CaptureMutationSnapshot(
+        TKey key,
+        uint hash,
+        bool requireMissingHistory
+    )
+    {
         using (EnterKey(hash, 1))
         {
             ThrowIfDisposedLocked();

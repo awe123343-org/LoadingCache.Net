@@ -10,19 +10,22 @@ public sealed class VariablePublicationTests
     private static readonly TimeSpan Timeout = TimeSpan.FromSeconds(10);
 
     [Test]
-    [Arguments(false, false)]
-    [Arguments(true, false)]
-    [Arguments(false, true)]
-    [Arguments(true, true)]
-    public async Task OneClockSampleCannotMixRevisions(bool put, bool replace)
+    [Arguments(false, "deadline")]
+    [Arguments(true, "deadline")]
+    [Arguments(false, "renew")]
+    [Arguments(true, "renew")]
+    [Arguments(false, "reweigh")]
+    [Arguments(true, "reweigh")]
+    public async Task OneClockSampleCannotMixRevisions(bool put, string change)
     {
         var clock = new PausingClock();
         var expiry = new Expiry();
-        using var cache = CacheBuilder
-            .Create<int, int>(128)
-            .TimeProvider(clock)
-            .ExpireAfter(expiry)
-            .Build();
+        bool replace = change != "deadline";
+        var builder =
+            change == "reweigh"
+                ? CacheBuilder.CreateWeighted<int, int>(128, 128, static (_, value) => value)
+                : CacheBuilder.Create<int, int>(128);
+        using var cache = builder.TimeProvider(clock).ExpireAfter(expiry).Build();
         cache.Put(1, 1, Initial);
         await using var gate = new BlockingTestHook(Timeout);
         var operation = Task.Run(() =>
@@ -39,8 +42,8 @@ public sealed class VariablePublicationTests
         try
         {
             await gate.Entered.WaitAsync(Timeout);
-            // Change the same entry after the first payload reads. Even the
-            // clock is unchanged, so only the revision can reveal this race.
+            // The clock stays fixed. Detect the edit by revision or, for a
+            // different weight, by re-resolving the replaced mapping.
             await Task.Run(() =>
                 {
                     if (replace)

@@ -75,6 +75,21 @@ internal sealed partial class CacheEngine<TKey, TValue>
             return;
         }
         using SynchronousEvictionScope evictionScope = BeginSynchronousEvictionScope();
+        if (
+            explicitDuration.HasValue
+            && HasKeyStripes
+            && !_hasAutomaticRefresh
+            && variableDuration > TimeSpan.Zero
+            && variableDuration != TimeSpan.MaxValue
+            && _entries.TryGetValue(key, hash, out Entry? found)
+            && found is VariableOrRefreshEntry resident
+            && TryRenewCoveredPublication(resident, key, value, weight, variableDuration, default)
+        )
+        {
+            _policy.OnAccess(resident);
+            return;
+        }
+
         bool forceWriteMaintenance;
         using (EnterPublication(hash, out forceWriteMaintenance))
         {

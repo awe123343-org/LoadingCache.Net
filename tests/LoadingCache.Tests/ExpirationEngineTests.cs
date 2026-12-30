@@ -8,7 +8,11 @@ public sealed class ExpirationEngineTests
     private static readonly TimeSpan Watchdog = TimeSpan.FromSeconds(5);
 
     [Test]
-    public async Task VariableReplacementFencesTheOldTaskAndReadDeadlineAtTheSameTimestamp()
+    [Arguments(true)]
+    [Arguments(false)]
+    public async Task VariableReplacementFencesTheOldTaskAndReadDeadlineAtTheSameTimestamp(
+        bool explicitDuration
+    )
     {
         var clock = new FakeTimeProvider(DateTimeOffset.UnixEpoch);
         var expiry = new TestExpiry
@@ -22,10 +26,14 @@ public sealed class ExpirationEngineTests
         expiry.OnRead = () =>
         {
             expiry.OnRead = null;
-            cache.Put(1, "new");
+            if (explicitDuration)
+                cache.Put(1, "new", expiry.UpdateDuration);
+            else
+                cache.Put(1, "new");
         };
         cache.TryGetTask(1, out var old).Should().BeTrue();
         (await old!).Should().Be("old");
+        expiry.UpdateCalls.Should().Be(explicitDuration ? 0 : 1);
         cache.Policy.VariableExpiration!.GetExpiresAfter(1).Should().Be(TimeSpan.FromSeconds(20));
         clock.Advance(TimeSpan.FromSeconds(5));
         cache.CleanUp();
@@ -249,6 +257,55 @@ public sealed class ExpirationEngineTests
     }
 
     [Test]
+    public async Task CoveredEditsCanPassAnUnrelatedRemovalInTheSameBucket()
+    {
+        await using var held = new BlockingTestHook(Watchdog);
+        Action? pause = null;
+        using var engine = new CacheEngine<int, string>(
+            new CacheEngineOptions<int, string>
+            {
+                MaximumSize = 256,
+                SupportsBulkLoading = false,
+                Comparer = EqualityComparer<int>.Create(static (x, y) => x == y, static _ => 0),
+                TimeProvider = new FakeTimeProvider(DateTimeOffset.UnixEpoch),
+                Expiry = new TestExpiry(),
+                TestHooks = new LoadingCacheTestHooks
+                {
+                    BeforeEntryMutationCommit = _ =>
+                        Interlocked.Exchange(ref pause, null)?.Invoke(),
+                },
+            }
+        );
+        engine.Put(1, "old", TimeSpan.FromMinutes(1));
+        engine.Put(2, "other", TimeSpan.FromMinutes(1));
+        engine.CleanUp();
+        var policy = engine.Policy.VariableExpiration!;
+        pause = held.Invoke;
+        var removal = Task.Run(() => engine.Invalidate(2));
+        try
+        {
+            await held.Entered.WaitAsync(Watchdog);
+            await Task.Run(() =>
+                {
+                    engine.Put(1, "new", TimeSpan.FromMinutes(2));
+                    policy.SetExpiresAfter(1, TimeSpan.FromMinutes(3)).Should().BeTrue();
+                })
+                .WaitAsync(Watchdog);
+        }
+        finally
+        {
+            held.Release();
+            (await removal.WaitAsync(Watchdog)).Should().BeTrue();
+        }
+        held.TimedOut.Should().BeFalse();
+        policy.GetExpiresAfter(1).Should().Be(TimeSpan.FromMinutes(3));
+        engine.Policy.TryGetQuietly(1, out var value).Should().BeTrue();
+        value.Should().Be("new");
+        engine.CleanUp();
+        engine.AssertInvariants();
+    }
+
+    [Test]
     public async Task OnlyAnEarlierVariableDeadlineNeedsToReachTheBusyWheel()
     {
         var clock = new FakeTimeProvider(DateTimeOffset.UnixEpoch);
@@ -325,6 +382,7 @@ public sealed class ExpirationEngineTests
     [Arguments("put")]
     [Arguments("set")]
     [Arguments("read")]
+    [Arguments("explicit")]
     public void AShortenedDeadlineCanReuseOnlyAnEarlierWheelVisit(string operation)
     {
         var clock = new FakeTimeProvider(DateTimeOffset.UnixEpoch);
@@ -358,6 +416,8 @@ public sealed class ExpirationEngineTests
             policy.SetExpiresAfter(1, shortened).Should().BeTrue();
         else if (operation == "read")
             engine.TryGet(1, out _).Should().BeTrue();
+        else if (operation == "explicit")
+            engine.Put(1, "new", shortened);
         else
             engine.Put(1, "new");
         changes.Should().Be(before);
@@ -365,7 +425,7 @@ public sealed class ExpirationEngineTests
         clock.Advance(TimeSpan.FromMilliseconds(7));
         engine.CleanUp();
         engine.Policy.TryGetQuietly(1, out var value).Should().BeTrue();
-        value.Should().Be(operation == "put" ? "new" : "old");
+        value.Should().Be(operation is "put" or "explicit" ? "new" : "old");
         policy.GetExpiresAfter(1).Should().Be(TimeSpan.FromMilliseconds(1));
         clock.Advance(TimeSpan.FromMilliseconds(1));
         engine.CleanUp();
