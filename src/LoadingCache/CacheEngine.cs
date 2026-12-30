@@ -315,11 +315,8 @@ internal sealed partial class CacheEngine<TKey, TValue> : IDisposable
             _deferSyncFlight
             && independent
             && !options.EnableExpirationScheduler
-            && options.Weigher is null
-            && options.Expiry is null
             && options.EvictionListener is null
-            && options.RemovalListener is null
-            && ReferenceEquals(options.TimeProvider, TimeProvider.System);
+            && options.RemovalListener is null;
         int stripes = independent ? KeyStripeCount(journalCapacity, processorStripes) : 1;
         _stripeCapacity = independent ? journalCapacity / stripes : 0;
         _singleLoadLimit = independent

@@ -60,6 +60,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
     private TValue RunPrivateLoad(Entry entry, Func<TKey, TValue> factory)
     {
         long start = 0;
+        bool started = false;
         TValue value;
         long weight;
         long timestamp;
@@ -67,6 +68,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
         try
         {
             start = StartPrivateTimer();
+            started = true;
             using (LoadChain.Enter(entry.StrongKey))
                 value = factory(entry.StrongKey);
             if (value is null)
@@ -77,11 +79,8 @@ internal sealed partial class CacheEngine<TKey, TValue>
         }
         catch (Exception error)
         {
-            Flight shared;
-            using (EnterKey(entry.Hash))
-                shared = ShareRunningLocked(entry, start);
-            CompleteFailure(shared, error, error is OperationCanceledException);
-            return shared.Wait();
+            return FailPrivate(entry, error, start, started, error is OperationCanceledException)
+                .Wait();
         }
 
         var joined = CompletePrivateLoad(entry, value, weight, timestamp, duration, start);
@@ -98,10 +97,13 @@ internal sealed partial class CacheEngine<TKey, TValue>
     )
     {
         TKey key = entry.StrongKey;
-        long start = StartPrivateTimer();
+        long start = 0;
+        bool started = false;
         Task<TValue> load;
         try
         {
+            start = StartPrivateTimer();
+            started = true;
             using var scope = LoadChain.Enter(key);
             load = factory(key, _shutdownCts.Token)
                 ?? throw new InvalidOperationException(
@@ -110,11 +112,14 @@ internal sealed partial class CacheEngine<TKey, TValue>
         }
         catch (Exception error)
         {
-            AsyncFlight failed;
-            using (EnterKey(entry.Hash))
-                failed = (AsyncFlight)ShareRunningLocked(entry, start);
-            CompleteFailure(failed, error, error is OperationCanceledException);
-            return WaitForFlight(failed, key, cancellationToken);
+            var failed = FailPrivate(
+                entry,
+                error,
+                start,
+                started,
+                error is OperationCanceledException
+            );
+            return WaitForFlight((AsyncFlight)failed, key, cancellationToken);
         }
 
         if (!load.IsCompletedSuccessfully || load.Result is not { } value)
@@ -128,14 +133,32 @@ internal sealed partial class CacheEngine<TKey, TValue>
 
         try
         {
-            var joined = CompletePrivateLoad(
-                entry,
-                value,
-                1,
-                GetPublicationTimestamp(),
-                TimeSpan.MaxValue,
-                start
-            );
+            Flight? joined;
+            if (
+                _weigher is null
+                && _expiry is null
+                && ReferenceEquals(_timeProvider, TimeProvider.System)
+            )
+            {
+                joined = CompletePrivateLoad(
+                    entry,
+                    value,
+                    1,
+                    GetPublicationTimestamp(),
+                    TimeSpan.MaxValue,
+                    start
+                );
+            }
+            else
+            {
+                using AsyncFlowControl? flow = ExecutionContext.IsFlowSuppressed()
+                    ? null
+                    : ExecutionContext.SuppressFlow();
+                var publication = PublishCompletedAsync(entry, load, start);
+                if (!publication.IsCompleted)
+                    throw new InvalidOperationException("A completed backend changed state.");
+                joined = publication.Result;
+            }
             return joined is null
                 ? new ValueTask<TValue>(value)
                 : WaitForFlight((AsyncFlight)joined, key, cancellationToken);
@@ -144,6 +167,47 @@ internal sealed partial class CacheEngine<TKey, TValue>
         {
             return ValueTask.FromException<TValue>(error);
         }
+    }
+
+    // Only a successfully completed task reaches this boundary. It cannot
+    // suspend, but restores the caller's execution context even when user
+    // code in a weigher, expiry rule or clock changes it before throwing.
+    private async ValueTask<Flight?> PublishCompletedAsync(
+        Entry entry,
+        Task<TValue> backend,
+        long start
+    )
+    {
+        var value = await backend.ConfigureAwait(false);
+        long weight;
+        TimeSpan duration;
+        long timestamp;
+        try
+        {
+            weight = ComputeWeight(entry.StrongKey, value);
+            duration = ComputeCreateDuration(entry.StrongKey, value);
+            timestamp = GetPublicationTimestamp();
+        }
+        catch (Exception error)
+        {
+            return FailPrivate(entry, error, start, started: true, canceled: false);
+        }
+        return CompletePrivateLoad(entry, value, weight, timestamp, duration, start);
+    }
+
+    private Flight FailPrivate(
+        Entry entry,
+        Exception error,
+        long start,
+        bool started,
+        bool canceled
+    )
+    {
+        Flight shared;
+        using (EnterKey(entry.Hash))
+            shared = started ? ShareRunningLocked(entry, start) : SharePrivateLoadLocked(entry);
+        CompleteFailure(shared, error, canceled);
+        return shared;
     }
 
     private Flight? CompletePrivateLoad(

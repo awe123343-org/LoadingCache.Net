@@ -458,5 +458,54 @@ public sealed class AsyncLoadOwnershipTests
         cache.ReservedLoadCount.Should().Be(0);
     }
 
+    [Test]
+    [Arguments(true)]
+    [Arguments(false)]
+    public async Task FailedStartClockReleasesReservationWithoutRecordingALoad(bool asynchronous)
+    {
+        var clock = new StartClock();
+        int calls = 0;
+        var builder = CacheBuilder
+            .Create<int, int>(1024)
+            .TimeProvider(clock)
+            .MaxConcurrentLoads(1)
+            .RecordStatistics();
+        if (asynchronous)
+        {
+            await using var cache = builder.BuildAsyncLoading((_, _) => Task.FromResult(++calls));
+            clock.FailNext();
+            await FluentActions
+                .Awaiting(() => cache.GetAsync(1).AsTask())
+                .Should()
+                .ThrowAsync<TestException>();
+            cache.ReservedLoadCount.Should().Be(0);
+            cache.Statistics.LoadsStarted.Should().Be(0);
+            cache.Statistics.LoadFailures.Should().Be(0);
+            (await cache.GetAsync(1)).Should().Be(1);
+        }
+        else
+        {
+            using var cache = builder.BuildLoading(_ => ++calls);
+            clock.FailNext();
+            FluentActions.Invoking(() => cache.Get(1)).Should().Throw<TestException>();
+            cache.ReservedLoadCount.Should().Be(0);
+            cache.Statistics.LoadsStarted.Should().Be(0);
+            cache.Statistics.LoadFailures.Should().Be(0);
+            cache.Get(1).Should().Be(1);
+        }
+    }
+
+    private sealed class StartClock : TimeProvider
+    {
+        private int _fail;
+
+        internal void FailNext() => Volatile.Write(ref _fail, 1);
+
+        public override long GetTimestamp() =>
+            Interlocked.Exchange(ref _fail, 0) != 0
+                ? throw new TestException()
+                : base.GetTimestamp();
+    }
+
     private sealed class TestException : Exception;
 }
