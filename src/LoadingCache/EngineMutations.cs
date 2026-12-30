@@ -61,6 +61,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
         // A suspended backend owns its flight, but must not root a hash bucket
         // or the resident policy queues via a pending entry or a refresh.
         internal readonly List<(Flight Flight, object? Mappings)> Active = [];
+        internal PendingObserver? SpareObserver;
         internal int Reserved;
         internal int Executing;
         internal int Running;

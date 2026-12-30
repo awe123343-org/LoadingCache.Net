@@ -221,7 +221,9 @@ internal sealed partial class CacheEngine<TKey, TValue>
         WeakReference<CacheEngine<TKey, TValue>> owner = _observationOwner;
         if (!load.IsCompleted)
         {
-            ObserveWhenReady(owner, flight, load);
+            var stripe = ForHash(flight.RegistryHash);
+            var observer = Interlocked.Exchange(ref stripe.SpareObserver, null);
+            (observer ?? new PendingObserver(owner)).Register(flight, load);
             return;
         }
         if (ExecutionContext.IsFlowSuppressed())
@@ -236,17 +238,45 @@ internal sealed partial class CacheEngine<TKey, TValue>
         }
     }
 
-    // Register on the backend task without capturing request state or
-    // mutating the caller's ExecutionContext. The callback holds a weak
-    // engine, and the registry needs no reference back to the backend.
-    private static void ObserveWhenReady(
-        WeakReference<CacheEngine<TKey, TValue>> owner,
-        AsyncFlight flight,
-        Task<TValue> load
-    ) =>
-        load.ConfigureAwait(false)
-            .GetAwaiter()
-            .UnsafeOnCompleted(() => _ = ObserveAsync(owner, flight, load));
+    // Only the backend owns a registered observer. An idle observer keeps
+    // the delegate and the engine's weak handle across requests.
+    private sealed class PendingObserver
+    {
+        private readonly WeakReference<CacheEngine<TKey, TValue>> _owner;
+        private readonly Action _completed;
+        private AsyncFlight? _flight;
+        private Task<TValue>? _load;
+
+        internal PendingObserver(WeakReference<CacheEngine<TKey, TValue>> owner)
+        {
+            _owner = owner;
+            _completed = Complete;
+        }
+
+        internal void Register(AsyncFlight flight, Task<TValue> load)
+        {
+            _flight = flight;
+            _load = load;
+            load.ConfigureAwait(false).GetAwaiter().UnsafeOnCompleted(_completed);
+        }
+
+        private void Complete()
+        {
+            // A task invokes its continuation once. Release both payloads
+            // before reuse, even if publication starts another load inline.
+            var flight = _flight!;
+            var load = _load!;
+            _flight = null;
+            _load = null;
+            if (_owner.TryGetTarget(out var cache))
+                Interlocked.CompareExchange(
+                    ref cache.ForHash(flight.RegistryHash).SpareObserver,
+                    this,
+                    null
+                );
+            _ = ObserveAsync(_owner, flight, load);
+        }
+    }
 
     private static async Task ObserveAsync(
         WeakReference<CacheEngine<TKey, TValue>> owner,

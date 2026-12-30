@@ -173,6 +173,72 @@ public sealed class EngineRetentionTests
     }
 
     [Test]
+    public async Task AQuietCacheReleasesTheCompletedBackendAndItsKey()
+    {
+        await using var cache = CacheBuilder.Create<Payload, Payload>(16).BuildAsync();
+        var (pending, references) = RetireBeforeCompletion(cache);
+        await pending.WaitAsync(TimeSpan.FromSeconds(10));
+        cache.CleanUp();
+        cache.ReservedLoadCount.Should().Be(0);
+        CollectTargets(references);
+        references.Should().OnlyContain(reference => !reference.IsAlive);
+        GC.KeepAlive(cache);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static (Task<Payload> Pending, WeakReference[] References) RetireBeforeCompletion(
+        IAsyncCache<Payload, Payload> cache
+    )
+    {
+        var gate = new TaskCompletionSource<Payload>();
+        var key = new Payload();
+        var pending = cache.GetOrAddAsync(key, (_, _) => gate.Task).AsTask();
+        cache.Clear();
+        gate.SetResult(new Payload());
+        return (pending, [new WeakReference(gate.Task), new WeakReference(key)]);
+    }
+
+    [Test]
+    public async Task ReentrantPublicationKeepsEachBackendWithItsOwnWaiters()
+    {
+        var gates = Enumerable
+            .Range(0, 3)
+            .Select(_ => new TaskCompletionSource<Payload>())
+            .ToArray();
+        IAsyncLoadingCache<int, Payload>? owner = null;
+        Task<Payload>? nested = null;
+        await using var cache = CacheBuilder
+            .CreateWeighted<int, Payload>(8, 8, (key, _) =>
+            {
+                if (key == 1)
+                    nested = owner!.GetAsync(2).AsTask();
+                return 1;
+            })
+            .Comparer(EqualityComparer<int>.Create(static (x, y) => x == y, static _ => 0))
+            .BuildAsyncLoading((key, _) => gates[key].Task);
+        owner = cache;
+        var oldest = cache.GetAsync(0).AsTask();
+        var first = cache.GetAsync(1).AsTask();
+        var result = new Payload();
+        gates[1].SetResult(result);
+        (await first.WaitAsync(TimeSpan.FromSeconds(10))).Should().BeSameAs(result);
+        nested.Should().NotBeNull();
+        nested!.IsCompleted.Should().BeFalse();
+        var joined = cache.GetAsync(2).AsTask();
+        var last = new Payload();
+        gates[2].SetResult(last);
+        (await nested.WaitAsync(TimeSpan.FromSeconds(10))).Should().BeSameAs(last);
+        (await joined).Should().BeSameAs(last);
+        oldest.IsCompleted.Should().BeFalse();
+        gates[0].SetCanceled();
+        await FluentActions
+            .Awaiting(() => oldest)
+            .Should()
+            .ThrowAsync<OperationCanceledException>();
+        cache.ReservedLoadCount.Should().Be(0);
+    }
+
+    [Test]
     public async Task PendingBackendAndCapturedLoadChainDoNotKeepTheirCacheAlive()
     {
         var loader = new CapturedLoad();
