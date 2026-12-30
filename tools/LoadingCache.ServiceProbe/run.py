@@ -68,7 +68,7 @@ def file_manifest(folder):
     }
 
 
-def metrics(result, profile, backend):
+def validate_client(result, profile):
     for key, expected in profile.items():
         require(result[key] == expected, f"Client profile changed: {key}")
     frequency = result["stopwatchFrequency"]
@@ -90,6 +90,13 @@ def metrics(result, profile, backend):
         require(
             all(isinstance(value, int) and value >= 0 for value in ticks), "Invalid request latency"
         )
+        if "DispatchTicks" in phase:
+            dispatch = phase["DispatchTicks"]
+            require(
+                len(dispatch) == offered
+                and all(isinstance(d, int) and 0 <= d <= t for d, t in zip(dispatch, ticks, strict=True)),
+                f"Invalid {name} dispatch delay",
+            )
         for outcome, count in (
             ("completed", "Completed"),
             ("rejected", "Rejected"),
@@ -111,6 +118,10 @@ def metrics(result, profile, backend):
             and phase["WallSecondsIncludingDrain"] > 0,
             "Invalid phase duration",
         )
+
+
+def metrics(result, profile, backend):
+    validate_client(result, profile)
     measured = result["measured"]
     server = result["server"]
     require(
@@ -152,8 +163,17 @@ def metrics(result, profile, backend):
         and server["requestsBeforeMeasurement"] == 1 + result["warmup"]["Offered"]
         and server["measuredRequests"] == measured["Offered"]
     )
+    diagnostics = {}
+    if "paced" in profile and valid:
+        dispatch = measured["DispatchTicks"]
+        elapsed = [t - d for t, d in zip(measured["LatencyTicks"], dispatch, strict=True)]
+        rank = math.ceil(measured["Completed"] * 0.99) - 1
+        unit = 1_000_000 / result["stopwatchFrequency"]
+        diagnostics["dispatchP99Microseconds"] = sorted(dispatch)[rank] * unit
+        diagnostics["afterDispatchP99Microseconds"] = sorted(elapsed)[rank] * unit
     return {
         "valid": valid,
+        **diagnostics,
         "cpuSecondsPerRequest": server["cpuSeconds"] / measured["Completed"]
         if measured["Completed"]
         else None,
@@ -167,12 +187,17 @@ def main():
     parser.add_argument("--framework", required=True, choices=("net8.0", "net10.0"))
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--smoke", action="store_true")
+    parser.add_argument(
+        "--diagnostic-pacing", choices=("timer", "spin"),
+        help="Measure client dispatch delay separately. These runs do not qualify the gate.",
+    )
     args = parser.parse_args()
     output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=False)
     summary = {
         "schemaVersion": 1,
         "status": "running",
+        "diagnosticPacing": args.diagnostic_pacing,
         "smoke": args.smoke,
         "framework": args.framework,
         "runs": [],
@@ -276,6 +301,8 @@ def main():
                 "timeoutMilliseconds": 5000,
             },
         }
+        if args.diagnostic_pacing:
+            manifest["profile"]["paced"] = args.diagnostic_pacing == "spin"
         write(output / "manifest.json", manifest)
         profile = manifest["profile"]
 
@@ -349,6 +376,8 @@ def main():
                         "--timeout-ms",
                         str(profile["timeoutMilliseconds"]),
                     ]
+                    if args.diagnostic_pacing:
+                        command.append("--paced" if profile["paced"] else "--record-dispatch")
                     commands["client"] = command
                     write(directory / "commands.json", commands)
                     started = time.monotonic()
@@ -456,7 +485,9 @@ def main():
         passed = all(row["valid"] and row[metric] <= 0.05 for row in pairs for metric in METRICS)
         verify_inputs()
         status = (
-            "smoke-only"
+            "diagnostic-only"
+            if args.diagnostic_pacing
+            else "smoke-only"
             if args.smoke
             else "inconclusive"
             if not precise

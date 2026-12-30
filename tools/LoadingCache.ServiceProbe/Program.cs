@@ -21,12 +21,29 @@ string mode = Read("--mode", "server");
 string backend = Read("--backend", "control");
 string expiry = Read("--expiry", "ttl");
 bool statistics = args.Contains("--statistics", StringComparer.Ordinal);
+bool mixed = args.Contains("--mixed", StringComparer.Ordinal);
+bool paced = args.Contains("--paced", StringComparer.Ordinal);
+bool recordDispatch = mixed || paced || args.Contains("--record-dispatch", StringComparer.Ordinal);
 int rate = ReadInt("--rate", 2000, 1, 100000);
 int seconds = ReadInt("--seconds", 30, 1, 300);
 int warmupSeconds = ReadInt("--warmup-seconds", 10, 1, 60);
 int maxPending = ReadInt("--max-pending", 256, 1, 4096);
 int timeoutMilliseconds = ReadInt("--timeout-ms", 5000, 1, 60000);
 string output = Read("--output", "service-result.json");
+if (mixed && mode == "server")
+{
+    await MixedTraffic
+        .ServeAsync(
+            backend,
+            expiry,
+            Read("--ready-file", "service-ready.txt"),
+            Read("--origin", ""),
+            checked(rate * seconds),
+            DrainCache
+        )
+        .ConfigureAwait(false);
+    return;
+}
 if (
     mode is not ("server" or "client")
     || backend is not ("control" or "cache")
@@ -174,6 +191,8 @@ return;
 async Task RunClient()
 {
     using var handler = new SocketsHttpHandler();
+    if (mixed)
+        handler.UseProxy = false;
     handler.MaxConnectionsPerServer = maxPending;
     using var client = new HttpClient(handler);
     client.BaseAddress = new Uri(Read("--url", "http://127.0.0.1:5000"), UriKind.Absolute);
@@ -201,6 +220,8 @@ async Task RunClient()
                     warmupSeconds,
                     maxPending,
                     timeoutMilliseconds,
+                    mixed,
+                    paced,
                     stopwatchFrequency = Stopwatch.Frequency,
                     model = "fixed open-loop arrival; latency from scheduled arrival through complete response validation; failed outcomes retained",
                     readiness,
@@ -216,6 +237,7 @@ async Task RunClient()
 async Task<Phase> RunPhase(HttpClient client, int offered)
 {
     long[] elapsedTicks = new long[offered];
+    long[]? dispatch = recordDispatch ? new long[offered] : null;
     string[] outcomes = new string[offered];
     Task[] requests = new Task[offered];
     PhaseConcurrency concurrency = new();
@@ -223,8 +245,20 @@ async Task<Phase> RunPhase(HttpClient client, int offered)
     for (int index = 0; index < offered; index++)
     {
         long scheduled = origin + (long)((double)index * Stopwatch.Frequency / rate);
-        while (Stopwatch.GetTimestamp() < scheduled)
-            await Task.Delay(1).ConfigureAwait(false);
+        if (paced)
+        {
+            // Diagnostic client only. The published gate keeps its original
+            // pacing and includes all dispatch time in both modes.
+            while (Stopwatch.GetTimestamp() < scheduled)
+                Thread.SpinWait(32);
+        }
+        else
+        {
+            while (Stopwatch.GetTimestamp() < scheduled)
+                await Task.Delay(1).ConfigureAwait(false);
+        }
+        if (dispatch is not null)
+            dispatch[index] = Stopwatch.GetTimestamp() - scheduled;
         if (Volatile.Read(ref concurrency.Pending) >= maxPending)
         {
             outcomes[index] = "rejected";
@@ -250,7 +284,8 @@ async Task<Phase> RunPhase(HttpClient client, int offered)
         Percentile(successfulTicks, 0.99),
         Stopwatch.GetElapsedTime(origin).TotalSeconds,
         elapsedTicks,
-        outcomes
+        outcomes,
+        dispatch
     );
 
     async Task Send(int index, long scheduled)
@@ -267,11 +302,13 @@ async Task<Phase> RunPhase(HttpClient client, int offered)
             using var cancellation = new CancellationTokenSource(
                 TimeSpan.FromMilliseconds(remaining)
             );
-            int key = index % capacity;
+            int key = mixed ? MixedTraffic.Key(index) : index % capacity;
             using HttpResponseMessage response = await client
                 .GetAsync(
                     new Uri(
-                        $"/config/{key.ToString(CultureInfo.InvariantCulture)}",
+                        mixed
+                            ? FormattableString.Invariant($"/config/{key}/{index}")
+                            : $"/config/{key.ToString(CultureInfo.InvariantCulture)}",
                         UriKind.Relative
                     ),
                     cancellation.Token
@@ -284,7 +321,7 @@ async Task<Phase> RunPhase(HttpClient client, int offered)
             if (
                 value is null
                 || value.TenantId != key
-                || value.Value.Length != payloadCharacters
+                || value.Value.Length != (mixed ? MixedTraffic.Length(key) : payloadCharacters)
                 || value.Value.Any(character => character != 'x')
             )
                 throw new InvalidOperationException("Response differs from the preloaded config.");
@@ -307,7 +344,8 @@ async Task<Phase> RunPhase(HttpClient client, int offered)
     }
 }
 
-static async Task<DrainEvidence> DrainCache(IAsyncLoadingCache<int, TenantConfig> valueCache)
+static async Task<DrainEvidence> DrainCache<T>(IAsyncLoadingCache<int, T> valueCache)
+    where T : class
 {
     CacheStatistics initial = valueCache.Statistics;
     var watch = Stopwatch.StartNew();
@@ -392,7 +430,9 @@ internal sealed record Phase(
     [property: JsonInclude] double? P99Microseconds,
     [property: JsonInclude] double WallSecondsIncludingDrain,
     [property: JsonInclude] long[] LatencyTicks,
-    [property: JsonInclude] string[] Outcomes
+    [property: JsonInclude] string[] Outcomes,
+    [property: JsonInclude, JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        long[]? DispatchTicks
 );
 
 internal sealed class ProcessCpuClock : IDisposable
