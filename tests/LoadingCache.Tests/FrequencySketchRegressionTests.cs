@@ -18,6 +18,50 @@ public sealed class FrequencySketchRegressionTests
     ];
 
     [Test]
+    public void PartialAndFullTablesPreserveFrequenciesAcrossAgingAndResize()
+    {
+        const uint seed = 0xDBBD7341;
+        var actual = new FrequencySketch(seed);
+        var expected = new UnpackedSketch(seed);
+        uint random = seed;
+        int step = 0;
+        // Shrink the sample window while only a few blocks are live.
+        // Then fill and grow, exercising both aging paths with the same oracle.
+        foreach (
+            var (capacity, count) in new[]
+            {
+                (32768, 48),
+                (2, 48),
+                (256, 5000),
+                (65536, 15000),
+                (1024, 6000),
+            }
+        )
+        {
+            actual.EnsureCapacity(capacity);
+            expected.EnsureCapacity(capacity);
+            AssertEquivalent(actual, expected, random, step);
+            for (int i = 0; i < count; i++, step++)
+            {
+                random = unchecked(random * 1664525u + 1013904223u);
+                uint hash = i % 4 == 0 ? ProbeHashes[i % ProbeHashes.Length] : random;
+                int hits = 1 + (int)(random >> 29);
+                if (hits == 1)
+                    actual.Increment(hash);
+                else
+                    actual.IncrementMany(hash, hits);
+                for (int n = 0; n < hits; n++)
+                    expected.Increment(hash);
+                if (i % 127 == 0 || i == count - 1)
+                    AssertEquivalent(actual, expected, hash, step);
+            }
+            if (capacity == 2)
+                expected.ResetCount.Should().BePositive();
+        }
+        expected.ResetCount.Should().BeGreaterThan(1);
+    }
+
+    [Test]
     public void UninitializedIncrementsDoNotCreateCounters()
     {
         FrequencySketch actual = new(uint.MaxValue);

@@ -538,7 +538,7 @@ internal sealed class WindowTinyLfuPolicy<T>
         Maximum = maximum;
         WindowMaximum = targetWindow;
         ProtectedMaximum = Math.Min(targetProtected, targetMain);
-        _sketch.EnsureCapacity(EstimatedEntryCount(maximum, _maximumCount));
+        EnsureSketchInitialized();
         _sketch.ResetSampleCount();
         ResetSample();
         ResetPressure();
@@ -759,7 +759,7 @@ internal sealed class WindowTinyLfuPolicy<T>
 
     private void EnsureSketchInitialized()
     {
-        _sketch.EnsureCapacity(EstimatedEntryCount(Maximum, _maximumCount));
+        _sketch.EnsureCapacity(EstimatedEntryCount(Maximum, _maximumCount), ResidentCount);
     }
 
     private bool IsOverCapacity()
