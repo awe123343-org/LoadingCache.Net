@@ -1,6 +1,7 @@
 using LoadingCache.Diagnostics;
 using LoadingCache.Expiration;
 using LoadingCache.Maintenance;
+using LoadingCache.Policy;
 using LoadingCache.ReferenceStorage;
 
 namespace LoadingCache;
@@ -68,8 +69,7 @@ internal sealed partial class CacheEngine<TKey, TValue> : IDisposable
     internal LoadChainContext<TKey> LoadChain { get; }
     private readonly WeakReference<CacheEngine<TKey, TValue>> _observationOwner;
 
-    private long _nextEpoch;
-    private long _epoch;
+    private PolicyOwner _epoch = new();
     private int _disposed;
     private int _shutdownCancellationCompleted;
     private int _shutdownSourceDisposed;
@@ -367,6 +367,7 @@ internal sealed partial class CacheEngine<TKey, TValue> : IDisposable
             maintenanceReadStripeCount,
             maintenanceReadStripeCapacity,
             options.MaintenanceWriteBufferCapacity ?? DefaultWriteCapacity,
+            owner: _epoch,
             coordinationGate: _gate,
             enableColdStart: enableColdStart,
             unitWeight: options.MaximumWeight is null && _weigher is null,
@@ -387,7 +388,6 @@ internal sealed partial class CacheEngine<TKey, TValue> : IDisposable
             DrainRejectedPolicyWrites
         );
         Policy = new CachePolicyView(this, options.MaximumWeight.HasValue);
-        _epoch = _nextEpoch = 1;
 
         if (_hasExpiration)
         {
@@ -544,7 +544,7 @@ internal sealed partial class CacheEngine<TKey, TValue> : IDisposable
         ITimer[] timeoutTimers;
         using (EnterExclusive())
         {
-            _epoch = ++_nextEpoch;
+            Volatile.Write(ref _epoch, new PolicyOwner());
             ClearEntriesLocked();
             flights =
             [

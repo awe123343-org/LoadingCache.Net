@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using LoadingCache.Expiration;
+using LoadingCache.Policy;
 
 namespace LoadingCache;
 
@@ -348,7 +349,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
             CheckExpiryAttempt(attempt);
             ThrowIfDisposed();
             uint hash = _entries.Hash(key);
-            long epoch = Volatile.Read(ref _epoch);
+            PolicyOwner epoch = Volatile.Read(ref _epoch);
             TimeSpan duration;
             MutationSnapshot snapshot;
             if (!_entries.TryGetValue(key, hash, out Entry? current))

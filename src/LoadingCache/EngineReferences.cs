@@ -1,5 +1,6 @@
 using System.Diagnostics.CodeAnalysis;
 using System.Runtime.CompilerServices;
+using LoadingCache.Policy;
 
 namespace LoadingCache;
 
@@ -134,7 +135,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
 
         // Exclusive access freezes map membership and readiness. An entry-only
         // replacement can still overlap the copy, so acquire each atomic value.
-        internal KeyValuePair<TKey, TValue>[] SnapshotAtomicResidents(long epoch)
+        internal KeyValuePair<TKey, TValue>[] SnapshotAtomicResidents(PolicyOwner epoch)
         {
             int count = ResidentCount;
             if (count == 0)

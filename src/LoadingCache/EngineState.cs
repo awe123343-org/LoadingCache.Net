@@ -1,6 +1,7 @@
 using System.Diagnostics.CodeAnalysis;
 using System.Runtime.CompilerServices;
 using LoadingCache.Expiration;
+using LoadingCache.Policy;
 using LoadingCache.ReferenceStorage;
 
 namespace LoadingCache;
@@ -9,11 +10,11 @@ internal sealed partial class CacheEngine<TKey, TValue>
     where TKey : notnull
     where TValue : notnull
 {
-    private abstract class Flight(TKey key, long epoch) : LoadCompletion<TValue>
+    private abstract class Flight(TKey key, PolicyOwner epoch) : LoadCompletion<TValue>
     {
         internal TKey Key { get; } = key;
 
-        internal long Epoch { get; } = epoch;
+        internal PolicyOwner Epoch { get; } = epoch;
 
         internal int Started;
 
@@ -56,7 +57,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
 
     private class AsyncFlight(
         TKey key,
-        long epoch,
+        PolicyOwner epoch,
         Func<TKey, CancellationToken, Task<TValue>>? factory,
         Task<TValue>? suppliedTask = null
     ) : Flight(key, epoch)
@@ -73,7 +74,8 @@ internal sealed partial class CacheEngine<TKey, TValue>
         }
     }
 
-    private class SyncFlight(TKey key, long epoch, Func<TKey, TValue>? factory) : Flight(key, epoch)
+    private class SyncFlight(TKey key, PolicyOwner epoch, Func<TKey, TValue>? factory)
+        : Flight(key, epoch)
     {
         internal virtual TValue Load() => factory!(Key);
     }
@@ -138,7 +140,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
     // Only clocks configured at construction have a mutable policy view.
     // Time state therefore has the same lifetime as its entry and costs no
     // additional object or pointer chase, including on the fixed expiry path.
-    private class TimedEntry(TKey? key, long epoch) : Entry(key, epoch)
+    private class TimedEntry(TKey? key, PolicyOwner epoch) : Entry(key, epoch)
     {
         internal FixedWritePublication? PublishedWrite;
         internal int ExpirationSlot;
@@ -202,7 +204,9 @@ internal sealed partial class CacheEngine<TKey, TValue>
 
     // Variable deadlines and automatic refresh need extra clock state.
     // Explicit refresh alone cannot enable automatic backoff.
-    private class VariableOrRefreshEntry(TKey? key, long epoch) : TimedEntry(key, epoch), ITimerItem
+    private class VariableOrRefreshEntry(TKey? key, PolicyOwner epoch)
+        : TimedEntry(key, epoch),
+            ITimerItem
     {
         // A mapping can have either a fixed index position or a wheel slot.
         public int TimerSlot
@@ -256,7 +260,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
         }
     }
 
-    private class RefreshEntry(TKey? key, long epoch) : VariableOrRefreshEntry(key, epoch)
+    private class RefreshEntry(TKey? key, PolicyOwner epoch) : VariableOrRefreshEntry(key, epoch)
     {
         internal long RefreshFailureTimestamp;
         internal volatile bool HasRefreshFailure;
@@ -264,7 +268,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
 
     // Only the two weak layouts have target handles. The directory and
     // policy can retain these entries without keeping their targets alive.
-    private sealed class WeakEntry(TKey key, long epoch, bool weakKey)
+    private sealed class WeakEntry(TKey key, PolicyOwner epoch, bool weakKey)
         : Entry(weakKey ? default : key, epoch)
     {
         private protected override WeakTarget<TKey> WeakKey { get; } =
@@ -272,7 +276,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
         internal override WeakTarget<TValue> WeakValue { get; set; }
     }
 
-    private sealed class TimedWeakEntry(TKey key, long epoch, bool weakKey)
+    private sealed class TimedWeakEntry(TKey key, PolicyOwner epoch, bool weakKey)
         : RefreshEntry(weakKey ? default : key, epoch)
     {
         private protected override WeakTarget<TKey> WeakKey { get; } =
@@ -358,7 +362,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
         }
     }
 
-    private class Entry(TKey? key, long epoch) : PolicyEntry
+    private class Entry(TKey? key, PolicyOwner epoch) : PolicyEntry(owner: epoch)
     {
         private protected TValue _strongValue = default!;
         internal bool IsReady;
@@ -432,7 +436,10 @@ internal sealed partial class CacheEngine<TKey, TValue>
         }
 
         private protected virtual WeakTarget<TKey> WeakKey => default;
-        internal readonly long Epoch = epoch;
+
+        // Bound at construction, even for a pending load. Installing wide
+        // weights or recycling a slot preserves this identity until Clear.
+        internal PolicyOwner Epoch => Owner!;
 
         internal bool PolicyDetached;
 

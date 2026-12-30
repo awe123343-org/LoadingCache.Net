@@ -96,7 +96,8 @@ internal sealed class WindowTinyLfuEnginePolicy : IDisposable
         bool recordReadStatistics = true,
         bool deferWriteMaintenance = false,
         TimeProvider? readPacingClock = null,
-        bool unitWeight = false
+        bool unitWeight = false,
+        PolicyOwner? owner = null
     )
     {
         Maximum = maximum;
@@ -110,7 +111,7 @@ internal sealed class WindowTinyLfuEnginePolicy : IDisposable
         _coldStartEnabled = enableColdStart;
         _readPacingClock = readPacingClock;
         _accessConsumer = ConsumeAccess;
-        _policy = CreatePolicy();
+        _policy = CreatePolicy(owner);
         _readMode = _coldStartEnabled ? Cold : Buffered;
         _pendingAccesses = new StripedReadBuffer<PolicyEntry>(
             readStripeCount,
@@ -526,7 +527,7 @@ internal sealed class WindowTinyLfuEnginePolicy : IDisposable
             && _unitWeight
             && _writeCapacityPressure != 0
             && _pendingWrites.Queued == 0
-            && token.Owner is null
+            && token.Queue == PolicyQueue.None
             && token.PendingPolicyWrites == 0
             && !_evictionPending
             && !_readDrainRequested
@@ -639,14 +640,14 @@ internal sealed class WindowTinyLfuEnginePolicy : IDisposable
         EnqueueWriteLocked(PolicyWriteEvent.Remove(token));
     }
 
-    public void Clear()
+    public void Clear(PolicyOwner? owner = null)
     {
         lock (_policyGate)
         {
             _pendingWrites.Clear(ReleasePendingWrite);
             ResetReadBurstLocked();
             DrainAccessesLocked(MaximumReadDrainPerPass);
-            ResetPolicyLocked();
+            ResetPolicyLocked(owner);
             _evictionPending = false;
             UpdateWriteMaintenanceSignalLocked();
             UpdateMaintenanceSignalLocked();
@@ -1151,7 +1152,7 @@ internal sealed class WindowTinyLfuEnginePolicy : IDisposable
     // An entry is its own first node. A retired node cannot be admitted again.
     private static PolicyNode<PolicyEntry> NewNode(PolicyEntry token, long weight)
     {
-        if (token.Owner is not null)
+        if (token.Queue != PolicyQueue.None)
             return new PolicyNode<PolicyEntry>.Standalone(token, weight, token.Hash);
         token.SetWeight(weight);
         return token;
@@ -1227,13 +1228,13 @@ internal sealed class WindowTinyLfuEnginePolicy : IDisposable
         }
     }
 
-    private void ResetPolicyLocked()
+    private void ResetPolicyLocked(PolicyOwner? owner = null)
     {
         _recent = null;
         _nextRecent = 0;
         _protectedReads = null;
         _establishedReads = 0;
-        WindowTinyLfuPolicy<PolicyEntry> replacement = CreatePolicy();
+        WindowTinyLfuPolicy<PolicyEntry> replacement = CreatePolicy(owner);
         while (_policy.RetireFirst() is { } node)
         {
             if (ReferenceEquals(node.Value.Node, node))
@@ -1246,14 +1247,15 @@ internal sealed class WindowTinyLfuEnginePolicy : IDisposable
         UpdateRepeatSamplingLocked();
     }
 
-    private WindowTinyLfuPolicy<PolicyEntry> CreatePolicy()
+    private WindowTinyLfuPolicy<PolicyEntry> CreatePolicy(PolicyOwner? owner)
     {
         return new WindowTinyLfuPolicy<PolicyEntry>(
             Maximum,
             seed: _policySeed,
             maximumCount: _maximumResidentCount,
             lazySketch: _coldStartEnabled,
-            unitWeight: _unitWeight
+            unitWeight: _unitWeight,
+            owner: owner
         );
     }
 

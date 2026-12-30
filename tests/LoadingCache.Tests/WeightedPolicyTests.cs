@@ -6,6 +6,32 @@ namespace LoadingCache.Tests;
 public sealed class WeightedPolicyTests
 {
     [Test]
+    [Arguments(1)]
+    [Arguments(65535)]
+    public void AnUnadmittedEntryAlreadyBelongsToItsOriginalEpoch(int weight)
+    {
+        var epoch = new PolicyOwner();
+        var original = new WindowTinyLfuPolicy<PolicyEntry>(100_000, owner: epoch);
+        var successor = new WindowTinyLfuPolicy<PolicyEntry>(100_000);
+        var entry = new PolicyEntry(owner: epoch);
+        entry.SetWeight(weight);
+
+        FluentActions
+            .Invoking(() => successor.Add(entry))
+            .Should()
+            .Throw<InvalidOperationException>();
+        original.Add(entry).Should().BeEmpty();
+        successor.RecordAccess(entry).Should().BeFalse();
+        successor.TryRemove(entry).Should().BeFalse();
+        original.WeightedSize.Should().Be(weight);
+        original.TryRemove(entry).Should().BeTrue();
+        FluentActions
+            .Invoking(() => original.Add(entry))
+            .Should()
+            .Throw<InvalidOperationException>();
+    }
+
+    [Test]
     [Arguments(11, true)]
     [Arguments(12, false)]
     public void AnAdmissionLargerThanTheInitialWindowKeepsRepeatEvidenceForOneInterval(

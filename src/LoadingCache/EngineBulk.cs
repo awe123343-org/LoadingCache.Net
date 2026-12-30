@@ -3,6 +3,7 @@ using System.Collections;
 using System.Diagnostics.CodeAnalysis;
 using System.Runtime.InteropServices;
 using LoadingCache.Diagnostics;
+using LoadingCache.Policy;
 using LoadingCache.ReferenceStorage;
 
 namespace LoadingCache;
@@ -1261,7 +1262,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
 
     private sealed class BulkGroup(
         TKey[] ownedKeys,
-        long epoch,
+        PolicyOwner epoch,
         long mutationSequence,
         object mutationLedgerToken,
         BulkKeyIndex<TKey> index
@@ -1270,7 +1271,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
         internal TKey[] OwnedKeys { get; } = ownedKeys;
         internal BulkKeyIndex<TKey> Positions { get; } = index;
         internal IReadOnlyCollection<TKey> LoaderKeys { get; } = new LoaderInput(ownedKeys);
-        internal long Epoch { get; } = epoch;
+        internal PolicyOwner Epoch { get; } = epoch;
         internal long MutationSequence { get; } = mutationSequence;
         internal object MutationLedgerToken { get; } = mutationLedgerToken;
 

@@ -1,4 +1,5 @@
 using LoadingCache.Diagnostics;
+using LoadingCache.Policy;
 
 namespace LoadingCache;
 
@@ -983,7 +984,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
     // the mapping before the worker starts. Ordinary loads need no such field.
     private sealed class AsyncReload(
         TKey key,
-        long epoch,
+        PolicyOwner epoch,
         Func<TKey, TValue, CancellationToken, Task<TValue>> reload,
         TValue previous
     ) : AsyncFlight(key, epoch, null)
@@ -1000,7 +1001,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
 
     private sealed class SyncReload(
         TKey key,
-        long epoch,
+        PolicyOwner epoch,
         Func<TKey, TValue, TValue> reload,
         TValue previous
     ) : SyncFlight(key, epoch, null)

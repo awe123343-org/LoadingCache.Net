@@ -4,7 +4,8 @@ namespace LoadingCache;
 
 // The exact engine mapping owns its first node. Only re-admission after
 // detachment needs a fresh node while an earlier victim is still in flight.
-internal class PolicyEntry(uint hash = 0) : PolicyNode<PolicyEntry>(1, hash)
+internal class PolicyEntry(uint hash = 0, PolicyOwner? owner = null)
+    : PolicyNode<PolicyEntry>(1, hash, owner)
 {
     internal sealed override PolicyEntry Value => this;
 

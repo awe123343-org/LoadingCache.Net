@@ -1,3 +1,5 @@
+using LoadingCache.Policy;
+
 namespace LoadingCache;
 
 internal sealed partial class CacheEngine<TKey, TValue>
@@ -148,7 +150,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
     private readonly record struct MutationSnapshot(
         DictionaryTransformState State,
         Entry? Entry,
-        long Epoch,
+        PolicyOwner Epoch,
         long PublicationRevision,
         long DeadlineRevision,
         uint Hash,

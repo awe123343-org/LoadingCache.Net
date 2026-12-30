@@ -1,5 +1,6 @@
 using System.Diagnostics.CodeAnalysis;
 using LoadingCache.Diagnostics;
+using LoadingCache.Policy;
 
 namespace LoadingCache;
 
@@ -228,7 +229,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
             if (HasKeyStripes)
                 stripe.Clear();
         }
-        _policy.Clear();
+        _policy.Clear(_epoch);
         // The epoch has advanced. Publish the empty directory once, before
         // retiring timers, revoking refreshes or handing values to listeners.
         int count = _entries.Count;
@@ -273,7 +274,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
         {
             ThrowIfDisposedLocked();
             MarkAllDictionaryTransformsMutated();
-            _epoch = ++_nextEpoch;
+            Volatile.Write(ref _epoch, new PolicyOwner());
             ClearEntriesLocked();
         }
 

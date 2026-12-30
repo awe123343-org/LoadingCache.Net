@@ -1,7 +1,7 @@
 namespace LoadingCache.Policy;
 
-// One token per policy. A mapping names the token directly unless it
-// needs space for wide weights, sparse links or a second admission.
+// A policy's identity is also the directory epoch. It must have no back
+// reference to the cache. Even a detached flight can outlive its owner.
 internal class PolicyOwner;
 
 internal enum PolicyQueue : byte
@@ -37,8 +37,9 @@ internal abstract class PolicyNode<T>
         internal override T Value { get; }
     }
 
-    private protected PolicyNode(long weight, uint hash)
+    private protected PolicyNode(long weight, uint hash, PolicyOwner? owner = null)
     {
+        _state = owner;
         SetWeight(weight);
         Hash = hash;
     }
@@ -63,7 +64,7 @@ internal abstract class PolicyNode<T>
     internal bool IsCandidate { get; set; }
 
     internal PolicyOwner? Owner =>
-        _state switch
+        Volatile.Read(ref _state) switch
         {
             WeightState weight => weight.Owner,
             var owner => owner,
@@ -154,7 +155,11 @@ internal abstract class PolicyNode<T>
         if (Queue != PolicyQueue.None)
             throw new InvalidOperationException("A policy node can only be added once.");
 
-        // Unit mappings have no producer-side weight changes.
+        // The engine binds new entries to their epoch before exposure.
+        if (ReferenceEquals(Owner, owner))
+            return;
+        // Standalone nodes acquire their owner at admission. Unit
+        // mappings have no producer-side weight changes.
         if (unitWeight && _state is null)
         {
             _state = owner;
@@ -201,7 +206,7 @@ internal abstract class PolicyNode<T>
         _applied = 1;
         Next = null;
         Queue = PolicyQueue.None;
-        _state = null;
+        _state = Owner;
     }
 
     internal void Retire()

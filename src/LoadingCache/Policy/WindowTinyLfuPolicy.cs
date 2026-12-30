@@ -20,7 +20,7 @@ internal sealed class WindowTinyLfuPolicy<T>
     private const int AdmitHashDosThreshold = 6;
     private const int QueueTransferThreshold = 1_000;
 
-    private readonly PolicyOwner _owner = new();
+    private readonly PolicyOwner _owner;
     private readonly PolicyDeque<T> _window;
     private readonly PolicyDeque<T> _probation;
     private readonly PolicyDeque<T> _protected;
@@ -57,9 +57,11 @@ internal sealed class WindowTinyLfuPolicy<T>
         bool adaptive = true,
         int? maximumCount = null,
         bool lazySketch = false,
-        bool unitWeight = false
+        bool unitWeight = false,
+        PolicyOwner? owner = null
     )
     {
+        _owner = owner ?? new();
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maximum);
         if (maximumCount is <= 0)
         {
