@@ -523,42 +523,51 @@ internal sealed partial class CacheEngine<TKey, TValue>
     )
     {
         lock (entry.Sync)
+            return RemoveWithEntryLocked(entry, cause, collected, replacement);
+    }
+
+    private RemovalNotification<TKey, TValue>? RemoveWithEntryLocked(
+        Entry entry,
+        RemovalCause cause,
+        bool collected = false,
+        Entry? replacement = null
+    )
+    {
+        System.Diagnostics.Debug.Assert(Monitor.IsEntered(entry.Sync));
+        if (_testHooks?.BeforeEntryMutationCommit is { } beforeCommit)
         {
-            if (_testHooks?.BeforeEntryMutationCommit is { } beforeCommit)
-            {
-                if (!_entries.IsCurrent(entry))
-                {
-                    return null;
-                }
-                beforeCommit(entry.Sync);
-            }
-
-            // Conditional removal validates both key and entry identity. Retire
-            // metadata only for the mapping this operation actually removed.
-            if (!TryRetireMappingLocked(entry, replacement))
-            {
-                if (replacement is not null)
-                    throw new InvalidOperationException("The mapping changed during replacement.");
-                return null;
-            }
-
-            if (!Volatile.Read(ref entry.IsReady))
+            if (!_entries.IsCurrent(entry))
             {
                 return null;
             }
-
-            var notification = NotifyRemovalLocked(entry, cause, collected);
-            if (entry.PolicyDetached)
-            {
-                Volatile.Write(ref entry.PolicyDetached, false);
-            }
-            else
-            {
-                RemovePolicyWriteLocked(entry);
-            }
-
-            return notification;
+            beforeCommit(entry.Sync);
         }
+
+        // Conditional removal validates both key and entry identity. Retire
+        // metadata only for the mapping this operation actually removed.
+        if (!TryRetireMappingLocked(entry, replacement))
+        {
+            if (replacement is not null)
+                throw new InvalidOperationException("The mapping changed during replacement.");
+            return null;
+        }
+
+        if (!Volatile.Read(ref entry.IsReady))
+        {
+            return null;
+        }
+
+        var notification = NotifyRemovalLocked(entry, cause, collected);
+        if (entry.PolicyDetached)
+        {
+            Volatile.Write(ref entry.PolicyDetached, false);
+        }
+        else
+        {
+            RemovePolicyWriteLocked(entry);
+        }
+
+        return notification;
     }
 
     private RemovalNotification<TKey, TValue>? NotifyRemovalLocked(
@@ -629,8 +638,11 @@ internal sealed partial class CacheEngine<TKey, TValue>
         }
     }
 
+    // Expiration holds both the key and the entry from the final deadline
+    // check through removal or detachment of the value under refresh.
     private RemovalNotification<TKey, TValue>? RemoveExpiredEntryLocked(Entry entry)
     {
+        System.Diagnostics.Debug.Assert(Monitor.IsEntered(entry.Sync));
         Flight? refreshFlight = entry.RefreshFlight;
         if (
             refreshFlight is null
@@ -638,7 +650,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
             || !IsCurrentRefreshFlightLocked(entry, refreshFlight)
         )
         {
-            return RemoveCurrentEntryLocked(entry, RemovalCause.Expired);
+            return RemoveWithEntryLocked(entry, RemovalCause.Expired);
         }
 
         RetireExpirationNodeLocked(entry);

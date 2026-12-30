@@ -448,8 +448,9 @@ internal sealed partial class CacheEngine<TKey, TValue>
                     return;
                 notification = valueCollected switch
                 {
-                    true when !entry.TryGetValue(out _) => RemoveCurrentEntryLocked(
+                    true when !entry.TryGetValue(out _) => RemoveWithEntryLocked(
                         entry,
+                        RemovalCause.Collected,
                         collected: true
                     ),
                     false when IsExpiredForRemovalLocked(entry) => RemoveExpiredEntryLocked(entry),

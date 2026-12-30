@@ -211,25 +211,11 @@ internal sealed partial class CacheEngine<TKey, TValue>
             }
             else
             {
-                bool expired;
-                bool collected;
                 lock (entry.Sync)
                 {
                     long now = _timeProvider.GetTimestamp();
-                    bool ready = Volatile.Read(ref entry.IsReady);
-                    collected =
-                        ready
-                        && (
-                            (_weakKeys && !entry.TryGetKey(out _))
-                            || (_weakValues && !entry.TryGetValue(out _))
-                        );
-                    expired = !ready || (!collected && IsVariableExpired(entry, now));
-                    if (expired || collected)
-                    {
-                        // The cleanup below runs after the entry snapshot lock so
-                        // an ongoing refresh can retain its exact flight owner.
-                    }
-                    else
+                    result = !TryRetireVariableLocked(entry, now);
+                    if (result)
                     {
                         var timed = (VariableOrRefreshEntry)entry;
                         reschedule =
@@ -247,22 +233,8 @@ internal sealed partial class CacheEngine<TKey, TValue>
                     }
                 }
 
-                if (collected)
-                {
-                    RemoveCurrentEntryLocked(entry, collected: true);
-                    result = false;
-                }
-                else if (expired)
-                {
-                    RemoveExpiredEntryLocked(entry);
-                    result = false;
-                }
-                else
-                {
-                    result = true;
-                    if (reschedule)
-                        RescheduleEntryLocked(entry);
-                }
+                if (reschedule)
+                    RescheduleEntryLocked(entry);
             }
         }
 
@@ -712,35 +684,31 @@ internal sealed partial class CacheEngine<TKey, TValue>
             // otherwise publish a fresh value in between.
             lock (KeyOwner(entry.Hash))
             {
-                bool expired;
-                bool collected;
                 lock (entry.Sync)
                 {
-                    bool ready = Volatile.Read(ref entry.IsReady);
-                    collected =
-                        ready
-                        && (
-                            (_weakKeys && !entry.TryGetKey(out _))
-                            || (_weakValues && !entry.TryGetValue(out _))
-                        );
-                    expired =
-                        !ready || (!collected && IsVariableExpired(entry, _expirationTimestamp));
+                    if (TryRetireVariableLocked(entry, _expirationTimestamp))
+                        continue;
                 }
-
-                if (collected)
-                {
-                    RemoveCurrentEntryLocked(entry, collected: true);
-                }
-                else if (expired)
-                {
-                    RemoveExpiredEntryLocked(entry);
-                }
-                else
-                {
-                    ScheduleExpirationNodeLocked(entry, now);
-                }
+                ScheduleExpirationNodeLocked(entry, now);
             }
         }
+    }
+
+    private bool TryRetireVariableLocked(Entry entry, long now)
+    {
+        bool ready = Volatile.Read(ref entry.IsReady);
+        if (
+            ready
+            && (
+                (_weakKeys && !entry.TryGetKey(out _)) || (_weakValues && !entry.TryGetValue(out _))
+            )
+        )
+            RemoveWithEntryLocked(entry, RemovalCause.Collected, collected: true);
+        else if (!ready || IsVariableExpired(entry, now))
+            RemoveExpiredEntryLocked(entry);
+        else
+            return false;
+        return true;
     }
 
     private void RescheduleEntryLocked(Entry entry)
@@ -893,7 +861,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
                     (_weakKeys && !entry.TryGetKey(out _))
                     || (_weakValues && !entry.TryGetValue(out _))
                 )
-                    RemoveCurrentEntryLocked(entry, collected: true);
+                    RemoveWithEntryLocked(entry, RemovalCause.Collected, collected: true);
                 else
                 {
                     // The pass time is a lower bound on the current age.
