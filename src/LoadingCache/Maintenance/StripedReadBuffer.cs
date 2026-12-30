@@ -58,6 +58,7 @@ internal enum ReadBufferOfferResult : byte
 internal sealed class StripedReadBuffer<TEvent> : IDisposable
 {
     private static readonly RingBuffer?[] DisposedTable = [];
+    private const int LocalityStripeLimit = 4;
     private const int DroppedFullOffset = 15;
     private const int DroppedFailedOffset = 16;
 
@@ -156,6 +157,11 @@ internal sealed class StripedReadBuffer<TEvent> : IDisposable
 
     internal int StripeCapacity => _stripeCapacity;
 
+    // A single producer can fill a stripe and move to a few neighbours.
+    // Only repeated reservation collisions expand the table past that limit.
+    internal bool ExpandedForContention =>
+        Volatile.Read(ref _table) is { Length: > LocalityStripeLimit };
+
     internal void RecordFullSuffix(int count)
     {
         if (count <= 0 || _dropCounters is not { } counters)
@@ -226,7 +232,7 @@ internal sealed class StripedReadBuffer<TEvent> : IDisposable
         if (Volatile.Read(ref table[home]) is not { IsFull: true })
             return;
 
-        for (int i = 1; i < Math.Min(length, 4); i++)
+        for (int i = 1; i < Math.Min(length, LocalityStripeLimit); i++)
         {
             int other = (home + i) & (length - 1);
             if (Volatile.Read(ref table[other]) is not { IsFull: true })
@@ -237,7 +243,7 @@ internal sealed class StripedReadBuffer<TEvent> : IDisposable
         }
 
         if (
-            length >= Math.Min(_maximumStripes, 4)
+            length >= Math.Min(_maximumStripes, LocalityStripeLimit)
             || Interlocked.CompareExchange(ref _tableBusy, 1, 0) != 0
         )
             return;
@@ -1494,6 +1500,14 @@ internal static class ReadBufferThreadProbe
 
     [ThreadStatic]
     private static uint _sample;
+
+    [ThreadStatic]
+    private static uint _repeat;
+
+    // Keep one in eight repeat observations on average. An accepted sample
+    // can itself find a full stripe, so keep the two sequences independent.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static bool SampleRepeat() => unchecked(_repeat += 0x9E3779B9u) < (1u << 29);
 
     // Rotate the positions sampled in a repeating access sequence.
     [MethodImpl(MethodImplOptions.AggressiveInlining)]

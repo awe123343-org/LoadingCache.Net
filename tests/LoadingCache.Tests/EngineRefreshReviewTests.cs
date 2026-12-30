@@ -183,6 +183,41 @@ public sealed class EngineRefreshReviewTests
         }
     }
 
+    [Test]
+    [MatrixDataSource]
+    public async Task FailedExplicitRefreshLeavesTheOriginalHardDeadline(
+        [Matrix(false, true)] bool variable,
+        [Matrix(false, true)] bool automatic
+    )
+    {
+        var clock = new FakeTimeProvider(DateTimeOffset.UnixEpoch);
+        var builder = CacheBuilder.Create<int, int>(8).TimeProvider(clock).RecordStatistics();
+        if (variable)
+            builder.ExpireAfter(new TwoSecondExpiry());
+        else
+            builder.ExpireAfterWrite(TimeSpan.FromSeconds(2));
+        if (automatic)
+            builder
+                .RefreshAfterWrite(TimeSpan.FromSeconds(1))
+                .RefreshFailureBackoff(TimeSpan.FromSeconds(5));
+
+        await using var cache = builder.BuildAsyncLoading(
+            (_, _) => Task.FromException<int>(new InvalidOperationException("reload"))
+        );
+        cache.Put(1, 42);
+        clock.Advance(TimeSpan.FromSeconds(1));
+        Func<Task> refresh = () => cache.RefreshAsync(1).AsTask();
+        await refresh.Should().ThrowExactlyAsync<InvalidOperationException>();
+
+        (await cache.GetAsync(1)).Should().Be(42);
+        cache.Statistics.RefreshAttempts.Should().Be(1);
+        cache.Statistics.RefreshBackoff.Should().Be(automatic ? 1 : 0);
+        clock.Advance(TimeSpan.FromSeconds(1));
+        cache.CleanUp();
+        cache.TryGet(1, out _).Should().BeFalse();
+        cache.Statistics.ExpiredRemovals.Should().Be(1);
+    }
+
     /// <summary>Expiry inspection and rejected extension must preserve an expired refresh owner.</summary>
     [Test]
     [Arguments(false)]

@@ -127,7 +127,10 @@ internal sealed partial class CacheEngine<TKey, TValue>
             // deadline. Preserve the exact counter and eligibility checks in that case.
             || (
                 _hasAutomaticRefresh
-                && (publication is { Updating: true } || timed.HasRefreshFailure)
+                && (
+                    publication is { Updating: true }
+                    || ((VariableOrRefreshEntry)timed).HasRefreshFailure
+                )
             )
             || (
                 accessBound >= 0
@@ -286,7 +289,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
                         }
                         if (_expiry is not null)
                         {
-                            var timed = (TimedEntry)entry;
+                            var timed = (VariableOrRefreshEntry)entry;
                             variableTimestamp = timed.VariableTimestamp;
                             variableRevision = timed.DeadlineVersion;
                             variableDuration = GetRemainingDuration(
@@ -393,7 +396,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
         {
             // The callback can run past the previous deadline or change
             // the entry itself. Revalidate the publication and clock.
-            var current = (TimedEntry)entry;
+            var current = (VariableOrRefreshEntry)entry;
             bool updated;
             lock (entry.Sync)
             {
@@ -421,7 +424,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
                 {
                     if (
                         Volatile.Read(ref entry.IsReady)
-                        && entry is TimedEntry timed
+                        && entry is VariableOrRefreshEntry timed
                         && timed.VariableTimestamp == variableTimestamp
                         && timed.DeadlineVersion == variableRevision
                         && !entry.Retired

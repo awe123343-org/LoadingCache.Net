@@ -19,7 +19,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
             return false;
         }
 
-        var timed = (TimedEntry)entry;
+        var timed = (VariableOrRefreshEntry)entry;
         bool inFailureBackoff =
             timed.HasRefreshFailure
             && _refreshFailureBackoffTicks > 0
@@ -696,7 +696,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
                             // A failing time provider must not strand the
                             // claimed flight.  The value remains governed by
                             // its original expiration timestamps.
-                            if (entry is TimedEntry timed)
+                            if (entry is VariableOrRefreshEntry timed)
                                 timed.HasRefreshFailure = false;
                         }
                     }
@@ -921,10 +921,13 @@ internal sealed partial class CacheEngine<TKey, TValue>
             {
                 _writeTimestamp = timed.WriteTimestamp;
                 _accessTimestamp = timed.AccessTimestamp;
-                _variableTimestamp = timed.VariableTimestamp;
-                _variableDuration = timed.VariableDuration;
-                _refreshFailureTimestamp = timed.RefreshFailureTimestamp;
-                _hasRefreshFailure = timed.HasRefreshFailure;
+                if (timed is VariableOrRefreshEntry extended)
+                {
+                    _variableTimestamp = extended.VariableTimestamp;
+                    _variableDuration = extended.VariableDuration;
+                    _refreshFailureTimestamp = extended.RefreshFailureTimestamp;
+                    _hasRefreshFailure = extended.HasRefreshFailure;
+                }
             }
         }
 
@@ -958,11 +961,14 @@ internal sealed partial class CacheEngine<TKey, TValue>
             {
                 Volatile.Write(ref timed.WriteTimestamp, _writeTimestamp);
                 Volatile.Write(ref timed.AccessTimestamp, _accessTimestamp);
-                timed.VariableTimestamp = _variableTimestamp;
                 timed.DeadlineVersion++;
-                timed.VariableDuration = _variableDuration;
-                timed.RefreshFailureTimestamp = _refreshFailureTimestamp;
-                timed.HasRefreshFailure = _hasRefreshFailure;
+                if (timed is VariableOrRefreshEntry extended)
+                {
+                    extended.VariableTimestamp = _variableTimestamp;
+                    extended.VariableDuration = _variableDuration;
+                    extended.RefreshFailureTimestamp = _refreshFailureTimestamp;
+                    extended.HasRefreshFailure = _hasRefreshFailure;
+                }
             }
             // A refresh can snapshot a cold completion while that cold flight
             // is concurrently claimed-failed.  Its task may still be pending

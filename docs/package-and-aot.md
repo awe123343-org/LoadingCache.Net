@@ -53,5 +53,5 @@ one trimmed .NET 10 job. Always use a fresh output directory.
   execution results. The runner checks the runtime and Arm64 architecture.
   Native applications must report dynamic code disabled.
 
-See the [0.9.0 package checks](benchmarks/weighted-0.9/release.md#packages-and-native-aot)
+See the [0.9.1 package checks](benchmarks/reuse-0.9.1/release.md#packages-and-native-aot)
 for the scope of local verification.

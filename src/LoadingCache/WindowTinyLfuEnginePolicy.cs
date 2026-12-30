@@ -59,6 +59,17 @@ internal sealed class WindowTinyLfuEnginePolicy : IDisposable
     private const int Recent = 2;
     private int _readMode;
 
+    // Publish the sampling decision here so ordinary hits need neither
+    // the policy nor the stripe table to decide whether to offer a read.
+    private volatile RepeatSampling _repeatSampling;
+
+    private enum RepeatSampling : byte
+    {
+        None,
+        WhileDraining,
+        Turnover,
+    }
+
     // Under mixed traffic a few new entries can account for most reads.
     // Only the writer changes these references. Readers already have their
     // exact token and need neither a slot reservation nor a shared cursor.
@@ -164,6 +175,7 @@ internal sealed class WindowTinyLfuEnginePolicy : IDisposable
                 EnableReadRecordingIfInitializedLocked();
             }
             Maximum = maximum;
+            UpdateRepeatSamplingLocked();
             ProcessBoth(countChanged, changed);
         }
     }
@@ -198,15 +210,27 @@ internal sealed class WindowTinyLfuEnginePolicy : IDisposable
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public void OnAccess(PolicyEntry entryToken, int generation = 0)
     {
-        int mode = Volatile.Read(ref _readMode);
+        if (Volatile.Read(ref _readMode) == Cold)
+            return;
+
+        int observed = Volatile.Read(ref entryToken.Observed);
+        if (observed < 0 && TryCountRecentHit(entryToken, generation, observed))
+            return;
+        if (!entryToken.TryKeepIdentity(generation))
+            return;
+
+        // Preserve first observations and probation promotions. Sampling
+        // affects only policy feedback, after checking the entry identity.
+        RepeatSampling sampling = _repeatSampling;
         if (
-            mode == Cold
-            || TryCountRecentHit(entryToken, generation)
-            || !entryToken.TryKeepIdentity(generation)
+            observed > 0
+            && sampling != RepeatSampling.None
+            && (sampling == RepeatSampling.Turnover || Volatile.Read(ref _maintenanceSignal) != 0)
+            && entryToken.Queue is PolicyQueue.Window or PolicyQueue.Protected
+            && !ReadBufferThreadProbe.SampleRepeat()
         )
             return;
-        // An ordinary buffer offer retains the identity before handing it
-        // to another thread. A failed generation check drops a stale hit.
+
         // A resident hit only needs to publish a best-effort policy observation. Keep the common
         // accepted path unscheduled; a later write/explicit cleanup will drain it. A full stripe
         // is the bounded backpressure signal that asks the maintenance coordinator for a worker.
@@ -222,11 +246,9 @@ internal sealed class WindowTinyLfuEnginePolicy : IDisposable
     }
 
     // On saturation or contention fall back to the ring.
-    private static bool TryCountRecentHit(PolicyEntry token, int generation)
+    private static bool TryCountRecentHit(PolicyEntry token, int generation, int observed)
     {
-        int observed = Volatile.Read(ref token.Observed);
-        return observed < 0
-            && (observed & PolicyEntry.HitMask(observed)) != 0
+        return (observed & PolicyEntry.HitMask(observed)) != 0
             && (generation == 0 || (~observed >> PolicyEntry.RecentBits) == generation)
             && Interlocked.CompareExchange(ref token.Observed, observed - 1, observed) == observed;
     }
@@ -1135,8 +1157,28 @@ internal sealed class WindowTinyLfuEnginePolicy : IDisposable
         return token;
     }
 
-    private int DrainAccessesLocked(int budget) =>
-        _pendingAccesses.DrainTo(_accessConsumer, budget);
+    private int DrainAccessesLocked(int budget)
+    {
+        // A single reader can request maintenance. Only contention grows
+        // the table beyond the locality limit, and the table never shrinks.
+        if (
+            !_unitWeight
+            && _repeatSampling == RepeatSampling.None
+            && _pendingAccesses.ExpandedForContention
+        )
+            _repeatSampling = RepeatSampling.WhileDraining;
+        return _pendingAccesses.DrainTo(_accessConsumer, budget);
+    }
+
+    private void UpdateRepeatSamplingLocked()
+    {
+        if (_unitWeight || _policy.SampleRepeats == (_repeatSampling == RepeatSampling.Turnover))
+            return;
+        _repeatSampling =
+            _policy.SampleRepeats ? RepeatSampling.Turnover
+            : _pendingAccesses.ExpandedForContention ? RepeatSampling.WhileDraining
+            : RepeatSampling.None;
+    }
 
     private bool UpdateMaintenanceSignalLocked()
     {
@@ -1201,6 +1243,7 @@ internal sealed class WindowTinyLfuEnginePolicy : IDisposable
         // read that already passed the old flag still carries its exact, retired entry token.
         Volatile.Write(ref _readMode, _coldStartEnabled ? Cold : Buffered);
         Volatile.Write(ref _policy, replacement);
+        UpdateRepeatSamplingLocked();
     }
 
     private WindowTinyLfuPolicy<PolicyEntry> CreatePolicy()
@@ -1292,6 +1335,7 @@ internal sealed class WindowTinyLfuEnginePolicy : IDisposable
 
     private void ProcessVictim(PolicyNode<PolicyEntry> node)
     {
+        UpdateRepeatSamplingLocked();
         PolicyEntry token = node.Value;
         // The callback for an old victim can run after the same token
         // has been re-admitted. Both the node and the latest intent matter.

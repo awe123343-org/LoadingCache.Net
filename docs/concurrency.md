@@ -165,6 +165,13 @@ One terminal record supports synchronous monitor waits and a lazy shared Task cr
 
 ## Atomic resident and fixed-write reads
 
+Clock configuration selects the entry layout at construction. Fixed
+expiry needs the publication, access and index state. Variable expiry
+and automatic refresh also need a timer node slot, variable duration
+and backoff state. Timed weak entries use this extended layout too.
+Explicit refresh alone cannot enable automatic backoff. A rollback
+restores the clocks present on that entry and advances its revision.
+
 Untimed, strong, unowned entries support an atomic read for references, CLR primitives and enums. Each writer uses the matching release store. The generic code checks the type before selecting an integer operation of the same width, preserving signed and floating-point bit patterns. Other mutable structs require the entry monitor. A completed successful shared task carries its own value. Readers can acquire that task directly on the atomic path. Writers clear the task before publishing a replacement value, and task creation takes the entry monitor. Quiet lookups omit policy and statistics effects. Untimed resident reads need no timestamp.
 
 [ADR 0021](adr/0021-admission-and-entry-lifetime.md) permits storage reuse after a striped eviction for selected size- and weight-bounded mappings. An atomic untimed reader samples the generation before comparing keys, copies the value and validates the generation. A reader of a reusable fixed-expiry entry retains its identity before even checking the deadline. A reader retaining the mapping itself fixes its identity permanently or retries. Only one of retention and reservation for reuse can win. A delayed recent hit must match the same generation in the observation CAS. A ring offer retains the identity first. The stripe clears payloads before storing a spare. A negative generation stays invisible until the next directory insertion publishes a new positive generation. A detached bucket can therefore never expose a partially initialized mapping.
@@ -407,6 +414,27 @@ Outside the plain cold-start path, opening or renewing a protected slot
 requires a run of 256 already protected observations at replay. A window
 or probation observation breaks that run. Recorded hits still contribute
 to the frequency sketch when a slot closes without renewal.
+
+Weighted caches can sample repeated observations before a single-key
+ring offer. The policy owner publishes one mode for readers. During
+replay it checks whether reservation collisions have grown the table
+past the four stripes a lone reader can use for locality changes.
+Once that happens, sampling can run while a drain is requested or
+active. Independently, a full [eviction interval](adr/0024-weighted-admission-and-renewal.md#recognise-a-change-of-working-set)
+with window reuse can enable sampling until the next decision. An
+admission heavier than the initial window (1% of the weight budget,
+rounded up) rules out this second trigger. Such an admission can displace
+many light entries at once. A resize or clear discards the old eviction
+sample. The reader treats the mode and queue membership as hints.
+Neither participates in validating the mapping or its deadline.
+
+The sampler keeps about one in eight repeats on previously observed
+window or protected entries. It never filters a first observation, a
+probation hit or a spill from a counted slot. An ordinary offer can
+still fail. `DroppedReadEvents` counts transport drops, so it cannot
+measure how many hits were coalesced or sampled before an offer.
+This affects eviction feedback only. The [comparison](benchmarks/reuse-0.9.1/README.md)
+reports hit rates and missed requests separately.
 
 Bulk hit recording offers a batch up to the first full stripe, charges each omitted observation as a full drop when recording is enabled, and requests one drain. Large batches rotate the starting point by the progress already made. Expiration touches and request counters are independent of the lossy read transport.
 

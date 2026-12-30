@@ -111,7 +111,13 @@ internal sealed partial class CacheEngine<TKey, TValue>
     private Entry CreateEntry(TKey key)
     {
         if (!_weakKeys && !_weakValues)
-            return _requiresReadTime ? new TimedEntry(key, _epoch) : new Entry(key, _epoch);
+        {
+            if (!_requiresReadTime)
+                return new Entry(key, _epoch);
+            return _expiry is not null || _hasAutomaticRefresh
+                ? new VariableOrRefreshEntry(key, _epoch)
+                : new TimedEntry(key, _epoch);
+        }
         return _requiresReadTime
             ? new TimedWeakEntry(key, _epoch, _weakKeys)
             : new WeakEntry(key, _epoch, _weakKeys);
@@ -131,11 +137,9 @@ internal sealed partial class CacheEngine<TKey, TValue>
     private class TimedEntry(TKey? key, long epoch) : Entry(key, epoch)
     {
         internal FixedWritePublication? PublishedWrite;
-        internal IdentityTimerNode<Entry>? TimerNode;
         internal int ExpirationSlot;
         internal long WriteTimestamp;
         internal long AccessTimestamp;
-        internal long VariableTimestamp;
 
         // Zero until the ready release and after retirement. A variable
         // deadline can change independently of the value. A manual fixed
@@ -143,9 +147,6 @@ internal sealed partial class CacheEngine<TKey, TValue>
         // also identifies the publication. A negative version blocks fast
         // hits during an update or a committed expiration.
         internal long DeadlineVersion;
-        internal TimeSpan VariableDuration = TimeSpan.MaxValue;
-        internal long RefreshFailureTimestamp;
-        internal volatile bool HasRefreshFailure;
 
         internal void PublishWriteSnapshot(TValue value, long timestamp)
         {
@@ -195,6 +196,17 @@ internal sealed partial class CacheEngine<TKey, TValue>
         }
     }
 
+    // Variable deadlines and automatic refresh need extra clock state.
+    // Explicit refresh alone cannot enable automatic backoff.
+    private class VariableOrRefreshEntry(TKey? key, long epoch) : TimedEntry(key, epoch)
+    {
+        internal IdentityTimerNode<Entry>? TimerNode;
+        internal long VariableTimestamp;
+        internal TimeSpan VariableDuration = TimeSpan.MaxValue;
+        internal long RefreshFailureTimestamp;
+        internal volatile bool HasRefreshFailure;
+    }
+
     // Only the two weak layouts have target handles. The directory and
     // policy can retain these entries without keeping their targets alive.
     private sealed class WeakEntry(TKey key, long epoch, bool weakKey)
@@ -206,7 +218,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
     }
 
     private sealed class TimedWeakEntry(TKey key, long epoch, bool weakKey)
-        : TimedEntry(weakKey ? default : key, epoch)
+        : VariableOrRefreshEntry(weakKey ? default : key, epoch)
     {
         private protected override ReferenceKey<TKey>? WeakKey { get; } =
             weakKey ? ReferenceKey<TKey>.CreateWeak(key) : null;
@@ -345,7 +357,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
             && IsEvicted
             && HashNext is null
             && this is not TimedEntry { PublishedWrite: not null }
-            && this is not TimedEntry { TimerNode.IsScheduled: true }
+            && this is not VariableOrRefreshEntry { TimerNode.IsScheduled: true }
             && this is not TimedEntry { ExpirationSlot: not 0 }
             && _load is null
             && (typeof(TKey).IsValueType || _strongKey is null)
@@ -483,11 +495,11 @@ internal sealed partial class CacheEngine<TKey, TValue>
         // Dictionary transforms also compare PublicationRevision, so untimed
         // entries need no separate mutable deadline revision.
         internal long DeadlineRevision => (this as TimedEntry)?.DeadlineVersion ?? 0;
-        internal long DeadlineTimestamp => (this as TimedEntry)?.VariableTimestamp ?? 0;
+        internal long DeadlineTimestamp => (this as VariableOrRefreshEntry)?.VariableTimestamp ?? 0;
 
         internal void RecordRefreshFailure(long timestamp)
         {
-            if (this is TimedEntry timed)
+            if (this is VariableOrRefreshEntry timed)
             {
                 timed.RefreshFailureTimestamp = timestamp;
                 timed.HasRefreshFailure = true;
@@ -515,12 +527,15 @@ internal sealed partial class CacheEngine<TKey, TValue>
                 // without the entry monitor, including on 32-bit hosts.
                 Volatile.Write(ref timed.WriteTimestamp, timestamp);
                 Volatile.Write(ref timed.AccessTimestamp, timestamp);
-                timed.VariableTimestamp = timestamp;
-                timed.VariableDuration = duration;
+                if (timed is VariableOrRefreshEntry variable)
+                {
+                    variable.VariableTimestamp = timestamp;
+                    variable.VariableDuration = duration;
+                    variable.HasRefreshFailure = false;
+                }
                 // An initial publication is still pending until MarkReady.
                 if (IsReady)
                     timed.DeadlineVersion++;
-                timed.HasRefreshFailure = false;
             }
         }
 

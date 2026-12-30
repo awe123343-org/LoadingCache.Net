@@ -153,7 +153,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
                 ExpirationKind.Access => timed.AccessTimestamp,
                 ExpirationKind.Write => timed.WriteTimestamp,
                 ExpirationKind.Refresh => timed.WriteTimestamp,
-                _ => timed.VariableTimestamp,
+                _ => ((VariableOrRefreshEntry)timed).VariableTimestamp,
             };
             TimeSpan age = _timeProvider.GetElapsedTime(timestamp, now);
             return age < TimeSpan.Zero ? TimeSpan.Zero : age;
@@ -203,7 +203,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
                     }
                     else
                     {
-                        var timed = (TimedEntry)entry;
+                        var timed = (VariableOrRefreshEntry)entry;
                         reschedule =
                             duration > TimeSpan.Zero
                             && (
@@ -251,7 +251,11 @@ internal sealed partial class CacheEngine<TKey, TValue>
     // The next wheel visit can predate the live deadline after a renewal.
     // A subsequent reduction can still use that visit. Round both terms
     // down so a sub-millisecond reduction cannot be lost.
-    private bool IsVariableDeadlineCovered(TimedEntry entry, long now, TimeSpan duration)
+    private bool IsVariableDeadlineCovered(
+        VariableOrRefreshEntry entry,
+        long now,
+        TimeSpan duration
+    )
     {
         var remaining = GetRemainingDuration(entry, now, ExpirationKind.Variable);
         if (remaining <= TimeSpan.Zero)
@@ -268,7 +272,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
                     + (ulong)(duration.Ticks / TimeSpan.TicksPerMillisecond);
     }
 
-    private bool TryChangeCoveredDeadlineLocked(TimedEntry entry, TimeSpan duration)
+    private bool TryChangeCoveredDeadlineLocked(VariableOrRefreshEntry entry, TimeSpan duration)
     {
         // Refresh validates its deadline revision under the key before
         // committing the result. During that interval keep edits on the key.
@@ -320,7 +324,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
                 && duration != TimeSpan.MaxValue
                 && duration > TimeSpan.Zero
                 && snapshot.State == DictionaryTransformState.Present
-                && snapshot.Entry is TimedEntry entry
+                && snapshot.Entry is VariableOrRefreshEntry entry
                 && TryRenewCoveredPublication(entry, key, value, weight, duration, snapshot)
             )
             {
@@ -335,7 +339,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
     // The next visit covers the new publication. All structural changes
     // retire this identity under the entry monitor or advance the epoch.
     private bool TryRenewCoveredPublication(
-        TimedEntry entry,
+        VariableOrRefreshEntry entry,
         TKey key,
         TValue value,
         long weight,
@@ -457,12 +461,12 @@ internal sealed partial class CacheEngine<TKey, TValue>
                 sample.Now,
                 sample.Limits
             )
-            || (
-                _expiry is not null
-                && timed.VariableDuration != TimeSpan.MaxValue
-                && GetElapsedTime(timed.VariableTimestamp, sample.Now) >= timed.VariableDuration
-            )
+            || (_expiry is not null && IsVariableDue((VariableOrRefreshEntry)timed, sample.Now))
         );
+
+    private bool IsVariableDue(VariableOrRefreshEntry entry, long now) =>
+        entry.VariableDuration != TimeSpan.MaxValue
+        && GetElapsedTime(entry.VariableTimestamp, now) >= entry.VariableDuration;
 
     private bool IsExpiredForRemovalLocked(Entry entry) => IsExpiredForRemovalLocked(entry, out _);
 
@@ -530,7 +534,10 @@ internal sealed partial class CacheEngine<TKey, TValue>
     {
         var timed = (TimedEntry)entry;
         if (kind == ExpirationKind.Variable)
-            return Remaining(timed.VariableTimestamp, now, timed.VariableDuration.Ticks);
+        {
+            var variable = (VariableOrRefreshEntry)timed;
+            return Remaining(variable.VariableTimestamp, now, variable.VariableDuration.Ticks);
+        }
         long timestamp =
             kind == ExpirationKind.Access ? timed.AccessTimestamp : timed.WriteTimestamp;
         return Remaining(timestamp, now, (durations ?? Volatile.Read(ref _durations)).Ticks(kind));
@@ -598,7 +605,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
         }
         foreach (IdentityTimerNode<Entry> node in advanced.DueNodes)
         {
-            var entry = (TimedEntry)node.Value;
+            var entry = (VariableOrRefreshEntry)node.Value;
             if (!ReferenceEquals(entry.TimerNode, node) || !_entries.IsCurrent(entry))
             {
                 if (!node.IsRetired)
@@ -763,7 +770,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
         }
 
         ulong deadline = AddExpirationTicks(now, remaining);
-        var timed = (TimedEntry)entry;
+        var timed = (VariableOrRefreshEntry)entry;
         IdentityTimerNode<Entry>? node = timed.TimerNode;
         if (node is null || node.IsRetired)
         {
@@ -849,7 +856,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
             _fixedExpiration!.Remove(timed);
             return;
         }
-        if (timed.TimerNode is not { } node)
+        if (timed is not VariableOrRefreshEntry variable || variable.TimerNode is not { } node)
             return;
 
         // Only a linked node belongs exclusively to the wheel. An advance
@@ -857,7 +864,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
         if (entry.Generation > 0 && entry.IsEvicted && wheel.Deschedule(node))
             return;
 
-        timed.TimerNode = null;
+        variable.TimerNode = null;
         if (!node.IsRetired)
         {
             wheel.Retire(node);
@@ -896,7 +903,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
                 else if (quiescent && entry.IsReady && !entry.PolicyDetached)
                     throw new InvalidOperationException("Missing fixed expiration index.");
             }
-            if (entry is not TimedEntry { TimerNode: { } node })
+            if (entry is not VariableOrRefreshEntry { TimerNode: { } node })
             {
                 continue;
             }
