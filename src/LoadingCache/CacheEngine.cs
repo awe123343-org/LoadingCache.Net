@@ -44,7 +44,7 @@ internal sealed partial class CacheEngine<TKey, TValue> : IDisposable
     private readonly object _expirationTimerGate = new();
     private readonly FixedExpirationIndex? _fixedExpiration;
     private readonly bool _hasExpiration;
-    private TimerWheel<Entry>? _expirationWheel;
+    private TimerWheel<VariableOrRefreshEntry>? _expirationWheel;
     private readonly long _expirationOriginTimestamp;
     private ulong _expirationNow;
 
@@ -397,7 +397,7 @@ internal sealed partial class CacheEngine<TKey, TValue> : IDisposable
             _oldestDictionaryWrite = _oldestDictionaryAccess = _expirationOriginTimestamp;
             _expirationTimestamp = _expirationOriginTimestamp;
             if (_expiry is not null)
-                _expirationWheel = new TimerWheel<Entry>();
+                _expirationWheel = new TimerWheel<VariableOrRefreshEntry>();
             else
                 _fixedExpiration = new FixedExpirationIndex(
                     options.ExpireAfterWrite.HasValue,

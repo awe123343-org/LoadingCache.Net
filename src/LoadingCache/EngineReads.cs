@@ -92,6 +92,16 @@ internal sealed partial class CacheEngine<TKey, TValue>
         }
         if (!_useFixedResidentReads)
         {
+            if (_expiry is not null && HasKeyStripes && !_hasAutomaticRefresh)
+            {
+                refreshEligible = false;
+                return TryReadVariable(
+                    (VariableOrRefreshEntry)entry,
+                    key,
+                    out value,
+                    out readyEntry
+                );
+            }
             return TryReadReadyLocked(
                 entry,
                 key,
@@ -139,10 +149,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
             // deadline. Preserve the exact counter and eligibility checks in that case.
             || (
                 _hasAutomaticRefresh
-                && (
-                    publication is { Updating: true }
-                    || ((VariableOrRefreshEntry)timed).HasRefreshFailure
-                )
+                && (publication is { Updating: true } || ((RefreshEntry)timed).HasRefreshFailure)
             )
             || (
                 accessBound >= 0
@@ -222,6 +229,55 @@ internal sealed partial class CacheEngine<TKey, TValue>
             ? ReferenceEquals(publication, Volatile.Read(ref entry.PublishedWrite))
                 && Volatile.Read(ref entry.DeadlineVersion) > 0
             : revision > 0 && revision == Volatile.Read(ref entry.DeadlineVersion);
+
+    // Variable expiry has one clock. A live strong mapping supplies
+    // the value and remaining lifetime in the same critical section.
+    private bool TryReadVariable(
+        VariableOrRefreshEntry entry,
+        TKey key,
+        out TValue value,
+        out Entry? readyEntry
+    )
+    {
+        TimeSpan remaining;
+        long timestamp,
+            revision;
+        lock (entry.Sync)
+        {
+            long now = _timeProvider.GetTimestamp();
+            timestamp = entry.VariableTimestamp;
+            revision = entry.DeadlineVersion;
+            remaining =
+                entry.Retired || revision <= 0
+                    ? TimeSpan.Zero
+                    : Remaining(timestamp, now, entry.VariableDuration.Ticks);
+            if (remaining <= TimeSpan.Zero)
+            {
+                value = default!;
+                readyEntry = null;
+                if (
+                    entry.RefreshFlight is { } refreshing
+                    && IsCurrentRefreshFlightSnapshot(entry, refreshing)
+                )
+                    return false;
+                revision = entry.PublicationRevision;
+            }
+            else
+            {
+                value = entry.ImmutableStrongValue;
+                readyEntry = entry;
+            }
+        }
+        if (remaining <= TimeSpan.Zero)
+        {
+            CleanUpStaleRead(entry, revision, valueCollected: false);
+            return false;
+        }
+        ApplyReadExpiryUpdate(entry, key, value, timestamp, revision, remaining);
+        RecordHit();
+        _policy.OnAccess(entry);
+        return true;
+    }
 
     private bool TryReadReadyLocked(
         Entry entry,
@@ -397,8 +453,6 @@ internal sealed partial class CacheEngine<TKey, TValue>
             return;
         }
 
-        using SynchronousEvictionScope evictionScope = BeginSynchronousEvictionScope();
-
         // The callback is user code and is deliberately invoked without either
         // the engine gate or the entry snapshot lock.  It may re-enter the
         // cache, block, or throw without corrupting the data plane.
@@ -426,6 +480,17 @@ internal sealed partial class CacheEngine<TKey, TValue>
             }
         }
 
+        ApplyUncoveredExpiry(entry, variableTimestamp, variableRevision, nextDuration);
+    }
+
+    private void ApplyUncoveredExpiry(
+        Entry entry,
+        long variableTimestamp,
+        long variableRevision,
+        TimeSpan nextDuration
+    )
+    {
+        using SynchronousEvictionScope evictionScope = BeginSynchronousEvictionScope();
         bool changed = false;
         bool reschedule = false;
         using (EnterKey(entry.Hash, 1))

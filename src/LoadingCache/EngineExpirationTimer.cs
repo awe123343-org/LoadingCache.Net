@@ -310,7 +310,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
         }
     }
 
-    private static TimeSpan GetTimerDelay(TimerWheel<Entry> wheel)
+    private static TimeSpan GetTimerDelay(TimerWheel<VariableOrRefreshEntry> wheel)
     {
         ulong delay = wheel.GetNextDelay();
         if (delay == ulong.MaxValue)

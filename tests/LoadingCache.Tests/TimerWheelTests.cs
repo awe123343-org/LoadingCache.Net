@@ -6,15 +6,84 @@ namespace LoadingCache.Tests;
 
 public sealed class TimerWheelTests
 {
+    private sealed class TestTimer<T>(T value) : ITimerItem
+        where T : notnull
+    {
+        internal T Value { get; } = value;
+        public int TimerSlot { get; set; }
+        public ulong TimerDeadline { get; set; }
+        internal bool IsScheduled => TimerSlot > 0;
+        internal bool IsRetired => TimerSlot < 0;
+    }
+
+    [Test]
+    public void CompactionAcrossPagesPreservesBucketOrderAndTheCapturedFrontier()
+    {
+        var wheel = new TimerWheel<TestTimer<int>>();
+        var original = Enumerable.Range(0, 517).Select(i => new TestTimer<int>(i)).ToArray();
+        foreach (var item in original)
+            wheel.Schedule(item, 1);
+
+        var first = wheel.Advance(1, 3);
+        first.HasPending.Should().BeTrue();
+        var due = first.DueNodes.ToList();
+        wheel.Reschedule(original[^1], 1).Should().BeTrue();
+        wheel.Retire(original[12]).Should().BeTrue();
+        var added = new TestTimer<int>(-1);
+        wheel.Schedule(added, 1);
+
+        var pending = true;
+        for (int pass = 0; pass < original.Length && pending; pass++)
+        {
+            var batch = wheel.Advance(1, 11);
+            due.AddRange(batch.DueNodes);
+            pending = batch.HasPending;
+            wheel.AssertInvariants();
+        }
+        pending.Should().BeFalse();
+        due.Should().Equal(original[..^1].Where(item => item != original[12]));
+        wheel.Advance(1, 8).DueNodes.Should().Equal(original[^1], added);
+        wheel.Count.Should().Be(0);
+
+        foreach (var item in due)
+            wheel.Schedule(item, 2);
+        wheel.AssertInvariants();
+        wheel.Advance(2, original.Length).DueNodes.Should().Equal(due);
+        wheel.AssertInvariants();
+    }
+
+    [Test]
+    public void RecycledSlotCannotBeAlteredThroughAnotherNodeOrAnotherWheel()
+    {
+        var left = new TimerWheel<TestTimer<int>>();
+        var right = new TimerWheel<TestTimer<int>>();
+        var retired = new TestTimer<int>(1);
+        var other = new TestTimer<int>(2);
+        var current = new TestTimer<int>(3);
+        left.Schedule(retired, 1);
+        right.Schedule(other, 1);
+        int slot = retired.TimerSlot;
+        other.TimerSlot.Should().Be(slot);
+        left.Retire(retired).Should().BeTrue();
+        left.Schedule(current, 2);
+        current.TimerSlot.Should().Be(slot);
+        left.Deschedule(other).Should().BeFalse();
+        right.Retire(current).Should().BeFalse();
+        left.Reschedule(retired, 1).Should().BeFalse();
+        left.Reschedule(other, 1).Should().BeFalse();
+        right.Advance(1, 1).DueNodes.Should().ContainSingle().Which.Should().BeSameAs(other);
+        left.Advance(1, 1).DueNodes.Should().BeEmpty();
+        left.Advance(2, 1).DueNodes.Should().ContainSingle().Which.Should().BeSameAs(current);
+        left.AssertInvariants();
+        right.AssertInvariants();
+    }
+
     [Test]
     public void RetireAllDetachesEveryLevelAndRejectsReuseOfRetiredNodes()
     {
-        TimerWheel<int> wheel = new();
+        TimerWheel<TestTimer<int>> wheel = new();
         ulong[] deadlines = [1, 64, 4_096, 131_072, 524_288];
-        IdentityTimerNode<int>[] nodes =
-        [
-            .. deadlines.Select((_, index) => new IdentityTimerNode<int>(index)),
-        ];
+        TestTimer<int>[] nodes = [.. deadlines.Select((_, index) => new TestTimer<int>(index))];
         for (int index = 0; index < nodes.Length; index++)
         {
             wheel.Schedule(nodes[index], deadlines[index]);
@@ -22,15 +91,13 @@ public sealed class TimerWheelTests
 
         wheel.RetireAll();
         wheel.RetireAll();
-        foreach (IdentityTimerNode<int> node in nodes)
+        foreach (TestTimer<int> node in nodes)
         {
             node.IsRetired.Should().BeTrue();
             node.IsScheduled.Should().BeFalse();
-            node.OwnerId.Should().Be(0);
-            node.LinkSequence.Should().Be(0);
-            node.Previous.Should().BeNull();
-            node.Next.Should().BeNull();
-            Action schedule = () => new TimerWheel<int>().Schedule(node, 1);
+            node.TimerSlot.Should().Be(-1);
+            wheel.GetBucketId(node).Should().Be(-1);
+            Action schedule = () => new TimerWheel<TestTimer<int>>().Schedule(node, 1);
             schedule.Should().ThrowExactly<InvalidOperationException>();
         }
         wheel.Count.Should().Be(0);
@@ -42,29 +109,29 @@ public sealed class TimerWheelTests
     [Test]
     public void RetireAllClearsPendingFrontiersIncludingARescheduledDueNode()
     {
-        TimerWheel<int> wheel = new();
-        IdentityTimerNode<int>[] nodes =
+        TimerWheel<TestTimer<int>> wheel = new();
+        TestTimer<int>[] nodes =
         [
-            .. Enumerable.Range(0, 8).Select(value => new IdentityTimerNode<int>(value)),
+            .. Enumerable.Range(0, 8).Select(value => new TestTimer<int>(value)),
         ];
-        foreach (IdentityTimerNode<int> node in nodes)
+        foreach (TestTimer<int> node in nodes)
         {
             wheel.Schedule(node, 1);
         }
-        TimerAdvanceResult<int> first = wheel.Advance(1, 1);
+        TimerAdvanceResult<TestTimer<int>> first = wheel.Advance(1, 1);
         first.HasPending.Should().BeTrue();
-        IdentityTimerNode<int> due = first.DueNodes.Should().ContainSingle().Which;
+        TestTimer<int> due = first.DueNodes.Should().ContainSingle().Which;
         wheel.Schedule(due, 2);
 
         wheel.RetireAll();
         nodes.Should().OnlyContain(node => node.IsRetired && !node.IsScheduled);
         wheel.Count.Should().Be(0);
         wheel.GetNextDelay().Should().Be(ulong.MaxValue);
-        TimerAdvanceResult<int> drained = wheel.Advance(2, 1);
+        TimerAdvanceResult<TestTimer<int>> drained = wheel.Advance(2, 1);
         drained.DueNodes.Should().BeEmpty();
         drained.HasPending.Should().BeFalse();
 
-        IdentityTimerNode<int> fresh = new(9);
+        TestTimer<int> fresh = new(9);
         wheel.Schedule(fresh, 2);
         wheel.Advance(2, 1).DueNodes.Should().ContainSingle().Which.Should().BeSameAs(fresh);
         wheel.AssertInvariants();
@@ -73,9 +140,9 @@ public sealed class TimerWheelTests
     [Test]
     public void RetireAllLeavesDetachedDueNodesWithTheirCaller()
     {
-        TimerWheel<string> wheel = new();
-        IdentityTimerNode<string> due = new("due");
-        IdentityTimerNode<string> future = new("future");
+        TimerWheel<TestTimer<string>> wheel = new();
+        TestTimer<string> due = new("due");
+        TestTimer<string> future = new("future");
         wheel.Schedule(due, 1);
         wheel.Schedule(future, 100);
         wheel.Advance(1, 8).DueNodes.Should().ContainSingle().Which.Should().BeSameAs(due);
@@ -84,8 +151,8 @@ public sealed class TimerWheelTests
         future.IsRetired.Should().BeTrue();
         due.IsRetired.Should().BeFalse();
         due.IsScheduled.Should().BeFalse();
-        due.Previous.Should().BeNull();
-        due.Next.Should().BeNull();
+        due.TimerSlot.Should().Be(0);
+        wheel.GetBucketId(due).Should().Be(-1);
         wheel.Retire(due).Should().BeTrue();
         due.IsRetired.Should().BeTrue();
         wheel.Count.Should().Be(0);
@@ -95,7 +162,7 @@ public sealed class TimerWheelTests
     [Test]
     public void ExpiresNodesAtEachHierarchyBoundary()
     {
-        TimerWheel<string> wheel = new();
+        TimerWheel<TestTimer<string>> wheel = new();
         ulong[] deadlines =
         [
             1,
@@ -111,20 +178,18 @@ public sealed class TimerWheelTests
             524_287,
             524_288,
         ];
-        IdentityTimerNode<string>[] nodes =
+        TestTimer<string>[] nodes =
         [
             .. deadlines.Select(
                 (deadline, index) =>
                 {
-                    IdentityTimerNode<string> node = new(
-                        index.ToString(CultureInfo.InvariantCulture)
-                    );
+                    TestTimer<string> node = new(index.ToString(CultureInfo.InvariantCulture));
                     wheel.Schedule(node, deadline);
                     return node;
                 }
             ),
         ];
-        List<IdentityTimerNode<string>> due = Drain(wheel, 524_288, 64);
+        List<TestTimer<string>> due = Drain(wheel, 524_288, 64);
         due.Select(node => node.Value).Should().BeEquivalentTo(nodes.Select(node => node.Value));
         wheel.Count.Should().Be(0);
         wheel.AssertInvariants();
@@ -133,8 +198,8 @@ public sealed class TimerWheelTests
     [Test]
     public void SameBucketFutureNodeIsNotReturnedEarly()
     {
-        TimerWheel<string> wheel = new();
-        IdentityTimerNode<string> node = new("future");
+        TimerWheel<TestTimer<string>> wheel = new();
+        TestTimer<string> node = new("future");
         wheel.Schedule(node, 60);
         wheel.Advance(10, 32).DueNodes.Should().BeEmpty();
         node.IsScheduled.Should().BeTrue();
@@ -146,9 +211,9 @@ public sealed class TimerWheelTests
     [Test]
     public void RescheduleAndDeschedulePreserveIdentityLinks()
     {
-        TimerWheel<string> wheel = new();
-        IdentityTimerNode<string> rescheduled = new("rescheduled");
-        IdentityTimerNode<string> removed = new("removed");
+        TimerWheel<TestTimer<string>> wheel = new();
+        TestTimer<string> rescheduled = new("rescheduled");
+        TestTimer<string> removed = new("removed");
         wheel.Schedule(rescheduled, 100);
         wheel.Reschedule(rescheduled, 5).Should().BeTrue();
         wheel.Advance(5, 8).DueNodes.Should().ContainSingle().Which.Should().BeSameAs(rescheduled);
@@ -164,9 +229,9 @@ public sealed class TimerWheelTests
     [Test]
     public void RetiringAQueuedNodeDoesNotStrandItsBucket()
     {
-        TimerWheel<string> wheel = new();
-        IdentityTimerNode<string> retired = new("retired");
-        IdentityTimerNode<string> survivor = new("survivor");
+        TimerWheel<TestTimer<string>> wheel = new();
+        TestTimer<string> retired = new("retired");
+        TestTimer<string> survivor = new("survivor");
         wheel.Schedule(retired, 64);
         wheel.Schedule(survivor, 65);
         wheel.Retire(retired).Should().BeTrue();
@@ -178,22 +243,22 @@ public sealed class TimerWheelTests
     [Test]
     public void BudgetReturnsAContinuationWithoutDroppingNodes()
     {
-        TimerWheel<string> wheel = new();
-        IdentityTimerNode<string>[] nodes =
+        TimerWheel<TestTimer<string>> wheel = new();
+        TestTimer<string>[] nodes =
         [
             .. Enumerable
                 .Range(1, 32)
-                .Select(value => new IdentityTimerNode<string>(
+                .Select(value => new TestTimer<string>(
                     value.ToString(CultureInfo.InvariantCulture)
                 )),
         ];
-        foreach (IdentityTimerNode<string> node in nodes)
+        foreach (TestTimer<string> node in nodes)
         {
             wheel.Schedule(node, uint.Parse(node.Value, CultureInfo.InvariantCulture));
         }
 
-        HashSet<IdentityTimerNode<string>> due = [];
-        TimerAdvanceResult<string> result = wheel.Advance(32, 3);
+        HashSet<TestTimer<string>> due = [];
+        TimerAdvanceResult<TestTimer<string>> result = wheel.Advance(32, 3);
         while (true)
         {
             due.UnionWith(result.DueNodes);
@@ -213,21 +278,21 @@ public sealed class TimerWheelTests
     [Test]
     public void BudgetContinuationDoesNotReprocessRescheduledNodes()
     {
-        TimerWheel<string> wheel = new();
-        IdentityTimerNode<string>[] nodes =
+        TimerWheel<TestTimer<string>> wheel = new();
+        TestTimer<string>[] nodes =
         [
             .. Enumerable
                 .Range(0, 100)
-                .Select(value => new IdentityTimerNode<string>(
+                .Select(value => new TestTimer<string>(
                     value.ToString(CultureInfo.InvariantCulture)
                 )),
         ];
-        foreach (IdentityTimerNode<string> node in nodes)
+        foreach (TestTimer<string> node in nodes)
         {
             wheel.Schedule(node, 1);
         }
 
-        List<IdentityTimerNode<string>> due = Drain(wheel, 1, 10);
+        List<TestTimer<string>> due = Drain(wheel, 1, 10);
         due.Should().BeEquivalentTo(nodes);
         wheel.Count.Should().Be(0);
         wheel.AssertInvariants();
@@ -236,16 +301,16 @@ public sealed class TimerWheelTests
     [Test]
     public void DescheduledContinuationTailDoesNotBusyLoop()
     {
-        TimerWheel<int> wheel = new();
-        IdentityTimerNode<int> survivor = new(1);
-        IdentityTimerNode<int> tail = new(2);
+        TimerWheel<TestTimer<int>> wheel = new();
+        TestTimer<int> survivor = new(1);
+        TestTimer<int> tail = new(2);
         wheel.Schedule(survivor, 100_000_000);
         wheel.Schedule(tail, 100_000_000);
         wheel.Advance(524_288, 1).HasPending.Should().BeTrue();
         wheel.Deschedule(tail).Should().BeTrue();
         for (int value = 3; value < 10_003; value++)
         {
-            wheel.Schedule(new IdentityTimerNode<int>(value), 100_000_000);
+            wheel.Schedule(new TestTimer<int>(value), 100_000_000);
         }
 
         bool settled = false;
@@ -269,9 +334,9 @@ public sealed class TimerWheelTests
     [Test]
     public void RetiredContinuationTailDoesNotBusyLoop()
     {
-        TimerWheel<int> wheel = new();
-        IdentityTimerNode<int> survivor = new(1);
-        IdentityTimerNode<int> tail = new(2);
+        TimerWheel<TestTimer<int>> wheel = new();
+        TestTimer<int> survivor = new(1);
+        TestTimer<int> tail = new(2);
         wheel.Schedule(survivor, 100_000_000);
         wheel.Schedule(tail, 100_000_000);
         wheel.Advance(524_288, 1).HasPending.Should().BeTrue();
@@ -297,9 +362,9 @@ public sealed class TimerWheelTests
     [Test]
     public void RescheduledContinuationTailDoesNotBusyLoop()
     {
-        TimerWheel<int> wheel = new();
-        IdentityTimerNode<int> survivor = new(1);
-        IdentityTimerNode<int> tail = new(2);
+        TimerWheel<TestTimer<int>> wheel = new();
+        TestTimer<int> survivor = new(1);
+        TestTimer<int> tail = new(2);
         wheel.Schedule(survivor, 100_000_000);
         wheel.Schedule(tail, 100_000_000);
         wheel.Advance(524_288, 1).HasPending.Should().BeTrue();
@@ -325,9 +390,9 @@ public sealed class TimerWheelTests
     [Test]
     public void CrossWheelDescheduleCannotMutateTheOwningWheel()
     {
-        TimerWheel<string> owner = new();
-        TimerWheel<string> other = new();
-        IdentityTimerNode<string> node = new("owned");
+        TimerWheel<TestTimer<string>> owner = new();
+        TimerWheel<TestTimer<string>> other = new();
+        TestTimer<string> node = new("owned");
         owner.Schedule(node, 100);
         other.Deschedule(node).Should().BeFalse();
         node.IsScheduled.Should().BeTrue();
@@ -341,12 +406,12 @@ public sealed class TimerWheelTests
     public void WrapAroundUsesUnsignedMonotonicDistance()
     {
         const ulong start = ulong.MaxValue - 2;
-        TimerWheel<string> wheel = new(start);
-        IdentityTimerNode<string> beforeWrap = new("before-wrap");
-        IdentityTimerNode<string> afterWrap = new("after-wrap");
+        TimerWheel<TestTimer<string>> wheel = new(start);
+        TestTimer<string> beforeWrap = new("before-wrap");
+        TestTimer<string> afterWrap = new("after-wrap");
         wheel.Schedule(beforeWrap, unchecked(start + 1));
         wheel.Schedule(afterWrap, unchecked(start + 4));
-        TimerAdvanceResult<string> result = wheel.Advance(1, 16);
+        TimerAdvanceResult<TestTimer<string>> result = wheel.Advance(1, 16);
         result.DueNodes.Should().BeEquivalentTo([beforeWrap, afterWrap]);
         wheel.Count.Should().Be(0);
         wheel.AssertInvariants();
@@ -355,10 +420,10 @@ public sealed class TimerWheelTests
     [Test]
     public void LargeForwardJumpVisitsOuterWheelAndExpiresDueNodes()
     {
-        TimerWheel<string> wheel = new();
-        IdentityTimerNode<string> node = new("large-jump");
+        TimerWheel<TestTimer<string>> wheel = new();
+        TestTimer<string> node = new("large-jump");
         wheel.Schedule(node, 1000);
-        TimerAdvanceResult<string> result = wheel.Advance(1_000_000, 128);
+        TimerAdvanceResult<TestTimer<string>> result = wheel.Advance(1_000_000, 128);
         result.DueNodes.Should().ContainSingle().Which.Should().BeSameAs(node);
         wheel.Count.Should().Be(0);
         wheel.AssertInvariants();
@@ -367,8 +432,8 @@ public sealed class TimerWheelTests
     [Test]
     public void PastDeadlineIsPlacedInTheCurrentBucketForImmediateCleanup()
     {
-        TimerWheel<string> wheel = new(100);
-        IdentityTimerNode<string> node = new("past");
+        TimerWheel<TestTimer<string>> wheel = new(100);
+        TestTimer<string> node = new("past");
         wheel.Schedule(node, 50);
         wheel.GetNextDelay().Should().Be(0);
         wheel.Advance(100, 16).DueNodes.Should().ContainSingle().Which.Should().BeSameAs(node);
@@ -378,8 +443,8 @@ public sealed class TimerWheelTests
     [Test]
     public void DeadlineBeyondTheSignedHalfRangeIsRejected()
     {
-        TimerWheel<string> wheel = new();
-        IdentityTimerNode<string> node = new("too-far");
+        TimerWheel<TestTimer<string>> wheel = new();
+        TestTimer<string> node = new("too-far");
         Action action = () => wheel.Schedule(node, (ulong)long.MaxValue + 1);
         action.Should().Throw<ArgumentOutOfRangeException>();
     }
@@ -387,8 +452,8 @@ public sealed class TimerWheelTests
     [Test]
     public void MaximumSupportedForwardDurationUsesTheOuterWheel()
     {
-        TimerWheel<string> wheel = new();
-        IdentityTimerNode<string> node = new("maximum");
+        TimerWheel<TestTimer<string>> wheel = new();
+        TestTimer<string> node = new("maximum");
         wheel.Schedule(node, long.MaxValue);
         wheel
             .Advance(long.MaxValue, int.MaxValue)
@@ -403,8 +468,8 @@ public sealed class TimerWheelTests
     [Test]
     public void BackwardClockMoveDoesNotExpireFutureNodes()
     {
-        TimerWheel<string> wheel = new(100);
-        IdentityTimerNode<string> node = new("future");
+        TimerWheel<TestTimer<string>> wheel = new(100);
+        TestTimer<string> node = new("future");
         wheel.Schedule(node, 200);
         wheel.Advance(90, 16).DueNodes.Should().BeEmpty();
         node.IsScheduled.Should().BeTrue();
@@ -415,8 +480,8 @@ public sealed class TimerWheelTests
     [Test]
     public void NextDelayIsBoundedByTheNextBucketBoundary()
     {
-        TimerWheel<string> wheel = new();
-        IdentityTimerNode<string> node = new("next");
+        TimerWheel<TestTimer<string>> wheel = new();
+        TestTimer<string> node = new("next");
         wheel.Schedule(node, 100);
         wheel.GetNextDelay().Should().Be(64);
         wheel.Advance(64, 16).DueNodes.Should().BeEmpty();
@@ -429,16 +494,13 @@ public sealed class TimerWheelTests
     public void DelayMatchesAFullBucketScanAcrossEveryRotationAndRelink()
     {
         var random = new Random(0x51CA);
-        TimerWheel<int> wheel = new(63);
-        IdentityTimerNode<int>[] nodes =
-        [
-            .. Enumerable.Range(0, 100).Select(i => new IdentityTimerNode<int>(i)),
-        ];
+        TimerWheel<TestTimer<int>> wheel = new(63);
+        TestTimer<int>[] nodes = [.. Enumerable.Range(0, 100).Select(i => new TestTimer<int>(i))];
         ulong[] spans = [1, 64, 4_096, 131_072, 524_288];
         int[] widths = [64, 64, 32, 4, 1];
         for (int step = 0; step < 4096; step++)
         {
-            IdentityTimerNode<int> selected = nodes[random.Next(nodes.Length)];
+            TestTimer<int> selected = nodes[random.Next(nodes.Length)];
             ulong span = spans[random.Next(spans.Length)];
             ulong deadline = wheel.CurrentTime + (ulong)random.Next(65) * span;
             if (!selected.IsScheduled)
@@ -454,11 +516,11 @@ public sealed class TimerWheelTests
                 wheel.AssertInvariants();
             }
             ulong minimum = ulong.MaxValue;
-            foreach (IdentityTimerNode<int> node in nodes)
+            foreach (TestTimer<int> node in nodes)
             {
                 if (!node.IsScheduled)
                     continue;
-                int index = node.BucketId;
+                int index = wheel.GetBucketId(node);
                 int level = 0;
                 while (index >= widths[level])
                     index -= widths[level++];
@@ -482,9 +544,9 @@ public sealed class TimerWheelTests
     [Test]
     public void EmptyPendingAndRetainedBatchesKeepIndependentMembership()
     {
-        TimerWheel<int> wheel = new();
-        var first = new IdentityTimerNode<int>(1);
-        var second = new IdentityTimerNode<int>(2);
+        TimerWheel<TestTimer<int>> wheel = new();
+        var first = new TestTimer<int>(1);
+        var second = new TestTimer<int>(2);
         wheel.Schedule(first, 1);
         wheel.Schedule(second, 1);
         var deferred = wheel.Advance(1, 0);
@@ -506,12 +568,12 @@ public sealed class TimerWheelTests
     public void FixedSeedOracleFindsEveryDueNodeAfterRepeatedAdvances()
     {
         Random random = new(0x5EED);
-        TimerWheel<int> wheel = new();
-        Dictionary<int, IdentityTimerNode<int>> scheduled = [];
+        TimerWheel<TestTimer<int>> wheel = new();
+        Dictionary<int, TestTimer<int>> scheduled = [];
         for (int key = 0; key < 256; key++)
         {
             ulong deadline = (ulong)random.Next(1, 50_000);
-            IdentityTimerNode<int> node = new(key);
+            TestTimer<int> node = new(key);
             scheduled.Add(key, node);
             wheel.Schedule(node, deadline);
         }
@@ -519,7 +581,7 @@ public sealed class TimerWheelTests
         HashSet<int> expired = [];
         for (ulong now = 0; now <= 50_000; now += 257)
         {
-            TimerAdvanceResult<int> result = wheel.Advance(now, 64);
+            TimerAdvanceResult<TestTimer<int>> result = wheel.Advance(now, 64);
             while (true)
             {
                 expired.UnionWith(result.DueNodes.Select(node => node.Value));
@@ -532,7 +594,7 @@ public sealed class TimerWheelTests
             }
         }
 
-        TimerAdvanceResult<int> final = wheel.Advance(50_000, 64);
+        TimerAdvanceResult<TestTimer<int>> final = wheel.Advance(50_000, 64);
         while (true)
         {
             expired.UnionWith(final.DueNodes.Select(node => node.Value));
@@ -549,11 +611,15 @@ public sealed class TimerWheelTests
         wheel.AssertInvariants();
     }
 
-    private static List<IdentityTimerNode<T>> Drain<T>(TimerWheel<T> wheel, ulong now, int budget)
+    private static List<TestTimer<T>> Drain<T>(
+        TimerWheel<TestTimer<T>> wheel,
+        ulong now,
+        int budget
+    )
         where T : notnull
     {
-        List<IdentityTimerNode<T>> result = [];
-        TimerAdvanceResult<T> batch = wheel.Advance(now, budget);
+        List<TestTimer<T>> result = [];
+        TimerAdvanceResult<TestTimer<T>> batch = wheel.Advance(now, budget);
         while (true)
         {
             result.AddRange(batch.DueNodes);

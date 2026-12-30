@@ -262,12 +262,12 @@ internal sealed partial class CacheEngine<TKey, TValue>
             return false;
         if (duration >= remaining)
             return true;
-        if (entry.TimerNode is not { } node || remaining == TimeSpan.MaxValue)
+        if (entry.TimerSlot <= 0 || remaining == TimeSpan.MaxValue)
             return false;
 
         long ticks = GetElapsedTime(_expirationOriginTimestamp, now).Ticks;
         return ticks >= 0
-            && node.Deadline
+            && entry.TimerDeadline
                 <= (ulong)(ticks / TimeSpan.TicksPerMillisecond)
                     + (ulong)(duration.Ticks / TimeSpan.TicksPerMillisecond);
     }
@@ -585,7 +585,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
     private void AdvanceExpirationLocked(long timestamp, bool opportunistic = false)
     {
         _expirationTimestamp = timestamp;
-        TimerWheel<Entry>? wheel = _expirationWheel;
+        TimerWheel<VariableOrRefreshEntry>? wheel = _expirationWheel;
         if (wheel is null)
         {
             _fixedExpiration!.Advance(this, timestamp, opportunistic);
@@ -598,26 +598,23 @@ internal sealed partial class CacheEngine<TKey, TValue>
             now = wheel.CurrentTime;
         }
 
-        TimerAdvanceResult<Entry> advanced = wheel.Advance(now, ExpirationAdvanceBudget);
+        TimerAdvanceResult<VariableOrRefreshEntry> advanced = wheel.Advance(
+            now,
+            ExpirationAdvanceBudget
+        );
         if (advanced.DueNodes.Count == 0)
         {
             return;
         }
-        foreach (IdentityTimerNode<Entry> node in advanced.DueNodes)
+        foreach (var entry in advanced.DueNodes)
         {
-            var entry = (VariableOrRefreshEntry)node.Value;
-            if (!ReferenceEquals(entry.TimerNode, node) || !_entries.IsCurrent(entry))
+            // A nested operation may have explicitly retired this timer or
+            // scheduled another visit on the very same mapping.
+            if (entry.TimerSlot != 0)
+                continue;
+            if (!_entries.IsCurrent(entry))
             {
-                if (!node.IsRetired)
-                {
-                    wheel.Retire(node);
-                }
-
-                // A stale due node must not clear a newer schedule on the same entry.
-                if (ReferenceEquals(entry.TimerNode, node))
-                {
-                    entry.TimerNode = null;
-                }
+                wheel.Retire(entry);
                 continue;
             }
 
@@ -756,35 +753,32 @@ internal sealed partial class CacheEngine<TKey, TValue>
         RemoveCurrentEntryLocked(entry, collected: true);
     }
 
-    private void ScheduleDeadlineLocked(
-        TimerWheel<Entry> wheel,
+    private static void ScheduleDeadlineLocked(
+        TimerWheel<VariableOrRefreshEntry> wheel,
         Entry entry,
         ulong now,
         TimeSpan remaining
     )
     {
+        var timed = (VariableOrRefreshEntry)entry;
         if (remaining == TimeSpan.MaxValue)
         {
-            RetireExpirationNodeLocked(entry);
+            // The mapping is still live and may get a finite duration again.
+            wheel.Deschedule(timed);
             return;
         }
 
         ulong deadline = AddExpirationTicks(now, remaining);
-        var timed = (VariableOrRefreshEntry)entry;
-        IdentityTimerNode<Entry>? node = timed.TimerNode;
-        if (node is null || node.IsRetired)
+        if (timed.TimerSlot > 0)
         {
-            node = new IdentityTimerNode<Entry>(entry);
-            timed.TimerNode = node;
-            wheel.Schedule(node, deadline);
-        }
-        else if (node.IsScheduled)
-        {
-            wheel.Reschedule(node, deadline);
+            wheel.Reschedule(timed, deadline);
         }
         else
         {
-            wheel.Schedule(node, deadline);
+            // A detached refresh can rejoin after its earlier timer retired.
+            // The caller has revalidated the current entry under the engine gate.
+            timed.TimerSlot = 0;
+            wheel.Schedule(timed, deadline);
         }
     }
 
@@ -856,25 +850,13 @@ internal sealed partial class CacheEngine<TKey, TValue>
             _fixedExpiration!.Remove(timed);
             return;
         }
-        if (timed is not VariableOrRefreshEntry variable || variable.TimerNode is not { } node)
-            return;
-
-        // Only a linked node belongs exclusively to the wheel. An advance
-        // can still hold a detached due node, which must retire for good.
-        if (entry.Generation > 0 && entry.IsEvicted && wheel.Deschedule(node))
-            return;
-
-        variable.TimerNode = null;
-        if (!node.IsRetired)
-        {
-            wheel.Retire(node);
-        }
+        wheel.Retire((VariableOrRefreshEntry)timed);
     }
 
     private void ResetExpirationStateLocked()
     {
         _fixedExpiration?.Clear();
-        TimerWheel<Entry>? wheel = _expirationWheel;
+        TimerWheel<VariableOrRefreshEntry>? wheel = _expirationWheel;
         if (wheel is null)
         {
             return;
@@ -885,7 +867,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
         // Due batches are consumed synchronously under this same engine gate.
         wheel.RetireAll();
         ulong now = GetWheelTimeLocked(_timeProvider.GetTimestamp());
-        _expirationWheel = new TimerWheel<Entry>(now);
+        _expirationWheel = new TimerWheel<VariableOrRefreshEntry>(now);
     }
 
     private void AssertExpirationInvariantsLocked(bool quiescent)
@@ -903,22 +885,8 @@ internal sealed partial class CacheEngine<TKey, TValue>
                 else if (quiescent && entry.IsReady && !entry.PolicyDetached)
                     throw new InvalidOperationException("Missing fixed expiration index.");
             }
-            if (entry is not VariableOrRefreshEntry { TimerNode: { } node })
-            {
-                continue;
-            }
-
-            if (node.IsRetired || !ReferenceEquals(node.Value, entry))
-            {
-                throw new InvalidOperationException(
-                    "An entry retained an invalid expiration node."
-                );
-            }
-
-            if (node.IsScheduled)
-            {
+            if (entry is VariableOrRefreshEntry { TimerSlot: > 0 } && _expirationWheel is not null)
                 scheduled++;
-            }
         }
 
         if (

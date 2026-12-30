@@ -19,7 +19,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
             return false;
         }
 
-        var timed = (VariableOrRefreshEntry)entry;
+        var timed = (RefreshEntry)entry;
         bool inFailureBackoff =
             timed.HasRefreshFailure
             && _refreshFailureBackoffTicks > 0
@@ -688,7 +688,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
                             // A failing time provider must not strand the
                             // claimed flight.  The value remains governed by
                             // its original expiration timestamps.
-                            if (entry is VariableOrRefreshEntry timed)
+                            if (entry is RefreshEntry timed)
                                 timed.HasRefreshFailure = false;
                         }
                     }
@@ -913,10 +913,10 @@ internal sealed partial class CacheEngine<TKey, TValue>
             {
                 _writeTimestamp = timed.WriteTimestamp;
                 _accessTimestamp = timed.AccessTimestamp;
-                if (timed is VariableOrRefreshEntry extended)
+                if (timed is VariableOrRefreshEntry variable)
+                    _variableDuration = variable.VariableDuration;
+                if (timed is RefreshEntry extended)
                 {
-                    _variableTimestamp = extended.VariableTimestamp;
-                    _variableDuration = extended.VariableDuration;
                     _refreshFailureTimestamp = extended.RefreshFailureTimestamp;
                     _hasRefreshFailure = extended.HasRefreshFailure;
                 }
@@ -928,7 +928,6 @@ internal sealed partial class CacheEngine<TKey, TValue>
         internal readonly long Weight;
         private readonly long _writeTimestamp;
         private readonly long _accessTimestamp;
-        private readonly long _variableTimestamp;
         private readonly TimeSpan _variableDuration;
         private readonly Task<TValue>? _sharedTask;
         internal readonly bool PolicyDetached;
@@ -954,10 +953,10 @@ internal sealed partial class CacheEngine<TKey, TValue>
                 Volatile.Write(ref timed.WriteTimestamp, _writeTimestamp);
                 Volatile.Write(ref timed.AccessTimestamp, _accessTimestamp);
                 timed.DeadlineVersion++;
-                if (timed is VariableOrRefreshEntry extended)
+                if (timed is VariableOrRefreshEntry variable)
+                    variable.VariableDuration = _variableDuration;
+                if (timed is RefreshEntry extended)
                 {
-                    extended.VariableTimestamp = _variableTimestamp;
-                    extended.VariableDuration = _variableDuration;
                     extended.RefreshFailureTimestamp = _refreshFailureTimestamp;
                     extended.HasRefreshFailure = _hasRefreshFailure;
                 }
