@@ -19,10 +19,12 @@ public final class PublicShift {
         String[] shape = Files.readString(directory.resolve("shape.txt")).strip().split(" ");
         int n = Integer.parseInt(shape[0]);
         int blocks = Integer.parseInt(shape[1]);
+        boolean cost = shape.length == 3 && shape[2].equals("cost");
         if (n <= 0 || (blocks != 3 && blocks != 12))
             throw new IllegalArgumentException("Invalid request dimensions");
         String[] features = blocks == 3 ? new String[] {"two", "mixed", "wide"} : new String[] {"mixed", "wide"};
-        System.out.println("capacity,weight,trace,seed,hit,one,two,three,count,totalWeight");
+        System.out.println("capacity,weight,trace,seed,hit,one,two,three,count,totalWeight"
+                + (cost ? ",requested,loaded,evicted,samples,weightSum,weightPeak" : ""));
         try (var files = Files.list(directory)) {
             for (Path path : files.filter(p -> p.toString().endsWith(".bin")).sorted().toList()) {
                 String name = path.getFileName().toString();
@@ -35,12 +37,13 @@ public final class PublicShift {
                 int[] requests = new int[bytes.length / Integer.BYTES];
                 ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN).asIntBuffer().get(requests);
                 for (String feature : features)
-                    replay(requests, n, trace, seed, feature, direct);
+                    replay(requests, n, trace, seed, feature, direct, cost);
             }
         }
     }
 
-    private static void replay(int[] requests, int n, String trace, int seed, String feature, boolean direct) {
+    private static void replay(int[] requests, int n, String trace, int seed, String feature,
+                               boolean direct, boolean cost) {
         int budget = feature.equals("wide") ? 3 * n : 2 * n;
         var builder = Caffeine.newBuilder().maximumWeight(budget).recordStats()
                 .weigher((Integer key, Integer value) -> weight(key, feature));
@@ -48,28 +51,45 @@ public final class PublicShift {
             builder.executor(Runnable::run);
         Cache<Integer, Integer> cache = builder.build();
         int[] hits = new int[requests.length / (4 * n)];
+        long requested = 0;
+        long loaded = 0;
+        long weightSum = 0;
+        long weightPeak = 0;
+        int samples = 0;
         for (int i = 0; i < requests.length; i++) {
             Integer key = requests[i];
+            int units = cost ? weight(key, feature) : 0;
+            requested += units;
             Integer value = cache.getIfPresent(key);
-            if (value == null)
+            if (value == null) {
+                loaded += units;
                 cache.put(key, key);
-            else if (!value.equals(key))
+            } else if (!value.equals(key))
                 throw new IllegalStateException("Wrong value");
             else
                 hits[i / (4 * n)]++;
+            if (cost && i >= 4 * n && (i & 1023) == 1023) {
+                long outstanding = loaded - cache.stats().evictionWeight();
+                weightSum += outstanding;
+                weightPeak = Math.max(weightPeak, outstanding);
+                samples++;
+            }
         }
         cache.cleanUp();
         int sum = Arrays.stream(hits).sum();
         long weight = cache.asMap().keySet().stream().mapToLong(k -> weight(k, feature)).sum();
         if (cache.stats().hitCount() != sum || cache.stats().requestCount() != requests.length
+                || (cost && loaded - cache.stats().evictionWeight() != weight)
                 || weight > budget || weight != cache.policy().eviction().orElseThrow().weightedSize().orElseThrow())
             throw new IllegalStateException("Mismatched statistics or settled weight");
         double scale = 100.0 / (4 * n);
         int late = hits.length == 3 ? 2 : 4;
         double middle = Arrays.stream(hits, 1, late).average().orElseThrow();
         double last = Arrays.stream(hits, late, hits.length).average().orElseThrow();
-        System.out.printf(Locale.ROOT, "%d,%s,%s,%d,%.3f,%.3f,%.3f,%.3f,%d,%d%n", n, feature, trace,
-                seed, scale * sum / hits.length, scale * hits[0], scale * middle, scale * last, cache.estimatedSize(), weight);
+        System.out.printf(Locale.ROOT, "%d,%s,%s,%d,%.3f,%.3f,%.3f,%.3f,%d,%d%s%n", n, feature, trace,
+                seed, scale * sum / hits.length, scale * hits[0], scale * middle, scale * last, cache.estimatedSize(), weight,
+                cost ? "," + requested + "," + loaded + "," + cache.stats().evictionWeight()
+                        + "," + samples + "," + weightSum + "," + weightPeak : "");
     }
 
     private static int weight(int id, String feature) {
