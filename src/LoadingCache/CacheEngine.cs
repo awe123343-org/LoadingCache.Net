@@ -284,10 +284,12 @@ internal sealed partial class CacheEngine<TKey, TValue> : IDisposable
         _assistImmediateWrites = !_deferWriteMaintenance && options.MaintenanceScheduler is null;
         // Fixed deadlines can share an earlier alarm across stripes.
         // A prompt variable wheel still needs the policy owner on each change.
-        bool independent =
+        // A bulk loader still uses the coordinated directory. A Get for
+        // just one key may start privately there too. A batch joining
+        // that key promotes the same reservation into the shared registry.
+        bool privateLoad =
             options
                 is {
-                    SupportsBulkLoading: false,
                     WeakKeys: false,
                     WeakValues: false,
                     OnValueRetired: null,
@@ -304,16 +306,15 @@ internal sealed partial class CacheEngine<TKey, TValue> : IDisposable
             journalCapacity >= 4 * MinimumStripeCount
             && System.Numerics.BitOperations.IsPow2(journalCapacity);
         _deferSyncFlight =
-            independent
+            privateLoad
             && (!options.EnableExpirationScheduler || canStripe)
             && _loadTimeoutTicks < 0
             && _testHooks?.AfterFlightInstalled is null;
-        independent &= canStripe;
-        // A completed task can publish like a private synchronous load when
-        // publication requires no user callback or rollback-capable alarm.
+        bool independent = privateLoad && !options.SupportsBulkLoading && canStripe;
+        // A completed task can use the single-key publication protocol
+        // when there is no listener delivery or alarm handoff to finish.
         _deferAsyncFlight =
             _deferSyncFlight
-            && independent
             && !options.EnableExpirationScheduler
             && options.EvictionListener is null
             && options.RemovalListener is null;

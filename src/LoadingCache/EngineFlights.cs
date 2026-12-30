@@ -312,7 +312,8 @@ internal sealed partial class CacheEngine<TKey, TValue>
     private void CompleteSuccess(
         Flight flight,
         TValue value,
-        (long Weight, TimeSpan Duration)? prepared = null
+        (long Weight, TimeSpan Duration)? prepared = null,
+        bool waitedForPublication = false
     )
     {
         if (flight.IsRefresh)
@@ -341,6 +342,10 @@ internal sealed partial class CacheEngine<TKey, TValue>
 
             using (EnterPublication(flight.RegistryHash, out forceWriteMaintenance))
             {
+                // A private installer can encounter contention before finding
+                // that a waiter has promoted it. Retain that earlier request
+                // for immediate maintenance across the ownership transfer.
+                forceWriteMaintenance |= waitedForPublication;
                 claimed = Interlocked.CompareExchange(ref flight.TerminalClaimed, 1, 0) == 0;
                 if (
                     claimed

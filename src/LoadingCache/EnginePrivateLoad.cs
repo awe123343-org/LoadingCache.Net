@@ -288,7 +288,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
 
         if (shared is not null)
         {
-            CompleteSuccess(shared, value, (weight, duration));
+            CompleteSuccess(shared, value, (weight, duration), force);
             return shared;
         }
 

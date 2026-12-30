@@ -9,6 +9,104 @@ public sealed class AsyncLoadOwnershipTests
     [Test]
     [Arguments(false)]
     [Arguments(true)]
+    public async Task BatchCanJoinBeforeASingleLoaderReturnsItsTask(
+        bool replace,
+        CancellationToken cancellationToken
+    )
+    {
+        await using var prefix = new BlockingTestHook(Timeout);
+        await using var engine = CacheBuilder
+            .Create<int, int>(16)
+            .MaxConcurrentLoads(2)
+            .MaxPendingLoadKeys(3)
+            .MaximumBulkKeys(3)
+            .CreateEngine(hasFixedLoader: true, isAsync: true);
+        var group = new TaskCompletionSource<IReadOnlyDictionary<int, int>>(
+            TaskCreationOptions.RunContinuationsAsynchronously
+        );
+        var installer = Task.Run(
+            () =>
+                engine.GetAsync(
+                    1,
+                    (_, _) =>
+                    {
+                        prefix.Invoke();
+                        return Task.FromResult(101);
+                    },
+                    CancellationToken.None
+                ),
+            CancellationToken.None
+        );
+        Task<IReadOnlyDictionary<int, int>> batch;
+        Task<int>? single;
+        try
+        {
+            await prefix.Entered.WaitAsync(Timeout, cancellationToken);
+            engine.ReservedLoadCount.Should().Be(1);
+            await FluentActions
+                .Awaiting(() =>
+                    engine
+                        .GetAllAsync(
+                            Reject,
+                            null,
+                            (_, _) => group.Task,
+                            [2, 3, 4],
+                            CancellationToken.None
+                        )
+                        .AsTask()
+                )
+                .Should()
+                .ThrowAsync<CacheLoadRejectedException>();
+            int[]? requested = null;
+            batch = engine
+                .GetAllAsync(
+                    Reject,
+                    null,
+                    (keys, _) =>
+                    {
+                        requested = [.. keys];
+                        return group.Task;
+                    },
+                    [1, 2, 3],
+                    CancellationToken.None
+                )
+                .AsTask();
+            requested.Should().Equal(2, 3);
+            engine.TryGetTask(1, out single).Should().BeTrue();
+            single!.IsCompleted.Should().BeFalse();
+            engine.ReservedLoadCount.Should().Be(2);
+            if (replace)
+                engine.Put(1, 404);
+            engine.AssertInvariants();
+        }
+        finally
+        {
+            prefix.Release();
+            group.TrySetResult(new Dictionary<int, int> { [2] = 202, [3] = 303 });
+        }
+
+        var installed = (await installer.WaitAsync(Timeout, cancellationToken)).AsTask();
+        installed.Should().BeSameAs(single);
+        (await installed.WaitAsync(Timeout, cancellationToken)).Should().Be(101);
+        var result = await batch.WaitAsync(Timeout, cancellationToken);
+        result
+            .Should()
+            .Equal(
+                new Dictionary<int, int>
+                {
+                    [1] = 101,
+                    [2] = 202,
+                    [3] = 303,
+                }
+            );
+        (await engine.GetAsync(1, Reject, cancellationToken)).Should().Be(replace ? 404 : 101);
+        engine.ReservedLoadCount.Should().Be(0);
+        engine.AssertInvariants();
+    }
+
+    [Test]
+    [Arguments(false)]
+    [Arguments(true)]
     public async Task OutOfOrderCompletionPreservesSingleRefreshAndBulkMappings(
         bool fail,
         CancellationToken cancellationToken
