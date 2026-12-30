@@ -214,12 +214,32 @@ internal sealed partial class CacheEngine<TKey, TValue>
 
         // Access expiry and variable expiry cannot coexist. Both use the
         // time of the most recent successful deadline edit.
-        internal long VariableTimestamp
+        internal long VariableTimestamp => Volatile.Read(ref AccessTimestamp);
+
+        private long _durationTicks = long.MaxValue;
+
+        internal TimeSpan VariableDuration
         {
-            get => AccessTimestamp;
-            set => AccessTimestamp = value;
+            get => TimeSpan.FromTicks(Volatile.Read(ref _durationTicks));
+            set => Volatile.Write(ref _durationTicks, value.Ticks);
         }
-        internal TimeSpan VariableDuration = TimeSpan.MaxValue;
+
+        // Only one writer can own Sync. Release the marker before the first
+        // payload release and publish a new revision after the last one.
+        internal long BeginEdit()
+        {
+            long previous = DeadlineVersion;
+            Volatile.Write(ref DeadlineVersion, -1);
+            return previous;
+        }
+
+        internal void ChangeDeadline(long timestamp, TimeSpan duration)
+        {
+            long revision = BeginEdit();
+            Volatile.Write(ref AccessTimestamp, timestamp);
+            VariableDuration = duration;
+            Volatile.Write(ref DeadlineVersion, unchecked(revision + 1));
+        }
     }
 
     private class RefreshEntry(TKey? key, long epoch) : VariableOrRefreshEntry(key, epoch)
@@ -559,9 +579,10 @@ internal sealed partial class CacheEngine<TKey, TValue>
             TimeSpan duration
         )
         {
+            long previous = BeginPublication();
             SetValue(value, weak);
             ResidentWeight = weight;
-            PublicationRevision++;
+            Volatile.Write(ref PublicationRevision, PublicationRevision + 1);
             if (this is TimedEntry timed)
             {
                 // The fixed expiration index can sample either clock
@@ -574,8 +595,17 @@ internal sealed partial class CacheEngine<TKey, TValue>
                     automatic.HasRefreshFailure = false;
                 // An initial publication is still pending until MarkReady.
                 if (IsReady)
-                    timed.DeadlineVersion++;
+                    Volatile.Write(ref timed.DeadlineVersion, unchecked(previous + 1));
             }
+        }
+
+        internal long BeginPublication()
+        {
+            if (this is not TimedEntry timed || !IsReady)
+                return 0;
+            return timed is VariableOrRefreshEntry variable
+                ? variable.BeginEdit()
+                : timed.DeadlineVersion;
         }
 
         internal bool TryGetKey([MaybeNullWhen(false)] out TKey key)

@@ -942,19 +942,20 @@ internal sealed partial class CacheEngine<TKey, TValue>
                 timed.PrepareWriteSnapshotUpdate();
             }
             entry.SharedTask = null;
+            long previous = entry.BeginPublication();
             entry.SetValue(Value, _weakValue);
             InvokeHook(beforeSnapshotRestored);
             entry.ResidentWeight = Weight;
             // A reader of the failed value may still be computing outside
             // our locks. Rollback advances both applicable revisions.
-            entry.PublicationRevision++;
+            Volatile.Write(ref entry.PublicationRevision, entry.PublicationRevision + 1);
             if (timed is not null)
             {
                 Volatile.Write(ref timed.WriteTimestamp, _writeTimestamp);
                 Volatile.Write(ref timed.AccessTimestamp, _accessTimestamp);
-                timed.DeadlineVersion++;
                 if (timed is VariableOrRefreshEntry variable)
                     variable.VariableDuration = _variableDuration;
+                Volatile.Write(ref timed.DeadlineVersion, unchecked(previous + 1));
                 if (timed is RefreshEntry extended)
                 {
                     extended.RefreshFailureTimestamp = _refreshFailureTimestamp;

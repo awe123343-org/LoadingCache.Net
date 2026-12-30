@@ -211,9 +211,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
                                 || duration == TimeSpan.MaxValue
                                 || !IsVariableDeadlineCovered(timed, now, duration)
                             );
-                        timed.VariableTimestamp = now;
-                        timed.VariableDuration = duration;
-                        timed.DeadlineVersion++;
+                        timed.ChangeDeadline(now, duration);
                         if (duration <= TimeSpan.Zero)
                         {
                             RemoveExpiredEntryLocked(entry);
@@ -272,7 +270,12 @@ internal sealed partial class CacheEngine<TKey, TValue>
                     + (ulong)(duration.Ticks / TimeSpan.TicksPerMillisecond);
     }
 
-    private bool TryChangeCoveredDeadlineLocked(VariableOrRefreshEntry entry, TimeSpan duration)
+    private bool TryChangeCoveredDeadlineLocked(
+        VariableOrRefreshEntry entry,
+        TimeSpan duration,
+        TimeSpan remaining,
+        long? observedAt
+    )
     {
         // Refresh validates its deadline revision under the key before
         // committing the result. During that interval keep edits on the key.
@@ -287,11 +290,14 @@ internal sealed partial class CacheEngine<TKey, TValue>
         )
             return false;
         long now = _timeProvider.GetTimestamp();
-        if (!IsVariableDeadlineCovered(entry, now, duration))
+        // The sampled remaining lifetime is exact only if the clock has not
+        // advanced during the callback. Shortening still checks wheel coverage.
+        if (
+            (now != observedAt || duration < remaining)
+            && !IsVariableDeadlineCovered(entry, now, duration)
+        )
             return false;
-        entry.VariableTimestamp = now;
-        entry.VariableDuration = duration;
-        entry.DeadlineVersion++;
+        entry.ChangeDeadline(now, duration);
         return true;
     }
 

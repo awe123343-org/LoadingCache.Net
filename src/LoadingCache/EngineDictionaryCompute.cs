@@ -185,29 +185,26 @@ internal sealed partial class CacheEngine<TKey, TValue>
             // An unconditional variable Put needs only a duration for its
             // callback. The commit checks membership and both revisions.
             // Weak, pending and expired values use the structural path.
-            if (HasKeyStripes && observed is TimedEntry timed)
-            {
-                lock (timed.Sync)
-                {
-                    if (
-                        timed.IsReady
-                        && !timed.Retired
-                        && !timed.PolicyDetached
-                        && timed.Epoch == epoch
-                    )
-                    {
-                        long now = _timeProvider.GetTimestamp();
-                        var left = GetRemainingDuration(timed, now, ExpirationKind.Variable);
-                        if (left > TimeSpan.Zero)
-                            return Snapshot(
-                                DictionaryTransformState.Present,
-                                timed,
-                                timed.ImmutableStrongValue,
-                                left
-                            );
-                    }
-                }
-            }
+            if (
+                HasKeyStripes
+                && !_hasAutomaticRefresh
+                && observed is VariableOrRefreshEntry current
+                && current.Epoch == epoch
+                && !current.PolicyDetached
+                && TryObserveVariable(current, out var value, out var captured)
+                && captured.Remaining > TimeSpan.Zero
+            )
+                return new(
+                    DictionaryTransformState.Present,
+                    current,
+                    epoch,
+                    captured.Publication,
+                    captured.Revision,
+                    hash,
+                    null,
+                    value,
+                    captured.Remaining
+                );
         }
         using (EnterKey(hash, 1))
         {

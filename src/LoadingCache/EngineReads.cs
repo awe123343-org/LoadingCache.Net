@@ -92,15 +92,37 @@ internal sealed partial class CacheEngine<TKey, TValue>
         }
         if (!_useFixedResidentReads)
         {
-            if (_expiry is not null && HasKeyStripes && !_hasAutomaticRefresh)
+            if (
+                _expiry is not null
+                && HasKeyStripes
+                && !_hasAutomaticRefresh
+                && TryObserveVariable((VariableOrRefreshEntry)entry, out value, out var observed)
+            )
             {
                 refreshEligible = false;
-                return TryReadVariable(
-                    (VariableOrRefreshEntry)entry,
-                    key,
-                    out value,
-                    out readyEntry
-                );
+                if (observed.Remaining > TimeSpan.Zero)
+                {
+                    readyEntry = entry;
+                    ApplyReadExpiryUpdate(
+                        entry,
+                        key,
+                        value,
+                        observed.Timestamp,
+                        observed.Revision,
+                        observed.Remaining,
+                        observed.At
+                    );
+                    RecordHit();
+                    _policy.OnAccess(entry);
+                    return true;
+                }
+                if (entry.RefreshFlight is null)
+                {
+                    value = default!;
+                    readyEntry = null;
+                    CleanUpStaleRead(entry, observed.Publication, valueCollected: false);
+                    return false;
+                }
             }
             return TryReadReadyLocked(
                 entry,
@@ -230,53 +252,48 @@ internal sealed partial class CacheEngine<TKey, TValue>
                 && Volatile.Read(ref entry.DeadlineVersion) > 0
             : revision > 0 && revision == Volatile.Read(ref entry.DeadlineVersion);
 
-    // Variable expiry has one clock. A live strong mapping supplies
-    // the value and remaining lifetime in the same critical section.
-    private bool TryReadVariable(
+    // Strong variable reads and unconditional writes both call user code with
+    // a remaining duration. Capture its timestamp, value and both revisions
+    // together. The writer releases each payload field after closing the
+    // revision. Acquiring a changed field therefore invalidates the final check.
+    private readonly record struct VariableSnapshot(
+        long Revision,
+        long Publication,
+        long Timestamp,
+        long At,
+        TimeSpan Remaining
+    );
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private bool TryObserveVariable(
         VariableOrRefreshEntry entry,
-        TKey key,
         out TValue value,
-        out Entry? readyEntry
+        out VariableSnapshot observed
     )
     {
-        TimeSpan remaining;
-        long timestamp,
-            revision;
-        lock (entry.Sync)
+        long revision = Volatile.Read(ref entry.DeadlineVersion);
+        if (Entry.SupportsAtomicStrongValue && revision > 0)
         {
+            long timestamp = entry.VariableTimestamp;
+            long duration = entry.VariableDuration.Ticks;
+            value = entry.ReadStrongValueAtomic();
+            long publication = Volatile.Read(ref entry.PublicationRevision);
             long now = _timeProvider.GetTimestamp();
-            timestamp = entry.VariableTimestamp;
-            revision = entry.DeadlineVersion;
-            remaining =
-                entry.Retired || revision <= 0
-                    ? TimeSpan.Zero
-                    : Remaining(timestamp, now, entry.VariableDuration.Ticks);
-            if (remaining <= TimeSpan.Zero)
+            if (revision == Volatile.Read(ref entry.DeadlineVersion))
             {
-                value = default!;
-                readyEntry = null;
-                if (
-                    entry.RefreshFlight is { } refreshing
-                    && IsCurrentRefreshFlightSnapshot(entry, refreshing)
-                )
-                    return false;
-                revision = entry.PublicationRevision;
-            }
-            else
-            {
-                value = entry.ImmutableStrongValue;
-                readyEntry = entry;
+                observed = new(
+                    revision,
+                    publication,
+                    timestamp,
+                    now,
+                    Remaining(timestamp, now, duration)
+                );
+                return true;
             }
         }
-        if (remaining <= TimeSpan.Zero)
-        {
-            CleanUpStaleRead(entry, revision, valueCollected: false);
-            return false;
-        }
-        ApplyReadExpiryUpdate(entry, key, value, timestamp, revision, remaining);
-        RecordHit();
-        _policy.OnAccess(entry);
-        return true;
+        value = default!;
+        observed = default;
+        return false;
     }
 
     private bool TryReadReadyLocked(
@@ -302,9 +319,13 @@ internal sealed partial class CacheEngine<TKey, TValue>
         bool coordinationTaken = false;
         try
         {
-            // Only the fixed-write snapshot fallback needs mapping/configuration
-            // coordination. Its ordinary fresh hit never enters either lock.
-            if (_useFixedResidentReads && !_hasAutomaticRefresh)
+            // A failed snapshot can mean an explicit Put swapped the mapping
+            // while the clock was sampled. Resolve it again under key ownership
+            // so retiring the old identity cannot introduce a spurious miss.
+            if (
+                !_hasAutomaticRefresh
+                && (_useFixedResidentReads || (_expiry is not null && HasKeyStripes))
+            )
             {
                 coordination = KeyOwner(entry.Hash);
                 Monitor.Enter(coordination, ref coordinationTaken);
@@ -445,7 +466,8 @@ internal sealed partial class CacheEngine<TKey, TValue>
         TValue value,
         long variableTimestamp,
         long variableRevision,
-        TimeSpan currentDuration
+        TimeSpan currentDuration,
+        long? observedAt = null
     )
     {
         if (_expiry is null)
@@ -471,7 +493,12 @@ internal sealed partial class CacheEngine<TKey, TValue>
                     || current.VariableTimestamp != variableTimestamp
                 )
                     return;
-                updated = TryChangeCoveredDeadlineLocked(current, nextDuration);
+                updated = TryChangeCoveredDeadlineLocked(
+                    current,
+                    nextDuration,
+                    currentDuration,
+                    observedAt
+                );
             }
             if (updated)
             {
@@ -527,9 +554,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
                                     );
                             // Use the completion timestamp so a slow callback
                             // cannot extend a value from an old read instant.
-                            timed.VariableTimestamp = commitTimestamp;
-                            timed.VariableDuration = nextDuration;
-                            timed.DeadlineVersion++;
+                            timed.ChangeDeadline(commitTimestamp, nextDuration);
                             if (nextDuration <= TimeSpan.Zero)
                             {
                                 RemoveExpiredEntryLocked(entry);

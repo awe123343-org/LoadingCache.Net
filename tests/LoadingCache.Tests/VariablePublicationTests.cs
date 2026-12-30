@@ -10,6 +10,82 @@ public sealed class VariablePublicationTests
     private static readonly TimeSpan Timeout = TimeSpan.FromSeconds(10);
 
     [Test]
+    [Arguments(false, false)]
+    [Arguments(true, false)]
+    [Arguments(false, true)]
+    [Arguments(true, true)]
+    public async Task OneClockSampleCannotMixRevisions(bool put, bool replace)
+    {
+        var clock = new PausingClock();
+        var expiry = new Expiry();
+        using var cache = CacheBuilder
+            .Create<int, int>(128)
+            .TimeProvider(clock)
+            .ExpireAfter(expiry)
+            .Build();
+        cache.Put(1, 1, Initial);
+        await using var gate = new BlockingTestHook(Timeout);
+        var operation = Task.Run(() =>
+        {
+            clock.PauseNextSample(gate.Invoke);
+            if (put)
+                cache.Put(1, 3);
+            else
+            {
+                cache.TryGet(1, out int value).Should().BeTrue();
+                value.Should().Be(replace ? 2 : 1);
+            }
+        });
+        try
+        {
+            await gate.Entered.WaitAsync(Timeout);
+            // Change the same entry after the first payload reads. Even the
+            // clock is unchanged, so only the revision can reveal this race.
+            await Task.Run(() =>
+                {
+                    if (replace)
+                        cache.Put(1, 2, Revised);
+                    else
+                        cache
+                            .Policy.VariableExpiration!.SetExpiresAfter(1, Revised)
+                            .Should()
+                            .BeTrue();
+                })
+                .WaitAsync(Timeout);
+        }
+        finally
+        {
+            gate.Release();
+            await operation.WaitAsync(Timeout);
+        }
+        gate.TimedOut.Should().BeFalse();
+        if (put)
+            expiry.Updates.Should().Equal(Revised);
+        else
+            expiry.Reads.Should().Equal((replace ? 2 : 1, Revised));
+        cache.Policy.VariableExpiration!.GetExpiresAfter(1).Should().Be(Revised);
+    }
+
+    private sealed class PausingClock : TimeProvider
+    {
+        private int _worker;
+        private Action? _pause;
+
+        internal void PauseNextSample(Action pause)
+        {
+            _pause = pause;
+            _worker = Environment.CurrentManagedThreadId;
+        }
+
+        public override long GetTimestamp()
+        {
+            if (_worker == Environment.CurrentManagedThreadId)
+                Interlocked.Exchange(ref _pause, null)?.Invoke();
+            return 0;
+        }
+    }
+
+    [Test]
     public void CreateThatOverlapsAnInsertRecomputesAsAnUpdate()
     {
         var expiry = new Expiry();
@@ -164,6 +240,7 @@ public sealed class VariablePublicationTests
     private sealed class Expiry : IExpiry<int, int>
     {
         internal List<TimeSpan> Updates { get; } = [];
+        internal List<(int, TimeSpan)> Reads { get; } = [];
         internal int Creates { get; private set; }
         internal Action? Creating { get; set; }
         internal Action? Updating { get; set; }
@@ -182,7 +259,10 @@ public sealed class VariablePublicationTests
             return currentDuration;
         }
 
-        public TimeSpan ExpireAfterRead(int key, int value, TimeSpan currentDuration) =>
-            currentDuration;
+        public TimeSpan ExpireAfterRead(int key, int value, TimeSpan currentDuration)
+        {
+            Reads.Add((value, currentDuration));
+            return currentDuration;
+        }
     }
 }

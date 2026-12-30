@@ -93,7 +93,7 @@ Weak-key entries store a weak handle and a stable identity hash in the same dire
 | Expiration timer arm/dispose                              | Fixed edits use a copy of the roots. The alarm lock never spans timer I/O. Variable expiry takes the timer gate then the policy gate.                       |
 | Timer running/re-arm                                      | Interlocked/Volatile ownership flags, one cache timer.                                                                                                      |
 | Runtime TTL, TTI and refresh durations                    | Compare/exchange publishes one immutable set of durations and derived read bounds. A setter needs no cache or key lock.                                     |
-| Variable read expiry                                      | Callback outside locks, then engine → entry validation of identity/revision.                                                                                |
+| Variable read expiry                                      | Callback outside locks. Recheck revision and coverage before committing.                                                                                    |
 | Owned values                                              | Engine → entry → ownership gate. Never ownership → engine while nested.                                                                                     |
 | Notifications                                             | Producers take only the inbox under cache coordination. Batch exchange, snapshots, rejection and shutdown take delivery → inbox. Handlers run outside both. |
 | Loader chain                                              | AsyncLocal for every loader, restored in finally.                                                                                                           |
@@ -145,9 +145,10 @@ changed bounds or limits. Duplicate requests share a successful arm
 and get one retry on failure. No timer call holds a key, the policy
 gate or the alarm lock. See [ADR 0023](adr/0023-fixed-expiration.md).
 
-Variable expiration keeps one identity timer node on each scheduled
-entry. Advance and due processing run under the policy gate. A detached
-node retires permanently and cannot clear a newer reference. Clear and
+A variable deadline owns an indexed wheel slot. Advance and due processing
+run under the policy gate. Moving the last scheduled item into a vacated
+slot updates its owner's index. A retired identity cannot cancel a later
+occupant. Clear and
 disposal tear down the directory, both fixed indexes, any wheel links
 and pending continuations. An expiration pass normally visits up to
 128 candidates. During a captured write batch, fixed expiry can visit
@@ -160,6 +161,17 @@ that visit alone when the new deadline is no earlier. An earlier visit
 always rechecks the current duration. An uncovered earlier deadline goes
 through the key owner and its reliable journal. The prompt variable
 scheduler remains coordinated.
+
+For strong, striped variable expiry without automatic refresh, readers and
+unconditional writes can sample an atomic value and its deadline before
+calling user code. A writer under the entry monitor closes the positive
+deadline revision, releases each changed field, then releases the new
+revision. A reader acquires the revision, value, publication, timestamp and
+duration, samples time and verifies the revision again. Seeing a new field
+also exposes the closed or newer revision. Conflicts resolve the current
+mapping under key ownership. A callback runs outside both locks. Its result
+must still match the observed revision and a live entry at commit, even
+when two edits share a clock tick. Rollback also advances the revision.
 
 One terminal record supports synchronous monitor waits and a lazy shared Task created with `RunContinuationsAsynchronously`. Public ValueTasks are per-call containers. The synchronous path never blocks on an arbitrary user task. No lock contains await, `.Wait()` or `.Result`.
 
@@ -181,7 +193,7 @@ Fixed expiry on strong unowned entries supports lock-free hits for write deadlin
 - Refresh-capable caches use `TimedEntry.PublishedWrite`. Initial atomic values use a null marker. Larger structs start with an immutable snapshot. Renewal, refresh and rollback first install an `Updating` snapshot with a full fence. Each completed update publishes a fresh snapshot, even on rollback. Readers compare the reference again and check retirement.
 - Manual fixed expiry uses `DeadlineVersion`. Zero denotes an unpublished or retired entry. The initial positive version follows the ready release. For atomic values a writer closes the version with `Interlocked.Exchange`, writes the value and both timestamps, then releases the next positive publication revision. A renewal at the revision limit replaces the entry. Large structs use physical replacement. Readers require the same positive version before and after reading the fields.
 
-The reader observes the publication, durations and timestamps, then samples time and validates the publication. A fast reader checks the duration reference again before a TTI touch or a confirmed miss. Exact lookups and dictionary snapshots acquire the reference on both sides of the clock sample and retry on a change. A fixed expiration claim closes the positive deadline version before rechecking the limits and any concurrent touch. It resamples time if the duration changed. An extension that wins this check restores the version. Once the claim commits, even snapshot readers must reject the mapping until it retires. A current refresh can instead detach without closing the publication. The precise time check is conservative. A 2^-20 guard band sends near-deadline reads to an exact expiration check. A validated expiration can establish a miss without an active refresh. Removal separately checks current membership, revision and expiration under the key owner. Task lookups and conflicting reads use the locked path. An access touch uses CAS from the observed timestamp and stops retrying when the publication changes. Variable, weak and owned modes retain their coordinated freshness paths.
+The reader observes the publication, durations and timestamps, then samples time and validates the publication. A fast reader checks the duration reference again before a TTI touch or a confirmed miss. Exact lookups and dictionary snapshots acquire the reference on both sides of the clock sample and retry on a change. A fixed expiration claim closes the positive deadline version before rechecking the limits and any concurrent touch. It resamples time if the duration changed. An extension that wins this check restores the version. Once the claim commits, even snapshot readers must reject the mapping until it retires. A current refresh can instead detach without closing the publication. The precise time check is conservative. A 2^-20 guard band sends near-deadline reads to an exact expiration check. A validated expiration can establish a miss without an active refresh. Removal separately checks current membership, revision and expiration under the key owner. Task lookups and conflicting reads use the locked path. An access touch uses CAS from the observed timestamp and stops retrying when the publication changes. Weak and owned modes retain their coordinated freshness paths.
 
 When automatic refresh is configured without TTI, the effective write bound is the earlier of the configured refresh and hard expiry thresholds. A runtime edit publishes this bound together with the exact durations. Crossing the bound, seeing an update in progress or observing a recorded refresh failure returns to the locked decision, including backoff accounting and exact hard expiration. Automatic refresh combined with TTI uses the coordinated path.
 
