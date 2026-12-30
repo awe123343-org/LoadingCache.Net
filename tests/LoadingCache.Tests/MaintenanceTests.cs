@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Runtime.CompilerServices;
 using FluentAssertions;
 using JetBrains.Annotations;
 using LoadingCache.Maintenance;
@@ -707,6 +708,45 @@ public sealed class MaintenanceTests
         scheduler.RunNext();
         passes.Should().Be(1);
         coordinator.GetStatistics().SynchronousCleanUps.Should().Be(1);
+    }
+
+    [Test]
+    [Arguments("pending")]
+    [Arguments("cleaned")]
+    [Arguments("disposed")]
+    public void AQueuedCallbackKeepsOnlyOutstandingMaintenanceAlive(string state)
+    {
+        var scheduler = new ManualMaintenanceScheduler();
+        int passes = 0;
+        var owner = QueueMaintenance(scheduler, state, () => passes++);
+        scheduler.Pending.Should().Be(1);
+        GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, blocking: true);
+        owner.IsAlive.Should().Be(state == "pending");
+        scheduler.RunNext();
+        passes.Should().Be(state == "disposed" ? 0 : 1);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static WeakReference QueueMaintenance(
+        ManualMaintenanceScheduler scheduler,
+        string state,
+        Action record
+    )
+    {
+        var coordinator = new MaintenanceCoordinator(
+            () =>
+            {
+                record();
+                return false;
+            },
+            scheduler
+        );
+        coordinator.Request().Should().Be(MaintenanceRequestResult.Accepted);
+        if (state == "cleaned")
+            coordinator.CleanUp().Performed.Should().BeTrue();
+        if (state == "disposed")
+            coordinator.Dispose();
+        return new WeakReference(coordinator);
     }
 
     [Test]
