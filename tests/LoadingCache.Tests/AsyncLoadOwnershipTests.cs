@@ -557,6 +557,80 @@ public sealed class AsyncLoadOwnershipTests
     }
 
     [Test]
+    [Arguments("success")]
+    [Arguments("canceled")]
+    [Arguments("failed")]
+    public async Task RemovingIndividualWaitersPreservesTheOtherResults(string outcome)
+    {
+        using var first = new CancellationTokenSource();
+        using var keep = new CancellationTokenSource();
+        using var remove = new CancellationTokenSource();
+        using var backend = new CancellationTokenSource();
+        var gate = new TaskCompletionSource<int>(
+            TaskCreationOptions.RunContinuationsAsynchronously
+        );
+        await using var cache = CacheBuilder
+            .Create<int, int>(1024)
+            .RecordStatistics()
+            .BuildAsyncLoading(
+                (_, _) =>
+                {
+                    // The first caller is canceled between installation and registration.
+                    first.Cancel();
+                    return gate.Task;
+                }
+            );
+
+        var installer = cache.GetAsync(1, first.Token).AsTask();
+        await AssertCanceled(installer, first.Token);
+        var waiters = new Task<int>[7];
+        for (int i = 0; i < waiters.Length; i++)
+            waiters[i] = cache.GetAsync(1, i % 2 == 0 ? remove.Token : keep.Token).AsTask();
+        cache.TryGetTask(1, out var shared).Should().BeTrue();
+        await remove.CancelAsync();
+        for (int i = 0; i < waiters.Length; i += 2)
+            await AssertCanceled(waiters[i], remove.Token);
+        shared!.IsCompleted.Should().BeFalse();
+        cache.ReservedLoadCount.Should().Be(1);
+
+        if (outcome == "success")
+            gate.SetResult(41);
+        else if (outcome == "failed")
+            gate.SetException(new TestException());
+        else
+        {
+            await backend.CancelAsync();
+            gate.SetCanceled(backend.Token);
+        }
+
+        foreach (var task in waiters.Where((_, i) => i % 2 != 0).Prepend(shared!))
+        {
+            if (outcome == "success")
+                (await task.WaitAsync(Timeout)).Should().Be(41);
+            else if (outcome == "failed")
+                await FluentActions
+                    .Awaiting(() => task.WaitAsync(Timeout))
+                    .Should()
+                    .ThrowAsync<TestException>();
+            else
+                await AssertCanceled(task, backend.Token);
+        }
+        await keep.CancelAsync();
+        cache.Statistics.LoadsStarted.Should().Be(1);
+        cache.Statistics.CoalescedWaiters.Should().Be(7);
+        cache.ReservedLoadCount.Should().Be(0);
+    }
+
+    private static async Task AssertCanceled(Task<int> task, CancellationToken token)
+    {
+        var canceled = await FluentActions
+            .Awaiting(() => task.WaitAsync(Timeout, CancellationToken.None))
+            .Should()
+            .ThrowAsync<OperationCanceledException>();
+        canceled.Which.CancellationToken.Should().Be(token);
+    }
+
+    [Test]
     [Arguments(true)]
     [Arguments(false)]
     public async Task FailedStartClockReleasesReservationWithoutRecordingALoad(bool asynchronous)

@@ -8,6 +8,29 @@ namespace LoadingCache.Tests;
 public sealed class EngineRetentionTests
 {
     [Test]
+    public void LongLivedCallerTokenDoesNotRetainACompletedLoad()
+    {
+        using var caller = new CancellationTokenSource();
+        var released = FinishWithLiveToken(caller.Token);
+        CollectTargets([released]);
+        released.IsAlive.Should().BeFalse();
+        GC.KeepAlive(caller);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static WeakReference FinishWithLiveToken(CancellationToken token)
+    {
+        var flight = new LoadCompletion<Payload>();
+        var first = flight.WaitAsync(token);
+        var second = flight.WaitAsync(token);
+        var value = new Payload();
+        flight.SetResult(value);
+        first.IsCompletedSuccessfully.Should().BeTrue();
+        second.IsCompletedSuccessfully.Should().BeTrue();
+        return new WeakReference(value);
+    }
+
+    [Test]
     [Arguments("load")]
     [Arguments("refresh")]
     [Arguments("bulk")]

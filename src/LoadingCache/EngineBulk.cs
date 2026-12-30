@@ -1018,6 +1018,8 @@ internal sealed partial class CacheEngine<TKey, TValue>
             return flight.ExistingTask is { } shared
                 ? new ValueTask<TValue>(shared)
                 : new ValueTask<TValue>(value);
+        if (flight is not BulkAsyncFlight)
+            return new ValueTask<TValue>(flight.WaitAsync(cancellationToken));
         Task<TValue> task = GetBulkTask(flight, key);
         return cancellationToken.CanBeCanceled
             ? new ValueTask<TValue>(task.WaitAsync(cancellationToken))

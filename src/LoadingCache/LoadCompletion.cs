@@ -10,6 +10,7 @@ internal class LoadCompletion<TValue>
     // waiter or task view needs a Task. Creating that mirror and replaying
     // an earlier result use the same private monitor as completion.
     private TaskCompletionSource<TValue>? _mirror;
+    private Waiter? _first;
     private TValue _value = default!;
     private Exception? _error;
     private bool _canceled;
@@ -39,6 +40,56 @@ internal class LoadCompletion<TValue>
                 }
                 return _mirror.Task;
             }
+        }
+    }
+
+    // A caller with cancellation owns a separate result. Complete it
+    // directly so a shared promise does not queue a work item per waiter
+    // before that waiter's own asynchronous continuation can run.
+    private sealed class Waiter(LoadCompletion<TValue> owner)
+        : TaskCompletionSource<TValue>(TaskCreationOptions.RunContinuationsAsynchronously)
+    {
+        internal Waiter? Previous;
+        internal Waiter? Next;
+        internal CancellationTokenRegistration Registration;
+
+        internal void Cancel(CancellationToken token)
+        {
+            lock (owner)
+            {
+                if (owner._completed)
+                    return;
+                if (Previous is null)
+                    owner._first = Next;
+                else
+                    Previous.Next = Next;
+                if (Next is not null)
+                    Next.Previous = Previous;
+            }
+            SetCanceled(token);
+        }
+    }
+
+    internal Task<TValue> WaitAsync(CancellationToken token)
+    {
+        if (!token.CanBeCanceled)
+            return SharedTask;
+        lock (this)
+        {
+            if (_completed)
+                return SharedTask;
+
+            var waiter = new Waiter(this) { Next = _first };
+            if (_first is not null)
+                _first.Previous = waiter;
+            _first = waiter;
+            // Registration can immediately reenter Cancel. Link first,
+            // so the same unlink works when cancellation has already won.
+            waiter.Registration = token.UnsafeRegister(
+                static (state, canceled) => ((Waiter)state!).Cancel(canceled),
+                waiter
+            );
+            return waiter.Task;
         }
     }
 
@@ -81,6 +132,7 @@ internal class LoadCompletion<TValue>
 
     private void Complete(TValue value, Exception? error, bool canceled)
     {
+        Waiter? waiter;
         lock (this)
         {
             if (_completed)
@@ -90,9 +142,20 @@ internal class LoadCompletion<TValue>
             _canceled = canceled;
             if (_mirror is not null)
                 Signal(_mirror);
+            waiter = _first;
+            _first = null;
             Volatile.Write(ref _completed, true);
             if (_hasWaiters)
                 Monitor.PulseAll(this);
+        }
+
+        // Cancellation now observes the completed owner and cannot
+        // modify this list. Never wait for a running token callback.
+        while (waiter is not null)
+        {
+            waiter.Registration.Unregister();
+            Signal(waiter);
+            waiter = waiter.Next;
         }
     }
 

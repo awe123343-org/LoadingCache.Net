@@ -725,8 +725,6 @@ internal sealed partial class CacheEngine<TKey, TValue>
         CancellationToken cancellationToken
     )
     {
-        return cancellationToken.CanBeCanceled
-            ? flight.SharedTask.WaitAsync(cancellationToken)
-            : flight.SharedTask;
+        return flight.WaitAsync(cancellationToken);
     }
 }
