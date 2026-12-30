@@ -361,6 +361,11 @@ internal sealed partial class CacheEngine<TKey, TValue> : IDisposable
             _stripes[i] = new KeyStripe(cursor, cursors, i);
         }
         _entries = new EntryStore(_weakKeys, Comparer, _stripes, _spareCapacity != 0);
+        if (_recordStatistics || options.EnableMetrics)
+        {
+            _counters = new StripedCacheCounters();
+        }
+
         _policy = new WindowTinyLfuEnginePolicy(
             options.MaximumWeight ?? options.MaximumSize!.Value,
             options.MaximumResidentCount ?? options.MaximumSize,
@@ -375,7 +380,7 @@ internal sealed partial class CacheEngine<TKey, TValue> : IDisposable
             coordinationGate: _gate,
             enableColdStart: enableColdStart,
             unitWeight: options.MaximumWeight is null && _weigher is null,
-            recordReadStatistics: options.RecordStatistics || options.EnableMetrics,
+            counters: _counters,
             deferWriteMaintenance: _deferWriteMaintenance,
             readPacingClock: options.TestHooks?.ReadPacingClock
                 ?? (

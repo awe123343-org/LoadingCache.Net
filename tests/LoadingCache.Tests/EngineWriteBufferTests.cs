@@ -153,6 +153,7 @@ public sealed class EngineWriteBufferTests
             beforeMaintenanceSignalClear: null,
             readStripeCount: 1,
             readStripeCapacity: 512,
+            counters: new(),
             deferWriteMaintenance: true,
             unitWeight: true
         );
@@ -227,6 +228,7 @@ public sealed class EngineWriteBufferTests
             beforeMaintenanceSignalClear: null,
             readStripeCount: 1,
             readStripeCapacity: 512,
+            counters: new(),
             writeBufferCapacity: 2,
             unitWeight: true
         );
@@ -268,6 +270,7 @@ public sealed class EngineWriteBufferTests
             beforeMaintenanceSignalClear: null,
             readStripeCount: 1,
             readStripeCapacity: 4,
+            counters: new(),
             writeBufferCapacity: 1
         );
         policy.OnPublish(new PolicyEntry(1), 1);

@@ -291,6 +291,7 @@ public sealed class EngineMaintenanceTests
             beforeMaintenanceSignalClear: null,
             readStripeCount: 1,
             readStripeCapacity: 256,
+            counters: new(),
             coordinationGate: gate,
             readPacingClock: clock
         );

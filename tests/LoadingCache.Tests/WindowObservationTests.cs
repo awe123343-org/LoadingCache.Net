@@ -106,6 +106,7 @@ public sealed class WindowObservationTests
             null,
             1,
             64,
+            counters: new(),
             coordinationGate: gate,
             enableColdStart: true,
             deferWriteMaintenance: true,

@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using System.Runtime.ExceptionServices;
 using System.Security.Cryptography;
+using LoadingCache.Diagnostics;
 using LoadingCache.Maintenance;
 using LoadingCache.Policy;
 
@@ -93,7 +94,7 @@ internal sealed class WindowTinyLfuEnginePolicy : IDisposable
         int writeBufferCapacity = 256,
         object? coordinationGate = null,
         bool enableColdStart = false,
-        bool recordReadStatistics = true,
+        StripedCacheCounters? counters = null,
         bool deferWriteMaintenance = false,
         TimeProvider? readPacingClock = null,
         bool unitWeight = false,
@@ -116,7 +117,7 @@ internal sealed class WindowTinyLfuEnginePolicy : IDisposable
         _pendingAccesses = new StripedReadBuffer<PolicyEntry>(
             readStripeCount,
             readStripeCapacity,
-            recordReadStatistics
+            counters
         );
         _pendingWrites = new BoundedWriteBuffer<PolicyWriteEvent>(writeBufferCapacity, _policyGate);
         _writeMaintenanceThreshold = deferWriteMaintenance

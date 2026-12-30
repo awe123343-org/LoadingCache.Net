@@ -291,6 +291,7 @@ public sealed class ProtectedReadWindowTests
             1,
             64,
             coordinationGate: gate,
+            counters: new(),
             enableColdStart: true,
             deferWriteMaintenance: true,
             unitWeight: true

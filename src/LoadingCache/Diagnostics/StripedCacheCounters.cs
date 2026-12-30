@@ -1,3 +1,5 @@
+using System.Runtime.CompilerServices;
+
 namespace LoadingCache.Diagnostics;
 
 /// <summary>
@@ -7,6 +9,8 @@ internal enum CacheCounterKind : byte
 {
     Hits,
     Misses,
+    DroppedFull,
+    DroppedFailed,
     LoadsStarted,
     LoadSuccesses,
     LoadFailures,
@@ -97,21 +101,28 @@ internal sealed class StripedCacheCounters
     {
         long[] values = new long[(int)CacheCounterKind.Count];
         for (int counter = 0; counter < (int)CacheCounterKind.Count; counter++)
-        {
-            long total = 0;
-            for (int index = StripePadding + counter; index < _values.Length; index += StripeStride)
-            {
-                total = SaturatingAdd(total, SaturatingCounter.Read(ref _values[index]));
-                if (total == long.MaxValue)
-                {
-                    break;
-                }
-            }
-
-            values[counter] = total;
-        }
-
+            values[counter] = Read((CacheCounterKind)counter);
         return new CacheCounterSnapshot(values);
+    }
+
+    internal long Read(CacheCounterKind counter)
+    {
+        ValidateCounter(counter);
+        long total = 0;
+        for (
+            int index = StripePadding + (int)counter;
+            index < _values.Length;
+            index += StripeStride
+        )
+            total = SaturatingAdd(total, SaturatingCounter.Read(ref _values[index]));
+        return total;
+    }
+
+    internal void ResetForTesting(CacheCounterKind counter)
+    {
+        ValidateCounter(counter);
+        for (int i = StripePadding + (int)counter; i < _values.Length; i += StripeStride)
+            Volatile.Write(ref _values[i], 0);
     }
 
     /// <summary>
@@ -162,14 +173,18 @@ internal sealed class StripedCacheCounters
         return SelectStripe(managedThreadId, _stripeMask);
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private void AddToStripe(int stripe, CacheCounterKind counter, long delta)
     {
         ref long value = ref _values[stripe * StripeStride + StripePadding + (int)counter];
         if (delta == 1)
-        {
             SaturatingCounter.Increment(ref value);
-            return;
-        }
+        else
+            AddMany(ref value, delta);
+    }
+
+    private static void AddMany(ref long value, long delta)
+    {
         while (true)
         {
             long current = Volatile.Read(ref value);

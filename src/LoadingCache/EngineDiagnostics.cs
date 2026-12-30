@@ -10,7 +10,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
     where TKey : notnull
     where TValue : notnull
 {
-    private StripedCacheCounters? _counters;
+    private readonly StripedCacheCounters? _counters;
     private EngineMetrics? _metrics;
     private BoundedNotificationDispatcher<RemovalNotification<TKey, TValue>>? _listenerDispatcher;
     private Action<RemovalNotification<TKey, TValue>>? _evictionListener;
@@ -25,11 +25,6 @@ internal sealed partial class CacheEngine<TKey, TValue>
 
     private void InitializeDiagnostics(CacheEngineOptions<TKey, TValue> options)
     {
-        if (_recordStatistics || options.EnableMetrics)
-        {
-            _counters = new StripedCacheCounters();
-        }
-
         _evictionListener = options.EvictionListener;
         if (options.RemovalListener is not null || _evictionListener is not null)
         {

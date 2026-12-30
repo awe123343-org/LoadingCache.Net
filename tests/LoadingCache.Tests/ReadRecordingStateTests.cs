@@ -109,6 +109,7 @@ public sealed class ReadRecordingStateTests
             beforeMaintenanceSignalClear: null,
             readStripeCount: 1,
             readStripeCapacity: 8,
+            counters: new(),
             enableColdStart: true
         );
 
