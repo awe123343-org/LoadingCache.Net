@@ -42,7 +42,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
         {
             int result = 0;
             foreach (var stripe in _stripes)
-                result += stripe.Active.Count + stripe.Reserved;
+                result += (stripe.Active?.Count ?? 0) + stripe.Reserved;
             return result;
         }
     }
@@ -52,7 +52,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
 
     private void RegisterFlightLocked(Flight flight, uint hash, object? mappings)
     {
-        var active = ForHash(hash).Active;
+        var active = ForHash(hash).Active ??= [];
         flight.RegistryHash = hash;
         flight.RegistryIndex = active.Count;
         active.Add((flight, mappings));
@@ -65,7 +65,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
         System.Diagnostics.Debug.Assert(Monitor.IsEntered(KeyOwner(flight.RegistryHash)));
         if (flight.IsRetired)
             return null;
-        var registration = ForHash(flight.RegistryHash).Active[flight.RegistryIndex];
+        var registration = ForHash(flight.RegistryHash).Active![flight.RegistryIndex];
         System.Diagnostics.Debug.Assert(ReferenceEquals(registration.Flight, flight));
         return registration.Mappings;
     }
@@ -83,7 +83,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
 
     private void ReleaseMappingLocked(Flight flight)
     {
-        ForHash(flight.RegistryHash).Active[flight.RegistryIndex] = (flight, null);
+        ForHash(flight.RegistryHash).Active![flight.RegistryIndex] = (flight, null);
     }
 
     private void InvokeInstallationHook(Flight flight, Action afterInstall)
@@ -717,7 +717,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
 
         RetireBulkFlightLocked(flight);
         int slot = flight.RegistryIndex;
-        var active = ForHash(flight.RegistryHash).Active;
+        var active = ForHash(flight.RegistryHash).Active!;
         int last = active.Count - 1;
         if (slot != last)
         {

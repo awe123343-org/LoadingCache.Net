@@ -354,8 +354,12 @@ internal sealed partial class CacheEngine<TKey, TValue> : IDisposable
             _spareCapacity = Math.Min(_stripeCapacity, _testHooks?.SpareCapacity ?? budget);
         }
         int cursor = options.TestHooks?.InitialWriteCursor ?? 0;
+        var cursors = new PolicyCursors[stripes];
         for (int i = 0; i < stripes; i++)
-            _stripes[i] = new KeyStripe(cursor);
+        {
+            cursors[i] = new PolicyCursors(cursor);
+            _stripes[i] = new KeyStripe(cursor, cursors, i);
+        }
         _entries = new EntryStore(_weakKeys, Comparer, _stripes, _spareCapacity != 0);
         _policy = new WindowTinyLfuEnginePolicy(
             options.MaximumWeight ?? options.MaximumSize!.Value,
@@ -549,7 +553,8 @@ internal sealed partial class CacheEngine<TKey, TValue> : IDisposable
             flights =
             [
                 .. _stripes
-                    .SelectMany(static stripe => stripe.Active)
+                    .Where(static stripe => stripe.Active is not null)
+                    .SelectMany(static stripe => stripe.Active!)
                     .Select(static item => item.Flight),
             ];
             timeoutTimers = DetachFlightTimeoutTimersLocked(flights);
@@ -686,6 +691,8 @@ internal sealed partial class CacheEngine<TKey, TValue> : IDisposable
                         "Spare count differs from the stripe list."
                     );
 
+                if (stripe.Active is null)
+                    continue;
                 int index = 0;
                 foreach (var (flight, _) in stripe.Active)
                 {

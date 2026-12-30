@@ -1,6 +1,5 @@
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
-using System.Runtime.InteropServices;
 
 namespace LoadingCache;
 
@@ -53,14 +52,23 @@ internal sealed partial class CacheEngine<TKey, TValue>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private KeyStripe ForHash(uint hash) => _stripes[StripeIndex(hash, _stripes.Length)];
 
+    // A single policy owner advances all consumer cursors. Pack them
+    // together and away from the producer tails on the key stripes.
+    private struct PolicyCursors(int cursor)
+    {
+        internal long Applied;
+        internal int Head = cursor;
+        internal int Cut = cursor;
+    }
+
     // This state outlives the table. Clearing membership must not release
     // outstanding work or lose the installer of a detached load.
-    private sealed class KeyStripe(int cursor)
+    private sealed class KeyStripe(int cursor, PolicyCursors[] cursors, int index)
     {
         // Keep directory links here, on the engine side of the weak observer.
         // A suspended backend owns its flight, but must not root a hash bucket
         // or the resident policy queues via a pending entry or a refresh.
-        internal readonly List<(Flight Flight, object? Mappings)> Active = [];
+        internal List<(Flight Flight, object? Mappings)>? Active;
         internal PendingObserver? SpareObserver;
         internal int Reserved;
         internal int Executing;
@@ -86,12 +94,9 @@ internal sealed partial class CacheEngine<TKey, TValue>
         internal long Full;
         internal long Discarded;
 
-        // Written by the policy owner while the key owner works on the
-        // fields above, so keep the two sides on different cache lines.
-        private PolicyCursors _policy = new() { Head = cursor, Cut = cursor };
-        internal ref int Head => ref _policy.Head;
-        internal ref int Cut => ref _policy.Cut;
-        internal ref long Applied => ref _policy.Applied;
+        internal ref int Head => ref cursors[index].Head;
+        internal ref int Cut => ref cursors[index].Cut;
+        internal ref long Applied => ref cursors[index].Applied;
 
         // The policy owner links the victims of one batch through their
         // retired policy nodes, then takes this key lock once for them all.
@@ -398,19 +403,4 @@ internal sealed partial class CacheEngine<TKey, TValue>
             stripe.Release(applied);
         }
     }
-}
-
-// A generic type cannot declare an explicit layout. The tail also keeps
-// one stripe apart from the next on the heap.
-[StructLayout(LayoutKind.Explicit, Size = 256)]
-internal struct PolicyCursors
-{
-    [FieldOffset(128)]
-    internal long Applied;
-
-    [FieldOffset(136)]
-    internal int Head;
-
-    [FieldOffset(140)]
-    internal int Cut;
 }

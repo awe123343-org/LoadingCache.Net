@@ -224,8 +224,8 @@ internal sealed partial class CacheEngine<TKey, TValue>
         {
             // Clear releases the high-water capacity of a previous burst.
             // An active flight still owns its slot and reservation.
-            if (stripe.Active.Count == 0)
-                stripe.Active.Capacity = 0;
+            if (stripe.Active is { Count: 0 })
+                stripe.Active = null;
             if (HasKeyStripes)
                 stripe.Clear();
         }

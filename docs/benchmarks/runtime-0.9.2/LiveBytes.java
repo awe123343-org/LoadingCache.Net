@@ -61,6 +61,26 @@ public final class LiveBytes {
     }
     static Bytes fill(Key[] keys, CompletableFuture<Key>[] waits, CompletableFuture<Key>[] gates, String mode) {
         int n = keys.length;
+        if (mode.equals("instances") || mode.equals("stats-instances")) {
+            Cache<?, ?>[] caches = new Cache<?, ?>[256];
+            long baseline = live();
+            long initial = allocated();
+            for (int i = 0; i < caches.length; i++) {
+                var settings = Caffeine.newBuilder().maximumSize(n);
+                if (mode.equals("stats-instances")) settings.recordStats();
+                caches[i] = settings.build();
+            }
+            long allocation = (allocated() - initial) / caches.length;
+            long kept = (live() - baseline) / caches.length;
+            for (var instance : caches) {
+                instance.invalidateAll();
+                instance.cleanUp();
+            }
+            ForkJoinPool.commonPool().awaitQuiescence(1, TimeUnit.MINUTES);
+            long afterClear = (live() - baseline) / caches.length;
+            Reference.reachabilityFence(caches);
+            return new Bytes(allocation, kept, afterClear, 0, kept);
+        }
         boolean sync = mode.startsWith("sync-");
         String kind = sync ? mode.substring(5) : mode;
         CompletableFuture<Key>[] requests = array(kind.equals("wait8") ? n * 7 : 0);

@@ -21,6 +21,8 @@ foreach (string kind in args.Skip(2))
         kind
         is not (
             "empty"
+            or "instances"
+            or "stats-instances"
             or "plain"
             or "weight"
             or "weight-ttl"
@@ -90,6 +92,31 @@ static (long Allocated, long Live, long Cleared, long Disposed, long LoadAlloc, 
 )
 {
     int n = keys.Length;
+    if (kind is "instances" or "stats-instances")
+    {
+        // Amortise noise in the post-GC snapshot over independent caches.
+        const int copies = 256;
+        var caches = new ICache<Key, Key>[copies];
+        long before = Live();
+        long initial = GC.GetTotalAllocatedBytes(true);
+        for (int i = 0; i < copies; i++)
+        {
+            var settings = CacheBuilder.Create<Key, Key>(n);
+            if (kind == "stats-instances")
+                settings.RecordStatistics();
+            caches[i] = settings.Build();
+        }
+        long allocation = (GC.GetTotalAllocatedBytes(true) - initial) / copies;
+        long kept = (Live() - before) / copies;
+        foreach (var instance in caches)
+            instance.Clear();
+        long afterClear = (Live() - before) / copies;
+        foreach (var instance in caches)
+            instance.Dispose();
+        long afterDispose = (Live() - before) / copies;
+        GC.KeepAlive(caches);
+        return (allocation, kept, afterClear, afterDispose, 0, kept);
+    }
     var requests = kind == "wait8" ? new Task<Key>[n * 7] : [];
     long live = Live();
     long bytes = GC.GetTotalAllocatedBytes(true);
