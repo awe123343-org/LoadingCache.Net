@@ -345,18 +345,19 @@ under key ownership. A continuation starting another load can use
 that capacity. Final disposal of the shutdown source runs outside locks.
 
 The flight monitor protects the result, synchronous waiters and an
-initial list of cancellable waits. A fourth distinct registration opens
-up to 16 groups for later joins. Each group has its own monitor and
-list. A thread picks a group only when joining. The callback always
-uses the monitor where it registered. Group creation takes the flight
-monitor and stops at commit.
+initial list of cancellable waits. When a join cannot take that monitor
+immediately, it can open up to 16 groups for subsequent joins. Several
+threads can share one cancellation source, and one thread can use many
+sources. Each group has its own monitor and list. A thread picks a group
+only when joining. The callback always uses the monitor where it
+registered. Group creation takes the flight monitor and stops at commit.
 
 Under its monitor a caller can cancel a linked wait only if it observes
 the flight still open. Equal tokens can share a task within a list if
 the outstanding registration can be unregistered. A reset source can
-otherwise reuse a token across request lifetimes. Search at most three
-initial registrations or 16 per group, then check only the head of a
-saturated list. An inline cancellation can unlink anywhere in the list.
+otherwise reuse a token across request lifetimes. Search at most 16
+registrations per list. After an unsuccessful search of 16 registrations,
+check only the head of that list. Inline cancellation can unlink any waiter.
 The registering thread signals it after leaving the monitor.
 
 Committing publishes one result or error and wakes synchronous waiters

@@ -240,3 +240,66 @@ A second comparison checked once before waiting and once after an
 8,050 and elapsed cost rose from 212 to 248 ns/load. Size-only loads
 went from 196 to 246 ns/load. Keep normal monitor acquisition and
 track the rare long waits separately from the common case.
+
+### Memory pressure during single-writer turnover
+
+The earlier ten-writer experiment ruled out unconditional reuse. A
+second experiment allowed a stripe to keep up to eight spares after
+one eviction interval with no observed window hits. Switching to a
+journal discarded the spares and stopped recycling on that stripe.
+
+Use the [writer diagnostic](../weighted-0.9/WriterControl.cs) with one
+worker, 65,536 residents and statistics enabled. Run 42 rounds of
+524,288 fresh keys in one cache. For puts, replace each load with
+`cache.Put(key, key)` and require zero new misses, starts and successes.
+Keep the same eviction, occupancy and backlog checks. Account for key
+creation and final cleanup in elapsed time, CPU and allocation. Time
+each call from just after key creation for percentiles.
+
+Set `DOTNET_GCHeapHardLimit=10000000` for these .NET 10 Server GC
+processes. The setting is hexadecimal. Verify 256 MiB via
+`GC.GetGCMemoryInfo().TotalAvailableMemoryBytes`. Drop the first 14
+rounds. Within a process, average per-operation costs, take the median
+of round percentiles and sum collections. Report the median of three
+processes per arm, permanent identities first in each cell.
+
+| Workload          | Elapsed ns |    CPU ns |      B/op | GC pause ns/op |   p99.99 µs |  Gen 2 |
+| ----------------- | ---------: | --------: | --------: | -------------: | ----------: | -----: |
+| Size put          |  223 → 218 | 274 → 235 |  128 → 25 |     10.7 → 2.4 | 1.65 → 1.00 |  4 → 0 |
+| Weight + TTL put  |  287 → 258 | 355 → 274 |  168 → 25 |     12.4 → 2.1 | 2.05 → 1.20 |  9 → 0 |
+| Size load         |  342 → 335 | 431 → 405 | 216 → 113 |     17.6 → 9.7 | 4.20 → 2.45 | 12 → 2 |
+| Weight + TTL load |  411 → 411 | 520 → 535 | 256 → 113 |    18.4 → 15.3 | 6.00 → 4.95 | 13 → 8 |
+
+Allocation includes 24 bytes per new key. Loads also establish the
+logical recursion scope. The change helped puts most under pressure.
+In a separate pair of builds with no heap limit, the size put moved
+from 216 to 224 ns and p99.99 from 1.45 to 2.00 µs. Weight + TTL put
+moved from 274 to 268 ns and p99.99 from 2.60 to 2.25 µs. Lower
+allocation does not guarantee a throughput or latency win.
+
+### When to split cancellable waits
+
+One cancellation source can serve several producers. In an early
+implementation the fourth distinct source opened up to 16 registration
+groups per flight. A second implementation opened the groups on
+contention for the initial flight monitor. Neither moves a registered
+callback or cancels the backend.
+
+Run [HerdBurst](HerdBurst.cs) with ten workers sharing one source,
+16,384 joins per worker, one pending key without expiry or 64 with TTL.
+Keep the last six rounds of ten. Use the median of six process medians
+per build. Compare source-count activation with contention activation.
+
+| Runtime | Keys |     ns/join | CPU ns/join |     p99.9 µs |   p99.99 ms |
+| ------- | ---: | ----------: | ----------: | -----------: | ----------: |
+| .NET 10 |    1 |   193 → 177 |   635 → 420 |    188 → 5.9 | 2.10 → 3.75 |
+| .NET 10 |   64 | 1,582 → 306 | 1,551 → 755 | 2,529 → 10.4 | 5.75 → 5.01 |
+| .NET 8  |    1 |   199 → 177 |   657 → 403 |     56 → 5.7 | 2.31 → 3.74 |
+| .NET 8  |   64 | 1,526 → 234 | 1,217 → 344 | 2,556 → 18.7 | 6.00 → 3.71 |
+
+With 64 keys, the two runs of an identical ungrouped .NET 10 build
+took 1,612 and 1,624 ns/join. At one key its p99.9 varied from 9.6
+to 329 µs. The large gain at 64 keys reproduced on both runtimes.
+The single-key p99.9 is noisy and p99.99 increased on both runtimes.
+The many-key case allocated 1.18 B/join instead of 0.09. Every
+cancellation source still owns its own registration list.

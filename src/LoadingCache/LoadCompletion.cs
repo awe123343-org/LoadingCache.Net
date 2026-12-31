@@ -17,9 +17,11 @@ internal class LoadCompletion<TValue>
     private bool _hasWaiters;
     private bool _committed;
 
-    // Small flights use this monitor and the inline list. Split later
-    // registrations across a bounded set of monitors only after seeing
-    // several independent tokens. Existing callbacks never change locks.
+    private bool _manyTokens;
+
+    // Separate later joins only when the initial list actually contends.
+    // One token can serve many producers, or one producer many tokens.
+    // A registered callback always keeps its original list and monitor.
     private const int GroupCount = 16;
     private Group?[]? _groups;
 
@@ -100,18 +102,38 @@ internal class LoadCompletion<TValue>
     {
         if (!token.CanBeCanceled)
             return SharedTask;
+        if (Volatile.Read(ref _groups) is not null || !Monitor.TryEnter(this))
+            return WaitContendedAsync(token);
+        return RegisterAndExit(null, token);
+    }
+
+    internal Task<TValue> WaitContendedAsync(CancellationToken token)
+    {
+        int index = Environment.CurrentManagedThreadId & (GroupCount - 1);
         var groups = Volatile.Read(ref _groups);
-        var group = groups is null ? null : GetGroup(groups);
+        var group = groups is null ? null : Volatile.Read(ref groups[index]);
+        group ??= GetOrCreateGroup(index);
+        if (group is null)
+            return SharedTask;
+        Monitor.Enter(group);
+        return RegisterAndExit(group, token);
+    }
+
+    private Task<TValue> RegisterAndExit(Group? group, CancellationToken token)
+    {
         object gate = (object?)group ?? this;
         Waiter waiter;
-        lock (gate)
+        try
         {
             if (Volatile.Read(ref _committed))
                 return SharedTask;
             ref var head = ref Head(group);
             var candidate = head;
             if (candidate is not null && candidate.Token != token)
-                candidate = FindOther(candidate.Next, group, token);
+            {
+                ref bool many = ref (group is null ? ref _manyTokens : ref group.ManyTokens);
+                candidate = many ? null : FindOther(candidate.Next, ref many, token);
+            }
 
             // A reset can leave the same token with a new lifetime.
             if (candidate is not null && candidate.Registration.Unregister())
@@ -134,50 +156,44 @@ internal class LoadCompletion<TValue>
             if (waiter.Previous is not null || ReferenceEquals(head, waiter))
                 return waiter.Task;
         }
+        finally
+        {
+            Monitor.Exit(gate);
+        }
         waiter.SetCanceled(token);
         return waiter.Task;
     }
 
-    private Group? GetGroup(Group?[] groups)
+    private Group? GetOrCreateGroup(int index)
     {
-        int index = Environment.CurrentManagedThreadId & (GroupCount - 1);
-        if (Volatile.Read(ref groups[index]) is { } group)
-            return group;
         // Only install groups before commit. All previously attached
         // callbacks keep their original monitor, even across expansion.
         lock (this)
         {
             if (_committed)
                 return null;
-            var current = groups[index];
+            if (_groups is null)
+                Volatile.Write(ref _groups, new Group?[GroupCount]);
+            var current = _groups[index];
             if (current is null)
-                Volatile.Write(ref groups[index], current = new Group(this));
+                Volatile.Write(ref _groups[index], current = new Group(this));
             return current;
         }
     }
 
-    // Interleaved readers can share a cancellation source even if
-    // another request joined more recently. Bound the search even if
-    // every caller has its own token. After a list reaches its limit,
-    // only check the head on subsequent joins to that list.
-    private Waiter? FindOther(Waiter? current, Group? group, CancellationToken token)
+    // A reset or an unrelated join can leave a matching token deeper
+    // in the list. Bound the search when every caller has its own token.
+    private static Waiter? FindOther(Waiter? current, ref bool many, CancellationToken token)
     {
-        if (group is null ? _groups is not null : group.ManyTokens)
-            return null;
-        // Keep up to three independent registrations inline. Starting
-        // with the fourth source, spread later joins over the groups.
-        int maxSources = group is null ? 3 : 16;
-        int remaining = maxSources - 1; // The head has already been checked.
+        const int MaxSources = 16;
+        int remaining = MaxSources - 1; // The head has already been checked.
         while (current is not null)
         {
             if (current.Token == token)
                 return current;
             if (--remaining == 0)
             {
-                if (group is null)
-                    Volatile.Write(ref _groups, new Group?[GroupCount]);
-                else
-                    group.ManyTokens = true;
+                many = true;
                 break;
             }
             current = current.Next;

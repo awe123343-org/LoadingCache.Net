@@ -66,16 +66,9 @@ public sealed class AsyncLoadOwnershipTests
         using var caller = new CancellationTokenSource();
         using var blocker = new CancellationTokenSource();
         var flight = new LoadCompletion<int>();
-        if (crowded)
-        {
-            // Keep the original registrations pending until delivery.
-            for (int i = 0; i < 16; i++)
-            {
-                using var other = new CancellationTokenSource();
-                _ = flight.WaitAsync(other.Token);
-            }
-        }
-        var waiter = flight.WaitAsync(caller.Token);
+        var waiter = crowded
+            ? flight.WaitContendedAsync(caller.Token)
+            : flight.WaitAsync(caller.Token);
         var response = CapturePost(
             crowded ? flight.WaitAsync(blocker.Token) : flight.SharedTask,
             held.Invoke
@@ -970,7 +963,7 @@ public sealed class AsyncLoadOwnershipTests
         var callers = Enumerable.Range(0, 20).Select(_ => new CancellationTokenSource()).ToArray();
         try
         {
-            var waits = callers.Select(caller => flight.WaitAsync(caller.Token)).ToArray();
+            var waits = callers.Select(caller => flight.WaitContendedAsync(caller.Token)).ToArray();
             await using var held = new BlockingTestHook(Timeout);
             var owner = Task.Run(() =>
             {
@@ -1024,7 +1017,7 @@ public sealed class AsyncLoadOwnershipTests
                             Task.Factory.StartNew(
                                 () =>
                                     (
-                                        Early: flight.WaitAsync(before.Token),
+                                        Early: flight.WaitContendedAsync(before.Token),
                                         Late: flight.WaitAsync(after.Token)
                                     ),
                                 CancellationToken.None,
@@ -1101,9 +1094,7 @@ public sealed class AsyncLoadOwnershipTests
     }
 
     [Test]
-    [Arguments(0)]
-    [Arguments(16)]
-    public async Task ResetSeparatesWaitersEvenWhenTheTokensCompareEqual(int extra)
+    public async Task ResetSeparatesWaitersEvenWhenTheTokensCompareEqual()
     {
         using var request = new CancellationTokenSource();
         var gate = new TaskCompletionSource<int>(
@@ -1115,12 +1106,6 @@ public sealed class AsyncLoadOwnershipTests
             .BuildAsyncLoading((_, _) => gate.Task);
 
         using var unrelated = new CancellationTokenSource();
-        var existing = new Task<int>[extra];
-        for (int i = 0; i < extra; i++)
-        {
-            using var queued = new CancellationTokenSource();
-            existing[i] = cache.GetAsync(1, queued.Token).AsTask();
-        }
         var original = cache.GetAsync(1, request.Token).AsTask();
         var other = cache.GetAsync(1, unrelated.Token).AsTask();
         request.TryReset().Should().BeTrue();
@@ -1137,10 +1122,27 @@ public sealed class AsyncLoadOwnershipTests
         gate.SetResult(23);
         (await original.WaitAsync(Timeout)).Should().Be(23);
         (await other.WaitAsync(Timeout)).Should().Be(23);
-        foreach (var task in existing)
-            (await task.WaitAsync(Timeout)).Should().Be(23);
         cache.Statistics.LoadsStarted.Should().Be(1);
-        cache.Statistics.CoalescedWaiters.Should().Be(3 + extra);
+        cache.Statistics.CoalescedWaiters.Should().Be(3);
+    }
+
+    [Test]
+    public async Task AResetTokenCannotCancelAnEarlierWaitInTheSameGroup()
+    {
+        using var request = new CancellationTokenSource();
+        using var unrelated = new CancellationTokenSource();
+        var flight = new LoadCompletion<int>();
+        var original = flight.WaitContendedAsync(request.Token);
+        var other = flight.WaitAsync(unrelated.Token);
+        request.TryReset().Should().BeTrue();
+        var next = flight.WaitAsync(request.Token);
+        next.Should().NotBeSameAs(original);
+        await request.CancelAsync();
+        await AssertCanceled(next, request.Token);
+        original.IsCompleted.Should().BeFalse();
+        flight.SetResult(23);
+        (await original.WaitAsync(Timeout)).Should().Be(23);
+        (await other.WaitAsync(Timeout)).Should().Be(23);
     }
 
     private static async Task AssertCanceled(Task<int> task, CancellationToken token)

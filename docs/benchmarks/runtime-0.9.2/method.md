@@ -93,9 +93,13 @@ except for `LiveBytes`. Run secondary controls on .NET 8 Server GC and
   joining pending keys with loader completion outside the timed interval.
   Compare `free` waits across runtimes. For .NET also run one cancellation
   source per worker (`token`), one for all workers (`shared`) and one per
-  join (`distinct`). Create sources before starting the timer. Registration
-  costs count towards elapsed time and allocation. Delivery includes
-  unregistering callbacks and is timed separately.
+  join (`distinct`). With cancellation use 8,192 joins per worker at four
+  or ten workers, or 32,768 at one. For `free` use four times as many.
+  Include a single pending key without expiry and 64 pending keys with
+  TTL for each ten-worker cancellation pattern. Create sources before
+  starting the timer. Include registration in elapsed time and allocation.
+  Time delivery, including unregistration, separately. Keep the last six
+  of ten .NET or fourteen JVM rounds in each of three processes.
   [ResetFill](ResetFill.cs) times `Clear` per entry. Keep six rounds.
   [FanBurst](FanBurst.cs) measures groups of concurrent keys with multiple
   callers each, keeping eight rounds. These report medians of window
