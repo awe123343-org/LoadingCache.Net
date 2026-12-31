@@ -370,7 +370,9 @@ internal sealed partial class CacheEngine<TKey, TValue>
             var (weight, variableDuration) = prepared
                 ?? (ComputeWeight(flight.Key, value), ComputeCreateDuration(flight.Key, value));
 
-            using (EnterPublication(flight.RegistryHash, out forceWriteMaintenance))
+            using (
+                EnterPublication(flight.RegistryHash, out forceWriteMaintenance, sharedLoad: true)
+            )
             {
                 // A private installer can encounter contention before finding
                 // that a waiter has promoted it. Retain that earlier request

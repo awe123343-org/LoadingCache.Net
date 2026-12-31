@@ -104,7 +104,11 @@ order. Release in reverse order. Eviction requires the policy monitor,
 the victim's stripe and then its entry. A writer that already owns one
 key can try policy once without waiting. Only the winner can lock another
 stripe. A losing writer publishes to its journal and releases the key
-before any blocking wait, growth or scheduling. Entry-only readers and
+before any blocking wait, growth or scheduling. A producer can notice a
+new journal grant while another thread replays a captured batch. An
+unlocked sample of the two cursors can only trigger a retry. The producer
+must reacquire the stripe and verify capacity and disposal before use.
+Entry-only readers and
 stable replacement writers release their monitor before requesting
 coordination. Global operations include growth, dictionary snapshots,
 memory pressure inspection and trim, exact reservation queries, clear

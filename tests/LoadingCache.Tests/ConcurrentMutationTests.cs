@@ -211,6 +211,78 @@ public sealed class ConcurrentMutationTests
     }
 
     [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task AWriterCanUseSpaceReleasedWhileItWasWaitingForThePolicy(bool sharedLoad)
+    {
+        var gates = new Gates();
+        await using var full = new BlockingTestHook(Watchdog);
+        await using var replay = new BlockingTestHook(Watchdog);
+        using var cache = new CacheEngine<int, int>(
+            new CacheEngineOptions<int, int>
+            {
+                MaximumSize = 256,
+                SupportsBulkLoading = false,
+                TestHooks = new()
+                {
+                    WritePacingClock = gates.Clock,
+                    InitialWriteCursor = int.MaxValue - 3,
+                    BeforePolicyMaintenance = () =>
+                        Interlocked.Exchange(ref gates.Maintenance, null)?.Invoke(),
+                    OnWriteStripeFull = full.Invoke,
+                    BetweenPolicyStateReads = replay.Invoke,
+                },
+            }
+        );
+        await WhilePolicyBusy(cache, gates, () =>
+        {
+            for (int i = 0; i < 4; i++)
+            {
+                cache.Put(2, i);
+                cache.Invalidate(2).Should().BeTrue();
+            }
+        });
+
+        async Task CompleteLoad()
+        {
+            var backend = new TaskCompletionSource<int>(
+                TaskCreationOptions.RunContinuationsAsynchronously
+            );
+            var first = cache.GetAsync(2, (_, _) => backend.Task).AsTask();
+            var second = cache
+                .GetAsync(2, static (_, _) => throw new InvalidOperationException())
+                .AsTask();
+            backend.SetResult(42);
+            (await first.WaitAsync(Watchdog)).Should().Be(42);
+            (await second.WaitAsync(Watchdog)).Should().Be(42);
+        }
+
+        Task writer = sharedLoad ? CompleteLoad() : Start(() => cache.Put(2, 42));
+        Task cleanup = Task.CompletedTask;
+        try
+        {
+            await full.Entered.WaitAsync(Watchdog);
+            cleanup = Start(cache.CleanUp);
+            // The consumer has granted the next half, but still owns
+            // the policy lock and is reading the retired identities.
+            await replay.Entered.WaitAsync(Watchdog);
+            full.Release();
+            await writer.WaitAsync(Watchdog);
+        }
+        finally
+        {
+            full.Release();
+            replay.Release();
+            await Task.WhenAll(cleanup, writer).WaitAsync(Watchdog);
+        }
+        full.TimedOut.Should().BeFalse();
+        replay.TimedOut.Should().BeFalse();
+        Check(cache);
+        cache.TryGet(2, out int value).Should().BeTrue();
+        value.Should().Be(42);
+    }
+
+    [Test]
     public async Task AFullStripeDelaysPublicationButCanStartAnUntimedLoad()
     {
         var gates = new Gates();

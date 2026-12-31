@@ -206,7 +206,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private Mutation EnterKey(uint hash, int required = 0)
+    private Mutation EnterKey(uint hash, int required = 0, bool sharedLoad = false)
     {
         var owners = Volatile.Read(ref _stripes);
         if (owners.Length == 0)
@@ -222,7 +222,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
         Monitor.Enter(stripe);
         if (Volatile.Read(ref _disposed) == 0 && (required == 0 || stripe.HasRoom(required)))
             return new(this, index, stripe.Tail);
-        return EnterUnderPressure(index, required);
+        return EnterUnderPressure(index, required, sharedLoad);
     }
 
     // First access synchronises with Clear, shutdown and engine-wide
@@ -260,7 +260,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
     // close the shared cancellation source only with the whole registry
     // stable. At capacity, release the key before helping eviction, which
     // may select a victim from this stripe or any other stripe.
-    private Mutation EnterUnderPressure(int index, int required)
+    private Mutation EnterUnderPressure(int index, int required, bool sharedLoad)
     {
         var stripe = _stripes[index];
         while (Volatile.Read(ref _disposed) == 0)
@@ -271,15 +271,45 @@ internal sealed partial class CacheEngine<TKey, TValue>
                 stripe.Full++;
             Monitor.Exit(stripe);
             _testHooks?.OnWriteStripeFull?.Invoke();
-            lock (_gate)
+            if (TryEnterForCapacity(stripe, required, sharedLoad))
             {
-                if (_disposed == 0 && !stripe.HasRoom(required))
-                    DrainChanges();
+                try
+                {
+                    if (_disposed == 0 && !stripe.HasRoom(required))
+                        DrainChanges();
+                }
+                finally
+                {
+                    Monitor.Exit(_gate);
+                }
             }
             Monitor.Enter(stripe);
         }
         Monitor.Exit(stripe);
         return EnterExclusive();
+    }
+
+    // The consumer grants space at capture, before replay or retirement.
+    // An unlocked check can only suggest a retry. The stripe owner always
+    // validates the reservation again before touching the journal.
+    private bool TryEnterForCapacity(KeyStripe stripe, int required, bool sharedLoad)
+    {
+        if (stripe.HasRoom(required))
+            return false;
+
+        if (sharedLoad)
+        {
+            // A single parked completion can stall many independent callers.
+            // Give the current batch a chance to make room, then recheck
+            // once before joining the ordinary wait for the policy lock.
+            if (Monitor.TryEnter(_gate, millisecondsTimeout: 1))
+                return true;
+            if (stripe.HasRoom(required))
+                return false;
+        }
+
+        Monitor.Enter(_gate);
+        return true;
     }
 
     private Mutation EnterFlight(Flight flight, int required = 0) =>

@@ -87,8 +87,13 @@ Adaptation is checked at that boundary, even under uninterrupted writes
 with no explicit cleanup.
 
 A producer with a quarter ring waiting tries to help after unlocking.
-A producer without enough space releases the key and waits for policy
-capacity before retrying. A one-shot timer covers short tails. It remains
+A producer without enough space releases the key and checks for a new
+grant before waiting for policy. A shared load completion checks once
+more after a 1 ms timed wait so all its callers can benefit from space
+granted during replay. If space is still scarce it waits for the policy
+owner as usual. Only the producer holding the key can reserve the slots.
+
+A one-shot timer covers short tails. It remains
 armed while waiting for policy and disarms by CAS before sampling tails.
 The producer's full fence before checking the arm and the consumer's CAS
 prevent both from missing each other. Failed timer setup falls back to

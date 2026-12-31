@@ -19,11 +19,11 @@ internal sealed partial class CacheEngine<TKey, TValue>
 
     // A replacement can record both removal and publication. Coordinated
     // configurations can also need an immediate handoff to maintenance.
-    private Mutation EnterPublication(uint hash, out bool force)
+    private Mutation EnterPublication(uint hash, out bool force, bool sharedLoad = false)
     {
         force = false;
         if (HasKeyStripes)
-            return EnterKey(hash, 2);
+            return EnterKey(hash, 2, sharedLoad);
         if (_deferWriteMaintenance)
         {
             if (Monitor.TryEnter(_gate))
