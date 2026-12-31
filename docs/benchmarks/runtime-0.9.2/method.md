@@ -98,7 +98,17 @@ except for `LiveBytes`. Run secondary controls on .NET 8 Server GC and
   writer at the first continuation post and separates its wake-up, write
   and the overall delivery. Keep the last 30 of 40 trials per process.
 - [ResidentExpiry](../weighted-0.9/ResidentExpiry.cs) sweeps 65,536 live
-  entries in 17 .NET or 29 JVM rounds. Keep 11. [Renewals](Renewals.cs)
+  entries in 17 .NET or 29 JVM rounds. Keep 11. The default clock advances
+  one second per sweep and tests expiration at the final deadline.
+  `read-2s` advances two seconds to force all ten-second renewals.
+  `read-edit` alternates twenty and ten seconds on each sweep.
+  Append `system` to use each runtime's monotonic clock with the original
+  modes or `read-edit`. For each key, the earliest valid deadline is
+  the start of the last sweep plus the requested duration. Report how
+  many deadlines fall before it and the largest shortfall in µs. These
+  are lower bounds. Only Caffeine's `read system` case allows a positive
+  shortfall, limited to one second. Both forced controls require zero.
+  [Renewals](Renewals.cs)
   uses `65536 1048576 12 plain,ttl,tti,combined write,both,read` on
   .NET and 18 rounds on Java. Keep eight.
 - [LiveBytes](LiveBytes.cs) measures heap deltas after full collections,
