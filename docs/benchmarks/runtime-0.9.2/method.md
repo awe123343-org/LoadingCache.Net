@@ -162,6 +162,62 @@ except for `LiveBytes`. Run secondary controls on .NET 8 Server GC and
   heap deltas. Live heap, allocated bytes and OS resident memory measure
   different things. Small deltas can include unrelated runtime activity.
 
+## Repeated deadline reductions
+
+After the primary matrix, apply these patches in order to temporary
+copies of [ResidentExpiry.cs](../weighted-0.9/ResidentExpiry.cs) and
+[ResidentExpiry.java](../weighted-0.9/ResidentExpiry.java). The first
+driver keeps one worker. The second partitions the same keys among ten
+workers, with one barrier before each sweep. Both reduce 128 seconds by
+four seconds on each of 16 sweeps. A final check covers every value and
+its 64-second deadline. The controlled clock also checks expiration.
+
+```bash
+mkdir "$o/shorten"
+cp "$w"/ResidentExpiry.{cs,java} "$o/shorten/"
+for step in shorter workers
+do
+  git -C "$o/shorten" apply --no-index --unidiff-zero -p0 \
+    "$PWD/$d/ResidentExpiry-$step.patch"
+  cp "$o/shorten/ResidentExpiry.cs" "$o/ResidentExpiry/Program.cs"
+  dotnet build "$o/ResidentExpiry" -c Release
+  javac -cp "$jar" -d "$o" "$o/shorten/ResidentExpiry.java"
+  for mode in read-edit edit explicit set
+  do
+    for lib in "$previous" "$current"
+    do
+      run_probe ResidentExpiry "$lib" 65536 "$mode" 10 system
+      run_probe ResidentExpiry "$lib" 65536 "$mode" 6
+    done
+    java -cp "$o:$jar" ResidentExpiry 65536 "$mode" 10 system
+    java -cp "$o:$jar" ResidentExpiry 65536 "$mode" 6
+  done
+done
+```
+
+Keep the second half of the rounds. Interleave three processes per
+engine for system time and one for the controlled clock. To charge
+the engine for early checks, also run [ExpiryLifetime](ExpiryLifetime.cs)
+on the .NET assemblies. Set `prior` to the assembly from `68b472b`.
+
+```bash
+for mode in set put
+do
+  for lib in "$previous" "$prior" "$current"
+  do
+    run_probe ExpiryLifetime "$lib" 65536 "$mode" 9
+  done
+done
+```
+
+Run three processes and keep the last five rounds in each. In the
+`-4` case the fourth pass extends the deadline to 160 seconds. A burst
+pays for editing all keys, flushing writes, draining one millisecond
+before expiry and draining to empty at the exact deadline. Validate
+every key between drains outside the timer. Divide total time by
+residents, and edit time and allocations by edits. Repeat on .NET 8
+with one process of seven rounds per released baseline and candidate.
+
 ## End-to-end fan-out
 
 For the [extended comparison](release.md#fan-out-latency), set
