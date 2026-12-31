@@ -140,7 +140,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
                 // publication or its writer sees the invalidated alarm.
                 // An undrained suffix can still contain an older timestamp.
                 Interlocked.Exchange(ref alarm.Armed, null);
-                foreach (var stripe in _stripes)
+                foreach (var stripe in Volatile.Read(ref _stripes))
                     if (stripe.Backlog != 0)
                         return;
             }

@@ -323,7 +323,6 @@ internal sealed partial class CacheEngine<TKey, TValue> : IDisposable
         _singleLoadLimit = independent
             ? Math.Min(_maxConcurrentLoads, _bulkPendingKeyLimit)
             : int.MaxValue;
-        _stripes = new KeyStripe[stripes];
         // An eviction listener observes the value at retirement. A
         // replacement itself is visible only to a removal listener.
         _useConcurrentResidentWrites =
@@ -353,14 +352,9 @@ internal sealed partial class CacheEngine<TKey, TValue> : IDisposable
             int budget = System.Runtime.GCSettings.IsServerGC ? 0 : maximum / (8 * stripes);
             _spareCapacity = Math.Min(_stripeCapacity, _testHooks?.SpareCapacity ?? budget);
         }
-        int cursor = options.TestHooks?.InitialWriteCursor ?? 0;
-        var cursors = new PolicyCursors[stripes];
-        for (int i = 0; i < stripes; i++)
-        {
-            cursors[i] = new PolicyCursors(cursor);
-            _stripes[i] = new KeyStripe(cursor, cursors, i);
-        }
-        _entries = new EntryStore(_weakKeys, Comparer, _stripes, _spareCapacity != 0);
+        _entries = new EntryStore(_weakKeys, Comparer, stripes, _spareCapacity != 0);
+        if (!independent)
+            InitializeStripes();
         if (_recordStatistics || options.EnableMetrics)
         {
             _counters = new StripedCacheCounters();
@@ -526,7 +520,10 @@ internal sealed partial class CacheEngine<TKey, TValue> : IDisposable
     internal bool IsCoordinationLockHeldForTesting =>
         Monitor.IsEntered(_gate)
         || Monitor.IsEntered(_expirationTimerGate)
-        || (HasKeyStripes && _stripes.Any(static stripe => Monitor.IsEntered(stripe)));
+        || (
+            HasKeyStripes
+            && Volatile.Read(ref _stripes).Any(static stripe => Monitor.IsEntered(stripe))
+        );
 
     internal IEqualityComparer<TKey> Comparer { get; }
 

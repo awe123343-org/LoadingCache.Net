@@ -78,7 +78,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
         get
         {
             int result = 0;
-            foreach (var stripe in _stripes)
+            foreach (var stripe in Volatile.Read(ref _stripes))
                 result += Volatile.Read(ref stripe.Running);
             return result;
         }
@@ -138,7 +138,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
             }
             return new(
                 baseStats.IsDisposed,
-                _stripeCapacity * _stripes.Length,
+                _stripeCapacity * _entries.WriterCount,
                 backlog,
                 offered,
                 applied,

@@ -7,6 +7,41 @@ public sealed class ConcurrentMutationTests
     private static readonly TimeSpan Watchdog = TimeSpan.FromSeconds(10);
 
     [Test]
+    [Arguments(64)]
+    [Arguments(65_536)]
+    public async Task ConcurrentFirstUsePreservesCountsAndJournalCapacity(int maximum)
+    {
+        using var cache = Create(new Gates(), maximum: maximum);
+        int capacity = cache.GetPolicyWriteBufferStatistics().Capacity;
+        capacity.Should().BePositive();
+        cache.GetStatistics().Hits.Should().Be(0);
+        cache.Clear();
+        Check(cache);
+
+        var start = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        Task[] writes = Enumerable
+            .Range(1, 32)
+            .Select(async key =>
+            {
+                await start.Task;
+                cache.TryGet(key, out _).Should().BeFalse();
+                cache.Put(key, key);
+                cache.TryGet(key, out int value).Should().BeTrue();
+                value.Should().Be(key);
+            })
+            .ToArray();
+        start.SetResult();
+        await Task.WhenAll(writes).WaitAsync(Watchdog);
+
+        Check(cache);
+        cache.EstimatedCount.Should().Be(writes.Length);
+        cache.GetPolicyWriteBufferStatistics().Capacity.Should().Be(capacity);
+        var stats = cache.GetStatistics();
+        stats.Hits.Should().Be(writes.Length);
+        stats.Misses.Should().Be(writes.Length);
+    }
+
+    [Test]
     [Arguments(null)]
     [Arguments(2)]
     public async Task AStoppedMutationAllowsOtherKeysToCommit(int? limit)

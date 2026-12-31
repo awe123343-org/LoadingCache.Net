@@ -16,7 +16,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
         private readonly IEqualityComparer<TKey>? _comparer;
         private Entry?[] _buckets;
         private Entry?[]? _growing;
-        private readonly KeyStripe[] _writers;
+        private KeyStripe[] _writers = [];
 
         // Weak entries store their identity hash in the same directory.
         // Dead keys are removed by entry identity, never by a new key probe.
@@ -26,20 +26,30 @@ internal sealed partial class CacheEngine<TKey, TValue>
         internal EntryStore(
             bool weakKeys,
             IEqualityComparer<TKey> comparer,
-            KeyStripe[] stripes,
+            int stripes,
             bool reusable
         )
         {
             _weakKeys = weakKeys;
             _reusable = reusable;
-            _writers = stripes;
+            WriterCount = stripes;
             _buckets = new Entry?[InitialSize];
-            SetBudgets();
             if (!ReferenceEquals(comparer, EqualityComparer<TKey>.Default))
                 _comparer = comparer;
         }
 
-        private int InitialSize => _writers.Length == 1 ? InitialCapacity : _writers.Length;
+        internal int WriterCount { get; }
+
+        private int InitialSize => WriterCount == 1 ? InitialCapacity : WriterCount;
+
+        internal void Attach(KeyStripe[] stripes)
+        {
+            System.Diagnostics.Debug.Assert(_writers.Length == 0 && stripes.Length == WriterCount);
+            int budget = FreeBudgetPerStripe(0);
+            foreach (var stripe in stripes)
+                stripe.Budget = budget;
+            Volatile.Write(ref _writers, stripes);
+        }
 
         private KeyStripe Writer(uint hash) => _writers[StripeIndex(hash, _writers.Length)];
 
@@ -74,10 +84,12 @@ internal sealed partial class CacheEngine<TKey, TValue>
 
         // Spend only currently unused space. A skewed stripe can ask
         // for more without permanently partitioning directory space.
+        private int FreeBudgetPerStripe(int count) =>
+            Math.Max(1, (_buckets.Length - (_buckets.Length >> 2) - count) / WriterCount);
+
         private void SetBudgets()
         {
-            int free = _buckets.Length - (_buckets.Length >> 2) - Count;
-            int extra = Math.Max(1, free / _writers.Length);
+            int extra = FreeBudgetPerStripe(Count);
             foreach (var stripe in _writers)
                 stripe.Budget = stripe.Count + extra;
         }
@@ -118,7 +130,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
         {
             get
             {
-                var writers = _writers;
+                var writers = Volatile.Read(ref _writers);
                 int count = 0;
                 if (writers.Length <= MinimumStripeCount)
                 {

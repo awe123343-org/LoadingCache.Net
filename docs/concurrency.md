@@ -399,6 +399,16 @@ current entry and the exact node it still owns.
 
 ### Independent key writers
 
+The stripe count and journal capacity are fixed at construction. A cache
+allocates independent key locks on first use. Initialisation holds the
+directory monitor and publishes every owner and growth budget together.
+An idle policy owner cannot block this step. An exclusive operation on
+an empty directory takes the same monitor. If a clock re-enters and
+starts the writers, each enclosing exclusive operation acquires the new
+locks before publication. Later key operations bypass the directory
+monitor. Statistics allocate their counter array on the first nonzero
+increment. Reading an empty snapshot leaves it unallocated.
+
 A strong untimed lookup can install or join a pending load even when the
 journal is full. Its placeholder consumes a directory slot and a loader
 reservation. Publication acquires journal space before the value becomes

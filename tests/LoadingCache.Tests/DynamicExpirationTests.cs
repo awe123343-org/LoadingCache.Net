@@ -1256,6 +1256,24 @@ public sealed class DynamicExpirationTests
             }
         );
 
+    [Test]
+    public void AFirstWriteInsideNestedClockReadsPreservesExclusiveOwnership()
+    {
+        var clock = new CheckClock();
+        using var engine = Create(clock, new LoadingCacheTestHooks { MonotonicCountClock = true });
+        clock.OnTimestamp = () =>
+        {
+            clock.OnTimestamp = () => engine.Put(7, 11);
+            engine.DictionaryCount().Should().Be(1);
+        };
+        engine.DictionaryCount().Should().Be(1);
+        engine.TryGet(7, out int value).Should().BeTrue();
+        value.Should().Be(11);
+        engine.Clear();
+        engine.DictionaryCount().Should().Be(0);
+        engine.AssertInvariants();
+    }
+
     private sealed class CheckClock : TimeProvider
     {
         internal long Now;

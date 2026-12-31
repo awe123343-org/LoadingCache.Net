@@ -33,13 +33,16 @@ internal sealed partial class CacheEngine<TKey, TValue>
         return capacity;
     }
 
-    private readonly KeyStripe[] _stripes;
+    // An empty array means independent writers have yet to start.
+    // The configured stripe count and journal capacity never change.
+    private KeyStripe[] _stripes = [];
+    private int _coldExclusiveDepth;
     private readonly int _stripeCapacity;
     private volatile bool _assisting;
 
     // Written and read by the policy owner only.
     private bool _batchVictims;
-    private bool HasKeyStripes => _stripes.Length > 1;
+    private bool HasKeyStripes => _stripeCapacity != 0;
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static uint Spread(uint hash) => hash ^ (hash >> 16);
@@ -163,6 +166,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
     // the caller owns the control gate and all configured key locks.
     private readonly struct Mutation : IDisposable
     {
+        internal const int ColdExclusive = -2;
         private readonly CacheEngine<TKey, TValue> _owner;
         private readonly int _index;
         private readonly int _tail;
@@ -179,7 +183,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
             if (_index >= 0)
                 _owner.ExitKey(_owner._stripes[_index], _tail);
             else if (_owner.HasKeyStripes)
-                _owner.ExitExclusive();
+                _owner.ExitExclusive(_index == ColdExclusive);
             else
                 Monitor.Exit(_owner._gate);
         }
@@ -204,18 +208,52 @@ internal sealed partial class CacheEngine<TKey, TValue>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private Mutation EnterKey(uint hash, int required = 0)
     {
-        if (!HasKeyStripes)
+        var owners = Volatile.Read(ref _stripes);
+        if (owners.Length == 0)
+            owners = StartWriters();
+        if (owners.Length == 1)
         {
             Monitor.Enter(_gate);
             return new(this);
         }
 
-        int index = StripeIndex(hash, _stripes.Length);
-        var stripe = _stripes[index];
+        int index = StripeIndex(hash, owners.Length);
+        var stripe = owners[index];
         Monitor.Enter(stripe);
         if (Volatile.Read(ref _disposed) == 0 && (required == 0 || stripe.HasRoom(required)))
             return new(this, index, stripe.Tail);
         return EnterUnderPressure(index, required);
+    }
+
+    // First access synchronises with Clear, shutdown and engine-wide
+    // snapshots. Subsequent writers take only the selected stripe.
+    private KeyStripe[] StartWriters()
+    {
+        lock (_entries)
+        {
+            if (_stripes.Length == 0)
+                InitializeStripes();
+            return _stripes;
+        }
+    }
+
+    private void InitializeStripes()
+    {
+        int cursor = _testHooks?.InitialWriteCursor ?? 0;
+        var owners = new KeyStripe[_entries.WriterCount];
+        var cursors = new PolicyCursors[owners.Length];
+        for (int i = 0; i < owners.Length; i++)
+        {
+            cursors[i] = new PolicyCursors(cursor);
+            owners[i] = new KeyStripe(cursor, cursors, i);
+        }
+        // A custom clock can re-enter from a dictionary count. Preserve
+        // every outstanding exclusive scope before publishing the owners.
+        for (int level = 0; level < _coldExclusiveDepth; level++)
+            foreach (var stripe in owners)
+                Monitor.Enter(stripe);
+        _entries.Attach(owners);
+        Volatile.Write(ref _stripes, owners);
     }
 
     // Entered with one key lock. During shutdown the final flight can
@@ -280,6 +318,18 @@ internal sealed partial class CacheEngine<TKey, TValue>
         int held = 0;
         try
         {
+            if (Volatile.Read(ref _stripes).Length == 0)
+            {
+                // A policy drain must never stall the first mutation. Only
+                // global changes join initialisation on the directory.
+                Monitor.Enter(_entries);
+                if (_stripes.Length == 0)
+                {
+                    _coldExclusiveDepth++;
+                    return new(this, Mutation.ColdExclusive);
+                }
+                Monitor.Exit(_entries);
+            }
             for (; held < _stripes.Length; held++)
                 Monitor.Enter(_stripes[held]);
             return new(this);
@@ -293,10 +343,15 @@ internal sealed partial class CacheEngine<TKey, TValue>
         }
     }
 
-    private void ExitExclusive()
+    private void ExitExclusive(bool cold)
     {
         for (int i = _stripes.Length - 1; i >= 0; i--)
             Monitor.Exit(_stripes[i]);
+        if (cold)
+        {
+            _coldExclusiveDepth--;
+            Monitor.Exit(_entries);
+        }
         Monitor.Exit(_gate);
     }
 
@@ -344,7 +399,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
     {
         Debug.Assert(Monitor.IsEntered(_gate));
         bool work = false;
-        foreach (var stripe in _stripes)
+        foreach (var stripe in Volatile.Read(ref _stripes))
             work |= stripe.Capture();
         if (!work)
             return false;
