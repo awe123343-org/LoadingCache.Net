@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Globalization;
 using System.Runtime;
 using System.Runtime.CompilerServices;
@@ -13,6 +14,19 @@ int rounds = int.Parse(args[1], CultureInfo.InvariantCulture);
 _ = Live();
 Calibrate(Math.Max(count, 131072));
 var keys = Enumerable.Range(0, count).Select(i => new Key(i)).ToArray();
+if (args[2] == "reduce")
+{
+    Console.WriteLine(
+        "case,count,round,remaining,full,high,before,after,empty,clear,allocated,reduceNs"
+    );
+    var scan = Enumerable.Range(count, count).Select(i => new Key(i)).ToArray();
+    foreach (string kind in args.Skip(3))
+        for (int i = 0; i < rounds; i++)
+            Reduce(keys, scan, kind, i);
+    GC.KeepAlive(scan);
+    GC.KeepAlive(keys);
+    return;
+}
 var waits = new Task<Key>[count];
 Console.WriteLine("case,count,round,allocated,live,clear,disposed,loadAlloc,readyLive");
 foreach (string kind in args.Skip(2))
@@ -82,6 +96,84 @@ static void Calibrate(int count)
         throw new InvalidOperationException("Live heap calibration failed.");
 }
 
+static CacheBuilder<Key, Key> Settings(string kind, int n)
+{
+    var builder = kind.StartsWith("weight", StringComparison.Ordinal)
+        ? CacheBuilder.CreateWeighted<Key, Key>(n * 2, n, static (_, _) => 2)
+        : CacheBuilder.Create<Key, Key>(n);
+    if (kind is "ttl" or "weight-ttl" or "both")
+        builder.ExpireAfterWrite(TimeSpan.FromHours(1));
+    if (kind is "tti" or "both")
+        builder.ExpireAfterAccess(TimeSpan.FromHours(1));
+    if (kind is "var" or "weight-var" or "infinite")
+        builder.ExpireAfter(
+            new Rule(kind == "infinite" ? TimeSpan.MaxValue : TimeSpan.FromHours(1))
+        );
+    return builder;
+}
+
+// First replace an entire working set. In sparse mode invalidate down to
+// the new limit before starting the clock to isolate compaction from eviction.
+[MethodImpl(MethodImplOptions.NoInlining)]
+static void Reduce(Key[] keys, Key[] scan, string mode, int round)
+{
+    int n = keys.Length;
+    int remaining = n / 32;
+    bool sparse = mode.StartsWith("sparse-", StringComparison.Ordinal);
+    var kind = sparse ? mode[7..] : mode;
+    if (remaining == 0 || kind is not ("plain" or "ttl" or "both" or "var" or "weight-ttl"))
+        throw new ArgumentException("Invalid capacity or reduction profile.");
+    long baseline = Live();
+    using var cache = Settings(kind, n).RecordStatistics().Build();
+    foreach (var key in keys)
+        cache.Put(key, key);
+    cache.CleanUp();
+    long full = Live() - baseline;
+    foreach (var key in scan)
+        cache.Put(key, key);
+    cache.CleanUp();
+    if (cache.EstimatedCount != n)
+        throw new InvalidOperationException();
+    long high = Live() - baseline;
+    if (sparse)
+    {
+        int remove = n - remaining;
+        foreach (var key in keys.Concat(scan))
+        {
+            if (cache.Invalidate(key) && --remove == 0)
+                break;
+        }
+        cache.CleanUp();
+        if (cache.EstimatedCount != remaining)
+            throw new InvalidOperationException();
+    }
+    long before = sparse ? Live() - baseline : high;
+    long maximum = kind == "weight-ttl" ? 2L * remaining : remaining;
+    var eviction = cache.Policy.Eviction!;
+    long allocated = GC.GetTotalAllocatedBytes(true);
+    long start = Stopwatch.GetTimestamp();
+    eviction.SetMaximum(maximum);
+    cache.CleanUp();
+    long ns = (long)Stopwatch.GetElapsedTime(start).TotalNanoseconds;
+    allocated = GC.GetTotalAllocatedBytes(true) - allocated;
+    if (cache.EstimatedCount != remaining || eviction.WeightedSize != maximum)
+        throw new InvalidOperationException();
+    long after = Live() - baseline;
+    foreach (var key in keys.Concat(scan))
+        cache.Invalidate(key);
+    cache.CleanUp();
+    if (cache.EstimatedCount != 0 || cache.Statistics.MaintenanceFaults != 0)
+        throw new InvalidOperationException();
+    long empty = Live() - baseline;
+    cache.Clear();
+    cache.CleanUp();
+    long clear = Live() - baseline;
+    GC.KeepAlive(cache);
+    Console.WriteLine(
+        $"{mode},{n},{round},{remaining},{full},{high},{before},{after},{empty},{clear},{allocated},{ns}"
+    );
+}
+
 [MethodImpl(MethodImplOptions.NoInlining)]
 static (long Allocated, long Live, long Cleared, long Disposed, long LoadAlloc, long Ready) Fill(
     Key[] keys,
@@ -120,17 +212,7 @@ static (long Allocated, long Live, long Cleared, long Disposed, long LoadAlloc, 
     var requests = kind == "wait8" ? new Task<Key>[n * 7] : [];
     long live = Live();
     long bytes = GC.GetTotalAllocatedBytes(true);
-    var builder = kind.StartsWith("weight", StringComparison.Ordinal)
-        ? CacheBuilder.CreateWeighted<Key, Key>(n * 2, n, static (_, _) => 2)
-        : CacheBuilder.Create<Key, Key>(n);
-    if (kind is "ttl" or "weight-ttl" or "both")
-        builder.ExpireAfterWrite(TimeSpan.FromHours(1));
-    if (kind is "tti" or "both")
-        builder.ExpireAfterAccess(TimeSpan.FromHours(1));
-    if (kind is "var" or "weight-var" or "infinite")
-        builder.ExpireAfter(
-            new Rule(kind == "infinite" ? TimeSpan.MaxValue : TimeSpan.FromHours(1))
-        );
+    var builder = Settings(kind, n);
     var cache = builder
         .RecordStatistics()
         .BuildAsyncLoading((key, _) => gates is null ? Task.FromResult(key) : gates[key.Id].Task);

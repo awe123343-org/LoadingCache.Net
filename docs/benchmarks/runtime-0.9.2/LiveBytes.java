@@ -59,6 +59,69 @@ public final class LiveBytes {
             throw new IllegalStateException("Stalled common pool");
         cache.cleanUp();
     }
+    static Caffeine<Object, Object> settings(String kind, int n) {
+        var builder = Caffeine.newBuilder().recordStats();
+        if (kind.startsWith("weight")) builder.maximumWeight(2L*n).weigher((key,value)->2);
+        else builder.maximumSize(n);
+        switch (kind) {
+            case "ttl", "weight-ttl" -> builder.expireAfterWrite(HOUR);
+            case "tti" -> builder.expireAfterAccess(HOUR);
+            case "both" -> builder.expireAfterWrite(HOUR).expireAfterAccess(HOUR);
+            case "var", "weight-var" -> builder.expireAfter(new Rule(HOUR.toNanos()));
+            case "infinite" -> builder.expireAfter(new Rule(Long.MAX_VALUE));
+            case "plain", "empty", "weight", "task", "completed", "pending", "wait", "wait8" -> {}
+            default -> throw new IllegalArgumentException(kind);
+        }
+        return builder;
+    }
+    static void reduce(Key[] keys, Key[] scan, String mode, int round) {
+        int n = keys.length;
+        int remaining = n / 32;
+        boolean sparse = mode.startsWith("sparse-");
+        String kind = sparse ? mode.substring(7) : mode;
+        if (remaining == 0) throw new IllegalArgumentException(mode);
+        long baseline = live();
+        Cache<Key, Key> cache = settings(kind, n).build();
+        for (Key key : keys) cache.put(key, key);
+        clean(cache);
+        long full = live() - baseline;
+        for (Key key : scan) cache.put(key, key);
+        clean(cache);
+        if (cache.estimatedSize() != n) throw new IllegalStateException();
+        long high = live() - baseline;
+        if (sparse) {
+            int remove = n - remaining;
+            outer: for (Key[] block : new Key[][]{keys, scan})
+                for (Key key : block)
+                    if (cache.asMap().remove(key) != null && --remove == 0) break outer;
+            clean(cache);
+            if (cache.estimatedSize() != remaining) throw new IllegalStateException();
+        }
+        long before = sparse ? live() - baseline : high;
+        long maximum = kind.equals("weight-ttl") ? 2L * remaining : remaining;
+        var eviction = cache.policy().eviction().orElseThrow();
+        long bytes = allocated();
+        long start = System.nanoTime();
+        eviction.setMaximum(maximum);
+        cache.cleanUp();
+        long ns = System.nanoTime() - start;
+        bytes = allocated() - bytes;
+        clean(cache);
+        if (cache.estimatedSize() != remaining || eviction.weightedSize().orElse(remaining) != maximum)
+            throw new IllegalStateException();
+        long after = live() - baseline;
+        for (Key key : keys) cache.invalidate(key);
+        for (Key key : scan) cache.invalidate(key);
+        clean(cache);
+        if (cache.estimatedSize() != 0) throw new IllegalStateException();
+        long empty = live() - baseline;
+        cache.invalidateAll();
+        clean(cache);
+        long clear = live() - baseline;
+        Reference.reachabilityFence(cache);
+        System.out.printf("%s,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d%n", mode, n, round,
+                remaining, full, high, before, after, empty, clear, bytes, ns);
+    }
     static Bytes fill(Key[] keys, CompletableFuture<Key>[] waits, CompletableFuture<Key>[] gates, String mode) {
         int n = keys.length;
         if (mode.equals("instances") || mode.equals("stats-instances")) {
@@ -86,18 +149,7 @@ public final class LiveBytes {
         CompletableFuture<Key>[] requests = array(kind.equals("wait8") ? n * 7 : 0);
         long before = live();
         long a = allocated();
-        var builder = Caffeine.newBuilder().recordStats();
-        if (kind.startsWith("weight")) builder.maximumWeight(2L*n).weigher((key,value)->2);
-        else builder.maximumSize(n);
-        switch (kind) {
-            case "ttl", "weight-ttl" -> builder.expireAfterWrite(HOUR);
-            case "tti" -> builder.expireAfterAccess(HOUR);
-            case "both" -> builder.expireAfterWrite(HOUR).expireAfterAccess(HOUR);
-            case "var", "weight-var" -> builder.expireAfter(new Rule(HOUR.toNanos()));
-            case "infinite" -> builder.expireAfter(new Rule(Long.MAX_VALUE));
-            case "plain", "empty", "weight", "task", "completed", "pending", "wait", "wait8" -> {}
-            default -> throw new IllegalArgumentException(kind);
-        }
+        var builder = settings(kind, n);
         AsyncLoadingCache<Key, Key> async = sync ? null : builder.buildAsync((k, ex) ->
             gates == null ? CompletableFuture.completedFuture(k) : gates[k.id]);
         Cache<Key, Key> cache = sync ? builder.build() : async.synchronous();
@@ -153,6 +205,16 @@ public final class LiveBytes {
         live();
         calibrate(Math.max(n, 262144));
         var keys = keys(n);
+        if (args[2].equals("reduce")) {
+            System.out.println("case,count,round,remaining,full,high,before,after,empty,clear,allocated,reduceNs");
+            Key[] scan = new Key[n];
+            for (int i = 0; i < n; i++) scan[i] = new Key(n + i);
+            for (int i = 3; i < args.length; i++)
+                for (int j = 0; j < rounds; j++) reduce(keys, scan, args[i], j);
+            Reference.reachabilityFence(scan);
+            Reference.reachabilityFence(keys);
+            return;
+        }
         CompletableFuture<Key>[] waits = array(n);
         System.out.println("case,count,round,allocated,live,clear,disposed,loadAlloc,readyLive");
         for (int i = 2; i < args.length; i++) {
