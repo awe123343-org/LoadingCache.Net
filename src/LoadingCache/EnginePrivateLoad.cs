@@ -43,7 +43,8 @@ internal sealed partial class CacheEngine<TKey, TValue>
     {
         shared.Executing = true;
         shared.Started = 1;
-        shared.StartRequested = 1;
+        if (shared is SyncFlight sync)
+            sync.StartRequested = 1;
         var stripe = ForHash(entry.Hash);
         RegisterFlightLocked(shared, entry);
         stripe.Executing--;
@@ -386,7 +387,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
         if (_counters is not null)
         {
             flight.LoadStartTimestamp = timestamp;
-            flight.StatisticsStarted = 1;
+            flight.StatisticsStarted = true;
         }
         return flight;
     }

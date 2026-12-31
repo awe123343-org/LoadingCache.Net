@@ -334,22 +334,28 @@ single-key path commits the outcome and returns admission capacity
 under key ownership. A continuation starting another load can use
 that capacity. Final disposal of the shutdown source runs outside locks.
 
-Committing stores the result or error, freezes the linked caller waits
-and wakes synchronous waiters under the flight monitor. A late task
-view gets that same result before it escapes. Existing task views and
-cancellable waits receive it outside the flight and key locks. Even
-with asynchronous continuations, a scheduling call such as
-`SynchronizationContext.Post` can block the completing thread. A
-shutdown snapshot can help deliver an already committed outcome.
+The flight monitor protects the result, synchronous waiters and an
+initial list of cancellable waits. A fourth distinct registration opens
+up to 16 groups for later joins. Each group has its own monitor and
+list. A thread picks a group only when joining. The callback always
+uses the monitor where it registered. Group creation takes the flight
+monitor and stops at commit.
 
-A caller can cancel a linked wait only before the result commits.
-Unlink under the flight monitor and signal after unlocking. Coalescing
-two equal tokens requires successfully unregistering the outstanding
-callback, since the caller may have reset its cancellation source.
-The flight checks up to 16 linked registrations for reuse. If a search
-exhausts that budget it checks just the head on later calls. An inline
-callback during registration may unlink a waiter anywhere in the list.
-The registering thread then signals that waiter after leaving the monitor.
+Under its monitor a caller can cancel a linked wait only if it observes
+the flight still open. Equal tokens can share a task within a list if
+the outstanding registration can be unregistered. A reset source can
+otherwise reuse a token across request lifetimes. Search at most three
+initial registrations or 16 per group, then check only the head of a
+saturated list. An inline cancellation can unlink anywhere in the list.
+The registering thread signals it after leaving the monitor.
+
+Committing publishes one result or error and wakes synchronous waiters
+under the flight monitor. A late task view replays that result. Delivery
+takes each group monitor briefly to finish synchronising with any join or
+cancellation that saw an open flight. It signals tasks outside all key,
+flight and group locks. Even asynchronous continuations can block the
+producer in `SynchronizationContext.Post`. Lists stay reachable through
+the last signal so a shutdown snapshot can finish delivery.
 
 A shared load checks for buffered work before committing. It first
 requests maintenance, arms the deferred-write timer or uses the

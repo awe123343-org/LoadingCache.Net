@@ -18,8 +18,6 @@ internal sealed partial class CacheEngine<TKey, TValue>
 
         internal int Started;
 
-        internal int StartRequested;
-
         // The owning stripe protects the registry slot. It is never a key or
         // identity. Swapping in the last active flight keeps removal O(1).
         internal uint RegistryHash;
@@ -46,7 +44,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
         // while the flight's timer is being armed, before the user callback
         // is invoked; such a flight must not fabricate duration or outcome
         // statistics from the default timestamp.
-        internal int StatisticsStarted;
+        internal bool StatisticsStarted;
 
         internal int StatisticsRecorded;
 
@@ -77,6 +75,8 @@ internal sealed partial class CacheEngine<TKey, TValue>
     private class SyncFlight(TKey key, PolicyOwner epoch, Func<TKey, TValue>? factory)
         : Flight(key, epoch)
     {
+        internal int StartRequested;
+
         internal virtual TValue Load() => factory!(Key);
     }
 

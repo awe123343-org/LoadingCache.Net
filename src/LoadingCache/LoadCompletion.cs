@@ -16,7 +16,19 @@ internal class LoadCompletion<TValue>
     private bool _canceled;
     private bool _hasWaiters;
     private bool _committed;
-    private bool _manyTokens;
+
+    // Small flights use this monitor and the inline list. Split later
+    // registrations across a bounded set of monitors only after seeing
+    // several independent tokens. Existing callbacks never change locks.
+    private const int GroupCount = 16;
+    private Group?[]? _groups;
+
+    private sealed class Group(LoadCompletion<TValue> owner)
+    {
+        internal readonly LoadCompletion<TValue> Owner = owner;
+        internal Waiter? First;
+        internal bool ManyTokens;
+    }
 
     // A timer may release a reservation on this observation. The
     // selected result alone does not imply that the shared task is terminal.
@@ -50,7 +62,7 @@ internal class LoadCompletion<TValue>
     // A caller with cancellation owns a separate result. Complete it
     // directly so a shared promise does not queue a work item per waiter
     // before that waiter's own asynchronous continuation can run.
-    private sealed class Waiter(LoadCompletion<TValue> owner, CancellationToken token)
+    private sealed class Waiter(object gate, CancellationToken token)
         : TaskCompletionSource<TValue>(TaskCreationOptions.RunContinuationsAsynchronously)
     {
         internal readonly CancellationToken Token = token;
@@ -60,12 +72,14 @@ internal class LoadCompletion<TValue>
 
         internal void Cancel(CancellationToken token)
         {
-            lock (owner)
+            lock (gate)
             {
-                if (owner._committed)
+                var group = gate as Group;
+                var flight = group?.Owner ?? (LoadCompletion<TValue>)gate;
+                if (Volatile.Read(ref flight._committed))
                     return;
                 if (Previous is null)
-                    owner._first = Next;
+                    flight.Head(group) = Next;
                 else
                     Previous.Next = Next;
                 if (Next is not null)
@@ -75,34 +89,39 @@ internal class LoadCompletion<TValue>
             // UnsafeRegister can call back inline while replacing a
             // registration on an already observed task. In that case
             // the registering thread still owns the outer lock.
-            if (!Monitor.IsEntered(owner))
+            if (!Monitor.IsEntered(gate))
                 SetCanceled(token);
         }
     }
+
+    private ref Waiter? Head(Group? group) => ref (group is null ? ref _first : ref group.First);
 
     internal Task<TValue> WaitAsync(CancellationToken token)
     {
         if (!token.CanBeCanceled)
             return SharedTask;
+        var groups = Volatile.Read(ref _groups);
+        var group = groups is null ? null : GetGroup(groups);
+        object gate = (object?)group ?? this;
         Waiter waiter;
-        lock (this)
+        lock (gate)
         {
-            if (_committed)
+            if (Volatile.Read(ref _committed))
                 return SharedTask;
-
-            var candidate = _first;
+            ref var head = ref Head(group);
+            var candidate = head;
             if (candidate is not null && candidate.Token != token)
-                candidate = _manyTokens ? null : FindOther(candidate.Next, token);
+                candidate = FindOther(candidate.Next, group, token);
 
             // A reset can leave the same token with a new lifetime.
             if (candidate is not null && candidate.Registration.Unregister())
                 waiter = candidate;
             else
             {
-                waiter = new Waiter(this, token) { Next = _first };
-                if (_first is not null)
-                    _first.Previous = waiter;
-                _first = waiter;
+                waiter = new Waiter(gate, token) { Next = head };
+                if (head is not null)
+                    head.Previous = waiter;
+                head = waiter;
             }
             // Registration can immediately reenter Cancel. Link first,
             // so the same unlink works when cancellation has already won.
@@ -112,27 +131,53 @@ internal class LoadCompletion<TValue>
             );
             // Only inline cancellation can detach this waiter while
             // registering. Its links are then both clear.
-            if (waiter.Previous is not null || ReferenceEquals(_first, waiter))
+            if (waiter.Previous is not null || ReferenceEquals(head, waiter))
                 return waiter.Task;
         }
         waiter.SetCanceled(token);
         return waiter.Task;
     }
 
-    // Interleaved readers can share a cancellation source even if
-    // another request joined this flight more recently. Once we see
-    // a long queue, keep only the constant-time head check.
-    private Waiter? FindOther(Waiter? current, CancellationToken token)
+    private Group? GetGroup(Group?[] groups)
     {
-        const int MaxSources = 16;
-        int remaining = MaxSources - 1; // The head has already been checked.
+        int index = Environment.CurrentManagedThreadId & (GroupCount - 1);
+        if (Volatile.Read(ref groups[index]) is { } group)
+            return group;
+        // Only install groups before commit. All previously attached
+        // callbacks keep their original monitor, even across expansion.
+        lock (this)
+        {
+            if (_committed)
+                return null;
+            var current = groups[index];
+            if (current is null)
+                Volatile.Write(ref groups[index], current = new Group(this));
+            return current;
+        }
+    }
+
+    // Interleaved readers can share a cancellation source even if
+    // another request joined more recently. Bound the search even if
+    // every caller has its own token. After a list reaches its limit,
+    // only check the head on subsequent joins to that list.
+    private Waiter? FindOther(Waiter? current, Group? group, CancellationToken token)
+    {
+        if (group is null ? _groups is not null : group.ManyTokens)
+            return null;
+        // Keep up to three independent registrations inline. Starting
+        // with the fourth source, spread later joins over the groups.
+        int maxSources = group is null ? 3 : 16;
+        int remaining = maxSources - 1; // The head has already been checked.
         while (current is not null)
         {
             if (current.Token == token)
                 return current;
             if (--remaining == 0)
             {
-                _manyTokens = true;
+                if (group is null)
+                    Volatile.Write(ref _groups, new Group?[GroupCount]);
+                else
+                    group.ManyTokens = true;
                 break;
             }
             current = current.Next;
@@ -202,13 +247,31 @@ internal class LoadCompletion<TValue>
 
     // Even asynchronous continuations can synchronously call the
     // consumer's SynchronizationContext.Post. Dispatch outside both the
-    // key and flight locks. The list is frozen at Commit. A concurrent
-    // shutdown can finish delivery of that same outcome from its snapshot.
+    // key and waiter locks. Leave each list reachable until its last
+    // signal so shutdown can help deliver that same outcome.
     internal void Deliver()
     {
         if (Volatile.Read(ref _mirror) is { } mirror)
             Signal(mirror);
-        var waiter = Volatile.Read(ref _first);
+        DeliverWaiters(Volatile.Read(ref _first), ref _first);
+        if (Volatile.Read(ref _groups) is not { } groups)
+            return;
+        foreach (var group in groups)
+        {
+            if (group is null)
+                continue;
+            // Commit prevents new registrations. Synchronise with one
+            // that already saw an open flight, then post outside locks.
+            Waiter? first;
+            lock (group)
+                first = group.First;
+            DeliverWaiters(first, ref group.First);
+        }
+        Volatile.Write(ref _groups, null);
+    }
+
+    private void DeliverWaiters(Waiter? waiter, ref Waiter? head)
+    {
         if (waiter is null)
             return;
         do
@@ -217,7 +280,7 @@ internal class LoadCompletion<TValue>
             Signal(waiter);
             waiter = waiter.Next;
         } while (waiter is not null);
-        Volatile.Write(ref _first, null);
+        Volatile.Write(ref head, null);
     }
 
     private void Signal(TaskCompletionSource<TValue> mirror)

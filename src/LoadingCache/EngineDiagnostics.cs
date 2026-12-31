@@ -245,7 +245,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
         }
 
         flight.LoadStartTimestamp = _timeProvider.GetTimestamp();
-        Volatile.Write(ref flight.StatisticsStarted, 1);
+        Volatile.Write(ref flight.StatisticsStarted, true);
         RecordCounter(CacheCounterKind.LoadsStarted);
         if (flight.IsRefresh)
         {
@@ -271,7 +271,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
             return false;
         }
 
-        if (Volatile.Read(ref flight.StatisticsStarted) == 0)
+        if (!Volatile.Read(ref flight.StatisticsStarted))
         {
             return false;
         }
