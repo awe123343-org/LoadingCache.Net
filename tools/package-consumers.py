@@ -147,7 +147,12 @@ def main() -> int:
                 ("net11.0", args.runtime11_host),
             ]:
                 binary = directory / "bin/Release" / framework / f"{role}Consumer.dll"
-                run(role + "-" + framework, [host, str(binary)])
+                label = role + "-" + framework
+                run(label, [host, str(binary)])
+                if role == "DI":
+                    lines = (output / f"{label}.log").read_text().splitlines()
+                    if f"TargetFramework: {framework}" not in lines:
+                        raise RuntimeError(f"{label} reported the wrong target framework")
         report["result"] = "passed"
     except (RuntimeError, OSError, KeyError, ValueError) as error:
         report["error"] = str(error)
