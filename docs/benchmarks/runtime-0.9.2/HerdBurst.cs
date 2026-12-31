@@ -4,8 +4,8 @@ using System.Runtime;
 using System.Runtime.InteropServices;
 using LoadingCache;
 
-// Measure registration against known unresolved keys. The optional token
-// is shared by a single worker. Keep backend completion out of the timer.
+// Measure registration against known unresolved keys. Allocate cancellation
+// sources before the workers start and time backend completion separately.
 CultureInfo.CurrentCulture = CultureInfo.InvariantCulture;
 Console.Error.WriteLine(
     $"{RuntimeInformation.FrameworkDescription} server={GCSettings.IsServerGC}"
@@ -14,12 +14,16 @@ int n = int.Parse(args[0], CultureInfo.InvariantCulture);
 int rounds = int.Parse(args[1], CultureInfo.InvariantCulture);
 int workers = int.Parse(args[2], CultureInfo.InvariantCulture);
 int span = int.Parse(args[3], CultureInfo.InvariantCulture);
-bool tokens = args[4] switch
+int sources = args[4] switch
 {
-    "token" => true,
-    "free" => false,
-    _ => throw new ArgumentException("Expected token or free."),
+    "free" => 0,
+    "shared" => 1,
+    "token" => workers,
+    "distinct" => checked(workers * n),
+    _ => throw new ArgumentException("Expected free, shared, token or distinct."),
 };
+bool tokens = sources != 0;
+bool distinct = args[4] == "distinct";
 bool ttl = args[5] switch
 {
     "ttl" => true,
@@ -56,7 +60,7 @@ for (int round = 0; round < rounds; round++)
 
     var views = new Task<Key>[checked(workers * n)];
     var latency = new long[views.Length];
-    var clients = Enumerable.Range(0, workers).Select(_ => new CancellationTokenSource()).ToArray();
+    var clients = Enumerable.Range(0, sources).Select(_ => new CancellationTokenSource()).ToArray();
     using var ready = new CountdownEvent(workers);
     using var go = new ManualResetEventSlim();
     var threads = Enumerable
@@ -64,12 +68,14 @@ for (int round = 0; round < rounds; round++)
         .Select(w => new Thread(() =>
         {
             int offset = w * n;
-            var token = tokens ? clients[w].Token : default;
+            var token = tokens ? clients[sources == 1 ? 0 : w].Token : default;
             ready.Signal();
             go.Wait();
             for (int i = 0; i < n; ++i)
             {
                 Key k = keys[i & (span - 1)];
+                if (distinct)
+                    token = clients[offset + i].Token;
                 long begin = Stopwatch.GetTimestamp();
                 var waiter = cache.GetAsync(k, token).AsTask();
                 latency[offset + i] = Stopwatch.GetTimestamp() - begin;

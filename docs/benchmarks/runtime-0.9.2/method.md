@@ -91,6 +91,11 @@ except for `LiveBytes`. Run secondary controls on .NET 8 Server GC and
 - [GrowthStress](GrowthStress.cs) fills an empty weighted cache and checks
   one existing mapping per 32 inserts. [HerdBurst](HerdBurst.cs) measures
   joining pending keys with loader completion outside the timed interval.
+  Compare `free` waits across runtimes. For .NET also run one cancellation
+  source per worker (`token`), one for all workers (`shared`) and one per
+  join (`distinct`). Create sources before starting the timer. Registration
+  costs count towards elapsed time and allocation. Delivery includes
+  unregistering callbacks and is timed separately.
   [ResetFill](ResetFill.cs) times `Clear` per entry. Keep six rounds.
   [FanBurst](FanBurst.cs) measures groups of concurrent keys with multiple
   callers each, keeping eight rounds. These report medians of window
