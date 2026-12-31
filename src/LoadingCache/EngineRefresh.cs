@@ -682,22 +682,9 @@ internal sealed partial class CacheEngine<TKey, TValue>
                     }
                     else if (ReferenceEquals(entry.RefreshFlight, flight))
                     {
-                        // The failure happened before the new value was
-                        // mutated.  Clear only the exact refresh owner and
-                        // leave the previous value and hard expiration intact.
-                        entry.RefreshFlight = null;
-                        try
-                        {
-                            entry.RecordRefreshFailure(_timeProvider.GetTimestamp());
-                        }
-                        catch
-                        {
-                            // A failing time provider must not strand the
-                            // claimed flight.  The value remains governed by
-                            // its original expiration timestamps.
-                            if (entry is RefreshEntry timed)
-                                timed.HasRefreshFailure = false;
-                        }
+                        // Even a fault before publication can leave a rescued
+                        // value detached from the policy.
+                        requestTimer = FinishFailedRefreshLocked(entry);
                     }
 
                     if (restored)
@@ -728,30 +715,10 @@ internal sealed partial class CacheEngine<TKey, TValue>
                                 entry.RefreshFlight = null;
                             }
                         }
-                        try
+                        if (policyRestored)
                         {
-                            bool expired = IsExpiredForRemovalLocked(entry);
-
-                            if (!expired && policyRestored)
-                                ReattachPolicyLocked(entry);
-                            if (expired)
-                            {
-                                RemoveExpiredEntryLocked(entry);
-                            }
-                            else if (policyRestored && _hasExpiration && _entries.IsCurrent(entry))
-                            {
-                                ScheduleDeadlineLocked(entry);
-                                requestTimer = true;
-                            }
-                            if (policyRestored)
-                            {
-                                entry.PublicationPending = false;
-                            }
-                        }
-                        catch
-                        {
-                            // Freshness is rechecked by the next lookup. Do not
-                            // let a secondary clock failure strand the promise.
+                            requestTimer = FinishFailedRefreshLocked(entry, restored: true);
+                            entry.PublicationPending = false;
                         }
                     }
                 }
@@ -779,15 +746,49 @@ internal sealed partial class CacheEngine<TKey, TValue>
     private bool RefreshChangesPolicy =>
         !HasKeyStripes || _requiresReadTime || _weigher is not null;
 
-    // The refresh kept an expired entry in the directory but not in the policy.
-    // A longer duration can revive the old value before that refresh fails.
-    private bool ReattachPolicyLocked(Entry entry)
+    // The terminal owner holds the key and entry. Failure, timeout and
+    // publication rollback must all honour a concurrent duration extension.
+    private bool FinishFailedRefreshLocked(Entry entry, bool restored = false)
     {
-        if (!entry.PolicyDetached)
+        entry.RefreshFlight = null;
+        bool expired = false;
+        if (_hasExpiration || entry is RefreshEntry)
+        {
+            try
+            {
+                expired = IsExpiredForRemovalLocked(entry, out var sample);
+                if (!restored)
+                    entry.RecordRefreshFailure(sample.Now);
+            }
+            catch (Exception)
+            {
+                // A secondary clock failure cannot replace the terminal outcome.
+                // Leave hard deadlines intact for the next lookup.
+                if (!restored && entry is RefreshEntry timed)
+                    timed.HasRefreshFailure = false;
+            }
+        }
+        if (expired)
+        {
+            RemoveExpiredEntryLocked(entry);
             return false;
-        _entries.SetPolicyDetached(entry, false);
-        PublishPolicyWriteLocked(entry, entry.ResidentWeight);
-        ScheduleDeadlineLocked(entry);
+        }
+        if (entry.PolicyDetached)
+        {
+            _entries.SetPolicyDetached(entry, false);
+            PublishPolicyWriteLocked(entry, entry.ResidentWeight);
+        }
+        else if (!restored)
+            return false;
+
+        if (!_hasExpiration || !_entries.IsCurrent(entry))
+            return false;
+        // Index the original deadline at the last observed time. Reading
+        // the provider again here could strand the already claimed flight.
+        if (!HasKeyStripes)
+            ScheduleExpirationNodeLocked(entry, _expirationNow);
+        else
+            ScheduleDeadlineLocked(entry);
         return true;
     }
 
@@ -849,7 +850,6 @@ internal sealed partial class CacheEngine<TKey, TValue>
     {
         using SynchronousEvictionScope evictionScope = BeginSynchronousEvictionScope();
         bool claimed;
-        bool removeExpired = false;
         bool reattached = false;
         using (EnterFlight(flight, 1))
         {
@@ -862,17 +862,8 @@ internal sealed partial class CacheEngine<TKey, TValue>
                     lock (entry.Sync)
                     {
                         if (IsCurrentRefreshFlightSnapshot(entry, flight))
-                        {
-                            entry.RefreshFlight = null;
-                            entry.RecordRefreshFailure(_timeProvider.GetTimestamp());
-                            removeExpired = IsExpiredForRemovalLocked(entry);
-                            if (removeExpired)
-                                RemoveExpiredEntryLocked(entry);
-                        }
+                            reattached = FinishFailedRefreshLocked(entry);
                     }
-
-                    if (!removeExpired)
-                        reattached = ReattachPolicyLocked(entry);
                 }
             }
         }
