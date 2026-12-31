@@ -417,15 +417,30 @@ internal sealed class WindowTinyLfuEnginePolicy : IDisposable
 
     private void EnableRecentIfEligible()
     {
-        if (
-            _readMode == Buffered
-            && (_unitWeight ? _policy.WindowMaximum : _policy.PositiveWindowCount)
-                >= 2 * RecentCapacity
-        )
+        if (_readMode != Buffered)
+            return;
+
+        // Unit admissions move at most one candidate. Count recent hits
+        // for at most half the window and replay them before transfer.
+        // A single reweigh can still move an entire weighted prefix.
+        int capacity = RecentCapacity;
+        if (_unitWeight)
         {
-            _recent ??= new PolicyEntry?[RecentCapacity];
-            Volatile.Write(ref _readMode, Recent);
+            long half = _policy.WindowMaximum / 2;
+            if (half == 0)
+                return;
+            if (half < RecentCapacity)
+                capacity = 1 << System.Numerics.BitOperations.Log2((uint)half);
         }
+        else if (_policy.PositiveWindowCount < 2 * RecentCapacity)
+            return;
+
+        if (_recent?.Length != capacity)
+        {
+            _recent = new PolicyEntry?[capacity];
+            _nextRecent = 0;
+        }
+        Volatile.Write(ref _readMode, Recent);
     }
 
     // Weight can move a whole prefix of the window into probation. Replay
@@ -517,7 +532,7 @@ internal sealed class WindowTinyLfuEnginePolicy : IDisposable
         if (_readMode == Recent && token.Node is not null)
         {
             _recent![_nextRecent] = token;
-            _nextRecent = (_nextRecent + 1) & (RecentCapacity - 1);
+            _nextRecent = (_nextRecent + 1) & (_recent.Length - 1);
         }
     }
 
@@ -556,7 +571,7 @@ internal sealed class WindowTinyLfuEnginePolicy : IDisposable
             {
                 _recent![_nextRecent] = token;
                 token.BeginObserving();
-                _nextRecent = (_nextRecent + 1) & (RecentCapacity - 1);
+                _nextRecent = (_nextRecent + 1) & (_recent.Length - 1);
             }
             return;
         }
@@ -617,8 +632,9 @@ internal sealed class WindowTinyLfuEnginePolicy : IDisposable
         if (_readMode != Recent)
             return;
         Volatile.Write(ref _readMode, Buffered);
-        for (int i = 0; i < RecentCapacity; i++)
-            ReplayRecentLocked((_nextRecent + i) & (RecentCapacity - 1));
+        int capacity = _recent!.Length;
+        for (int i = 0; i < capacity; i++)
+            ReplayRecentLocked((_nextRecent + i) & (capacity - 1));
     }
 
     internal void OnRemove(PolicyEntry token)
