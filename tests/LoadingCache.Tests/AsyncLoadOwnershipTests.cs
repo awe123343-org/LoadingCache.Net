@@ -6,6 +6,100 @@ public sealed class AsyncLoadOwnershipTests
 {
     private static readonly TimeSpan Timeout = TimeSpan.FromSeconds(15);
 
+    // Scheduling an asynchronous continuation calls Post on the producer.
+    // Its implementation may synchronously wait for an independent write.
+    private sealed class RequestContext(Action posted) : SynchronizationContext
+    {
+        public override void Post(SendOrPostCallback callback, object? state)
+        {
+            posted();
+            base.Post(callback, state);
+        }
+    }
+
+    [Test]
+    [MatrixDataSource]
+    public async Task CompletingARequestPostsAfterReleasingTheKey(
+        [Matrix(false, true)] bool cancellable,
+        [Matrix(false, true)] bool failure
+    )
+    {
+        using var engine = new CacheEngine<int, int>(
+            new CacheEngineOptions<int, int> { MaximumSize = 1024 }
+        );
+        var backend = new TaskCompletionSource<int>(
+            TaskCreationOptions.RunContinuationsAsynchronously
+        );
+        using var caller = new CancellationTokenSource();
+        var request = engine
+            .GetAsync(1, (_, _) => backend.Task, cancellable ? caller.Token : default)
+            .AsTask();
+        var posted = new TaskCompletionSource<bool>(
+            TaskCreationOptions.RunContinuationsAsynchronously
+        );
+        Task<int> response = CapturePost(request, () =>
+            posted.TrySetResult(engine.IsCoordinationLockHeldForTesting)
+        );
+        if (failure)
+        {
+            backend.SetException(new TestException());
+            await FluentActions
+                .Awaiting(() => response.WaitAsync(Timeout))
+                .Should()
+                .ThrowExactlyAsync<TestException>();
+        }
+        else
+        {
+            backend.SetResult(42);
+            (await response.WaitAsync(Timeout)).Should().Be(42);
+        }
+        (await posted.Task.WaitAsync(Timeout)).Should().BeFalse();
+        engine.ReservedLoadCount.Should().Be(0);
+    }
+
+    [Test]
+    public async Task ShutdownCanFinishDeliveryWhileAContinuationIsBeingScheduled()
+    {
+        await using var held = new BlockingTestHook(Timeout);
+        using var caller = new CancellationTokenSource();
+        var flight = new LoadCompletion<int>();
+        var waiter = flight.WaitAsync(caller.Token);
+        var response = CapturePost(flight.SharedTask, held.Invoke);
+        var publish = Task.Run(() => flight.SetResult(35));
+        try
+        {
+            await held.Entered.WaitAsync(Timeout);
+            await caller.CancelAsync();
+            // Model a shutdown snapshot taken before the result won.
+            await Task.Run(flight.SetDisposed).WaitAsync(Timeout);
+            (await waiter.WaitAsync(Timeout)).Should().Be(35);
+        }
+        finally
+        {
+            held.Release();
+            await publish.WaitAsync(Timeout);
+        }
+        (await response.WaitAsync(Timeout)).Should().Be(35);
+        held.TimedOut.Should().BeFalse();
+    }
+
+    private static Task<int> CapturePost(Task<int> request, Action posted)
+    {
+        var prior = SynchronizationContext.Current;
+        try
+        {
+            SynchronizationContext.SetSynchronizationContext(new RequestContext(posted));
+            return AwaitOnRequestContext(request);
+        }
+        finally
+        {
+            SynchronizationContext.SetSynchronizationContext(prior);
+        }
+
+        static async Task<int> AwaitOnRequestContext(Task<int> value) =>
+            await value.ConfigureAwait(true);
+    }
+
     [Test]
     [Arguments(false)]
     [Arguments(true)]

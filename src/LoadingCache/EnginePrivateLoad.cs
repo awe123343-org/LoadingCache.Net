@@ -41,10 +41,11 @@ internal sealed partial class CacheEngine<TKey, TValue>
         RegisterFlightLocked(shared, entry);
         stripe.Executing--;
         stripe.Reserved--;
-        entry.Flight = shared;
-        // Shutdown may already have taken its snapshot of the shared registry.
+        // If shutdown already took its snapshot, finish the new promise
+        // before a reader can attach a continuation to it.
         if (_disposed != 0)
             shared.SetDisposed();
+        entry.Flight = shared;
         return shared;
     }
 

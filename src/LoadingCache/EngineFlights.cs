@@ -354,7 +354,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
 
         using SynchronousEvictionScope evictionScope = BeginSynchronousEvictionScope();
         bool claimed = false;
-        bool delivered = false;
+        bool retiredHere = false;
         bool forceWriteMaintenance = false;
         Entry? publishedEntry = null;
         long publishedRevision = 0;
@@ -421,15 +421,15 @@ internal sealed partial class CacheEngine<TKey, TValue>
                         if (inline && _disposed == 0)
                         {
                             FinishExecutionLocked(flight);
-                            // Shutdown cannot finish while we own the key.
+                            // A caller can supply a SynchronizationContext whose Post
+                            // runs synchronously even for asynchronous continuations.
+                            // Transfer an existing task while we own this publication
+                            // and release the permit before notifying any caller.
                             TryRetireFlightLocked(flight, completing: true);
-                            flight.SetResult(value);
-                            // Ready task readers acquire entry.Sync when no
-                            // completed task is visible. Transfer any mirror
-                            // observed by a pending reader before releasing it.
+                            flight.Commit(value);
                             if (!_weakValues && flight is AsyncFlight)
                                 entry.SharedTask = flight.ExistingTask;
-                            delivered = true;
+                            retiredHere = true;
                         }
                     }
                 }
@@ -438,8 +438,9 @@ internal sealed partial class CacheEngine<TKey, TValue>
                     RecordFlightResult(flight, CacheCounterKind.LoadSuccesses);
             }
 
-            if (delivered)
+            if (retiredHere)
             {
+                flight.Deliver();
                 if (forceWriteMaintenance)
                     evictionScope.Dispatch(force: true);
                 return;
@@ -610,8 +611,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
             canceled = false;
         }
 
-        // Blocking cleanup stays outside cache locks. Keep the registration
-        // visible to disposal until delivery and any deadline cleanup finish.
+        // Finish any blocking cleanup before detaching the reservation.
         if (_loadTimeoutTicks >= 0)
             RetireFlight(flight, underlyingCompleted: true);
 
@@ -621,13 +621,17 @@ internal sealed partial class CacheEngine<TKey, TValue>
             if (_loadTimeoutTicks < 0)
                 FinishExecutionLocked(flight);
             disposeSource = TryRetireFlightLocked(flight, completing: true);
-            if (error is null)
-                flight.SetResult(value);
-            else
-                flight.SetError(error, canceled && flight is AsyncFlight);
+            flight.Commit(value, error, canceled && flight is AsyncFlight);
         }
-        if (disposeSource)
-            _shutdownCts.Dispose();
+        try
+        {
+            flight.Deliver();
+        }
+        finally
+        {
+            if (disposeSource)
+                _shutdownCts.Dispose();
+        }
     }
 
     private void FinishExecutionLocked(Flight flight)

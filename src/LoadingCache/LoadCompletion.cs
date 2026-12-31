@@ -15,9 +15,12 @@ internal class LoadCompletion<TValue>
     private Exception? _error;
     private bool _canceled;
     private bool _hasWaiters;
-    private bool _completed;
+    private bool _committed;
 
-    internal bool IsCompleted => Volatile.Read(ref _completed);
+    // A timer may release a reservation on this observation. The
+    // selected result alone does not imply that the shared task is terminal.
+    internal bool IsCompleted =>
+        Volatile.Read(ref _committed) && ExistingTask is not { IsCompleted: false };
 
     internal Task<TValue>? ExistingTask => Volatile.Read(ref _mirror)?.Task;
 
@@ -34,7 +37,7 @@ internal class LoadCompletion<TValue>
                     var mirror = new TaskCompletionSource<TValue>(
                         TaskCreationOptions.RunContinuationsAsynchronously
                     );
-                    if (_completed)
+                    if (_committed)
                         Signal(mirror);
                     Volatile.Write(ref _mirror, mirror);
                 }
@@ -57,7 +60,7 @@ internal class LoadCompletion<TValue>
         {
             lock (owner)
             {
-                if (owner._completed)
+                if (owner._committed)
                     return;
                 if (Previous is null)
                     owner._first = Next;
@@ -76,7 +79,7 @@ internal class LoadCompletion<TValue>
             return SharedTask;
         lock (this)
         {
-            if (_completed)
+            if (_committed)
                 return SharedTask;
 
             // Equal tokens can span a source reset. Only share the
@@ -109,7 +112,7 @@ internal class LoadCompletion<TValue>
 
     internal bool TryGetResult([MaybeNullWhen(false)] out TValue value)
     {
-        // The acquire pairs with the last write in Complete, including
+        // The acquire pairs with the result commit, including
         // when a multi-word result needs more than one machine load.
         if (IsCompleted && _error is null)
         {
@@ -126,7 +129,7 @@ internal class LoadCompletion<TValue>
             return value;
         lock (this)
         {
-            while (!_completed)
+            while (!_committed)
             {
                 _hasWaiters = true;
                 Monitor.Wait(this);
@@ -146,44 +149,55 @@ internal class LoadCompletion<TValue>
 
     private void Complete(TValue value, Exception? error, bool canceled)
     {
-        Waiter? waiter;
+        Commit(value, error, canceled);
+        Deliver();
+    }
+
+    // Choose the result and wake synchronous callers under ownership.
+    // A late task view can replay it without registering another waiter.
+    internal void Commit(TValue value, Exception? error = null, bool canceled = false)
+    {
         lock (this)
         {
-            if (_completed)
+            if (_committed)
                 return;
-            _value = value;
+            _value = error is null ? value : default!;
             _error = error;
             _canceled = canceled;
-            if (_mirror is not null)
-                Signal(_mirror);
-            waiter = _first;
-            _first = null;
-            Volatile.Write(ref _completed, true);
+            Volatile.Write(ref _committed, true);
             if (_hasWaiters)
                 Monitor.PulseAll(this);
         }
+    }
 
-        // Cancellation now observes the completed owner and cannot
-        // modify this list. Never wait for a running token callback.
-        while (waiter is not null)
+    // Even asynchronous continuations can synchronously call the
+    // consumer's SynchronizationContext.Post. Dispatch outside both the
+    // key and flight locks. The list is frozen at Commit. A concurrent
+    // shutdown can finish delivery of that same outcome from its snapshot.
+    internal void Deliver()
+    {
+        if (Volatile.Read(ref _mirror) is { } mirror)
+            Signal(mirror);
+        var waiter = Volatile.Read(ref _first);
+        if (waiter is null)
+            return;
+        do
         {
             waiter.Registration.Unregister();
             Signal(waiter);
             waiter = waiter.Next;
-        }
+        } while (waiter is not null);
+        Volatile.Write(ref _first, null);
     }
 
     private void Signal(TaskCompletionSource<TValue> mirror)
     {
         if (_error is null)
-            mirror.SetResult(_value);
+            mirror.TrySetResult(_value);
         else if (_canceled && _error is OperationCanceledException cancellation)
-            mirror.SetCanceled(CancellationTokenFor(cancellation));
-        else
-        {
-            mirror.SetException(_error);
+            mirror.TrySetCanceled(CancellationTokenFor(cancellation));
+        else if (mirror.TrySetException(_error))
             _ = mirror.Task.Exception;
-        }
     }
 
     internal static CancellationToken CancellationTokenFor(OperationCanceledException error) =>
