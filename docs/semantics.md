@@ -214,6 +214,8 @@ Statistics default off. Enabled counters are bounded, striped and saturating; ga
 
 `LoadsStarted`, outcomes and total load time count actual delegate invocations. Manual `PutTask` does not invent one, although a cache-owned deadline can still count a timeout. Explicit refresh uses refresh counters; joining a flight also records miss/coalescing. Bulk request counts are per deduplicated requested key, backend counts per invocation. `Evictions` counts capacity removals (size/weight/memory pressure), with other causes separate.
 
+Total load time estimates backend work. For a successful unshared load that completes synchronously on the system clock, the end sample follows the loader, weigher and expiry callbacks. It also starts the value's age, before waiting for publication. Shared completions and custom clocks can include publication work. Measure caller latency separately.
+
 Disabled public cumulative counters are zero; in-flight/backlog gauges remain meaningful. Metrics-only mode may maintain internal counters while public cumulative statistics stay hidden. `InFlightLoads` excludes unstarted reservations and cleanup after execution retirement. Use the reservation count to check outstanding work. Read/write backlog is approximate and includes pending recent hits. Full reliable writes drain and retry without silently dropping events. Read drop totals combine terminal Full/Failed/Shutdown once, not each CAS retry. Snapshot aggregation avoids double-counting rings shared across expanded tables. Zero hidden counters do not mean no read events were dropped. Labels contain bounded cache/cause/status dimensions, never keys, tenants or content.
 
 ## Policy views

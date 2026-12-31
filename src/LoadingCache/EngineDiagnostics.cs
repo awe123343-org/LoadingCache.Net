@@ -285,11 +285,11 @@ internal sealed partial class CacheEngine<TKey, TValue>
         return true;
     }
 
-    private void RecordDuration(long start)
+    private void RecordDuration(long start, long? end = null)
     {
         try
         {
-            long now = _timeProvider.GetTimestamp();
+            long now = end ?? _timeProvider.GetTimestamp();
             TimeSpan elapsed = _timeProvider.GetElapsedTime(start, now);
             if (elapsed >= TimeSpan.Zero)
             {

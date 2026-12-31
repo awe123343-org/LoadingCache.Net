@@ -64,6 +64,12 @@ internal sealed partial class CacheEngine<TKey, TValue>
         return start;
     }
 
+    // Sample when the loader and its value callbacks are done. On the
+    // system clock this ends the measurement before publication can block
+    // on a key or eviction. The same sample starts the new entry's age.
+    private long FinishLoadTimestamp() =>
+        _counters is null ? GetPublicationTimestamp() : _timeProvider.GetTimestamp();
+
     private TValue RunPrivateLoad(Entry entry, Func<TKey, TValue> factory)
     {
         long start = 0;
@@ -82,7 +88,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
                 throw new InvalidOperationException("The loading delegate returned a null value.");
             weight = ComputeWeight(entry.StrongKey, value);
             duration = ComputeCreateDuration(entry.StrongKey, value);
-            timestamp = GetPublicationTimestamp();
+            timestamp = FinishLoadTimestamp();
         }
         catch (Exception error)
         {
@@ -152,7 +158,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
                     entry,
                     value,
                     1,
-                    GetPublicationTimestamp(),
+                    FinishLoadTimestamp(),
                     TimeSpan.MaxValue,
                     start
                 );
@@ -197,7 +203,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
         {
             weight = ComputeWeight(entry.StrongKey, value);
             duration = ComputeCreateDuration(entry.StrongKey, value);
-            timestamp = GetPublicationTimestamp();
+            timestamp = FinishLoadTimestamp();
         }
         catch (Exception error)
         {
@@ -230,6 +236,85 @@ internal sealed partial class CacheEngine<TKey, TValue>
         long start
     )
     {
+        // A striped publication with no handoff completes under the key.
+        // Reserve room for publication and for removal on rollback.
+        if (!HasKeyStripes || _fixedAlarm is not null || _evictionListener is not null)
+            return CompleteWithDelivery(entry, value, weight, timestamp, duration, start);
+
+        Flight shared;
+        uint hash = entry.Hash;
+        using (EnterKey(hash, 2))
+        {
+            if (CanPublishPrivate(entry))
+            {
+                PublishPrivateLocked(entry, value, weight, timestamp, duration, start, null);
+                RecordPrivateSuccess(start, timestamp);
+                ReleasePrivateLocked(hash);
+                ThrowIfDisposed();
+                return null;
+            }
+            shared = ShareRunningLocked(entry, start);
+        }
+        CompleteSuccess(shared, value, (weight, duration), false);
+        return shared;
+    }
+
+    // Even a detached private load can have gained an observer. A shared
+    // flight owns completion in that case, regardless of current membership.
+    private bool CanPublishPrivate(Entry entry) =>
+        entry.IsPrivateLoadRunning
+        && _disposed == 0
+        && !entry.Retired
+        && entry.Epoch == _epoch
+        && _testHooks
+            is not (
+                { BeforePublish: not null }
+                or { BeforeReadyPublish: not null }
+                or { BeforeEntryPublicationCommit: not null }
+                or { BeforeCompletion: not null }
+            );
+
+    private long PublishPrivateLocked(
+        Entry entry,
+        TValue value,
+        long weight,
+        long timestamp,
+        TimeSpan duration,
+        long start,
+        EvictionScope? delivery
+    )
+    {
+        uint hash = entry.Hash;
+        try
+        {
+            entry.PublicationPending = true;
+            entry.SetPublication(value, false, weight, timestamp, duration);
+            long revision = entry.PublicationRevision;
+            if (delivery is not null)
+                entry.CaptureDelivery(delivery);
+            PublishReadyLocked(entry, value, timestamp);
+            return revision;
+        }
+        catch
+        {
+            if (delivery is not null)
+                entry.EndPrivateDelivery(delivery);
+            RecordPrivateFailure(start);
+            ReleasePrivateLocked(hash);
+            RemoveCurrentEntryLocked(entry);
+            throw;
+        }
+    }
+
+    private Flight? CompleteWithDelivery(
+        Entry entry,
+        TValue value,
+        long weight,
+        long timestamp,
+        TimeSpan duration,
+        long start
+    )
+    {
         Flight? shared = null;
         bool force = false;
         using SynchronousEvictionScope evictionScope = BeginSynchronousEvictionScope(
@@ -240,56 +325,30 @@ internal sealed partial class CacheEngine<TKey, TValue>
         long rollbackRevision = 0;
         using (EnterPublication(hash, out force))
         {
-            // All removals retire this identity. A helper may have taken
-            // over its completion, even if the mapping has since changed.
-            if (
-                !entry.IsPrivateLoadRunning
-                || _disposed != 0
-                || entry.Retired
-                || entry.Epoch != _epoch
-                || _testHooks
-                    is { BeforePublish: not null }
-                        or { BeforeReadyPublish: not null }
-                        or { BeforeEntryPublicationCommit: not null }
-                        or { BeforeCompletion: not null }
-            )
+            if (!CanPublishPrivate(entry))
                 shared = ShareRunningLocked(entry, start);
             else
             {
-                // The same release stores as a ready Put guard the first
-                // value and exclude resident writers until policy commit.
-                long revision;
-                try
-                {
-                    entry.PublicationPending = true;
-                    entry.SetPublication(value, false, weight, timestamp, duration);
-                    revision = entry.PublicationRevision;
-                    if (evictionScope.PendingDelivery is { } scope && entry.IsAsyncPrefix)
-                    {
-                        delivery = scope;
-                        entry.CaptureDelivery(scope);
-                    }
-                    PublishReadyLocked(entry, value, timestamp);
-                }
-                catch
-                {
-                    if (delivery is not null)
-                        entry.EndPrivateDelivery(delivery);
-                    RecordPrivateResult(start, CacheCounterKind.LoadFailures);
-                    ReleasePrivateLocked(hash);
-                    RemoveCurrentEntryLocked(entry);
-                    throw;
-                }
-
+                if (entry.IsAsyncPrefix)
+                    delivery = evictionScope.PendingDelivery;
+                long revision = PublishPrivateLocked(
+                    entry,
+                    value,
+                    weight,
+                    timestamp,
+                    duration,
+                    start,
+                    delivery
+                );
                 if (delivery is not null)
-                    RecordPrivateResult(start, CacheCounterKind.LoadSuccesses);
+                    RecordPrivateSuccess(start, timestamp);
                 else if (HasKeyStripes || !_policy.HasPendingWrites)
                 {
                     // Confirm only after publishing the journal record
                     // and lowering any earlier alarm bound.
                     if (_fixedAlarm is not { } alarm || IsAlarmConfirmed(alarm))
                     {
-                        RecordPrivateResult(start, CacheCounterKind.LoadSuccesses);
+                        RecordPrivateSuccess(start, timestamp);
                         ReleasePrivateLocked(hash);
                         ThrowIfDisposed();
                         return null;
@@ -302,7 +361,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
                         entry.KeepIdentityLocked();
                         rollbackRevision = revision;
                     }
-                    RecordPrivateResult(start, CacheCounterKind.LoadSuccesses);
+                    RecordPrivateSuccess(start, timestamp);
                 }
             }
         }
@@ -340,7 +399,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
                     shared = delivery.Observer;
                 }
                 else if (_fixedAlarm is null)
-                    RecordPrivateResult(start, CacheCounterKind.LoadSuccesses);
+                    RecordPrivateSuccess(start, timestamp);
                 if (shared is null)
                     ReleasePrivateLocked(hash);
                 if (rollbackRevision != 0)
@@ -363,12 +422,24 @@ internal sealed partial class CacheEngine<TKey, TValue>
         return null;
     }
 
-    private void RecordPrivateResult(long start, CacheCounterKind outcome)
+    private void RecordPrivateSuccess(long start, long publishedAt)
+    {
+        if (_counters is null)
+            return;
+        // Retain custom providers' sample order and fault isolation.
+        RecordDuration(
+            start,
+            ReferenceEquals(_timeProvider, TimeProvider.System) ? publishedAt : null
+        );
+        RecordCounter(CacheCounterKind.LoadSuccesses);
+    }
+
+    private void RecordPrivateFailure(long start)
     {
         if (_counters is not null)
         {
             RecordDuration(start);
-            RecordCounter(outcome);
+            RecordCounter(CacheCounterKind.LoadFailures);
         }
     }
 
