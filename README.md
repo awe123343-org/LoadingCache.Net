@@ -11,11 +11,12 @@ single-flight loading, expiration and refresh. The core uses only the BCL. Loadi
 One managed package targets `net8.0` and can be used by .NET 8, .NET 10 and .NET 11
 applications. DI integration is an optional separate package.
 
-**0.9.1 · Experimental.** The public API matches 0.9.0. Weighted caches
-adapt to changing demand sooner. Fixed expiry uses less memory for
-strong entries without automatic refresh. See the [changelog](https://github.com/awe123343-org/LoadingCache.Net/blob/v0.9.1/CHANGELOG.md)
+**0.9.2 · Experimental.** The public API matches 0.9.1. This version
+reduces memory use and the cost of sharing a load. Weighted caches
+can choose different victims when one heavy entry competes with
+several residents. See the [changelog](https://github.com/awe123343-org/LoadingCache.Net/blob/v0.9.2/CHANGELOG.md)
 for behaviour changes. When upgrading from 0.2 or earlier, follow the
-[migration guide](https://github.com/awe123343-org/LoadingCache.Net/blob/v0.9.1/docs/migration-0.5.md)
+[migration guide](https://github.com/awe123343-org/LoadingCache.Net/blob/v0.9.2/docs/migration-0.5.md)
 and rebuild your application.
 
 [Quick start](#quick-start) · [Features](#features) ·
@@ -24,14 +25,14 @@ and rebuild your application.
 
 ## Quick start
 
-Install the [core package](https://www.nuget.org/packages/LoadingCache.Net/0.9.1).
+Install the [core package](https://www.nuget.org/packages/LoadingCache.Net/0.9.2).
 
 ```sh
-dotnet add package LoadingCache.Net --version 0.9.1
+dotnet add package LoadingCache.Net --version 0.9.2
 ```
 
-For [DI integration](https://github.com/awe123343-org/LoadingCache.Net/blob/v0.9.1/docs/dependency-injection.md),
-install [LoadingCache.Net.Extensions.DependencyInjection](https://www.nuget.org/packages/LoadingCache.Net.Extensions.DependencyInjection/0.9.1)
+For [DI integration](https://github.com/awe123343-org/LoadingCache.Net/blob/v0.9.2/docs/dependency-injection.md),
+install [LoadingCache.Net.Extensions.DependencyInjection](https://www.nuget.org/packages/LoadingCache.Net.Extensions.DependencyInjection/0.9.2)
 at the same version.
 
 ```csharp
@@ -137,9 +138,11 @@ One adaptive policy selects victims across the cache. Most configurations
 update independent keys concurrently. Bulk loaders, weak references,
 owned values and prompt variable expiration still share a writer.
 
-The [Server GC benchmarks](docs/benchmarks/reuse-0.9.1/README.md)
-compare 0.9.1 with 0.9.0 and Caffeine on weighted traffic, changes in
-demand and variable expiration. See [release status](docs/release-readiness.md)
+The [Server GC results](docs/benchmarks/runtime-0.9.2/README.md)
+compare 0.9.2 with 0.9.1 and Caffeine on weighted traffic, loading,
+expiration and writer latency. They also cover retained memory,
+miss rates and HTTP requests to a service with a separate origin.
+See [release status](docs/release-readiness.md)
 for platform coverage and open 1.0 requirements.
 
 ## Development
