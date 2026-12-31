@@ -210,7 +210,17 @@ Publication, retirement and `Updating` checks still precede any coalescing decis
 
 Stable replacement requires strong references and no flight. An untimed weight change also requires striped ownership and an immediate policy claim under the key. A selected victim, a busy policy or an oversized value takes physical replacement. Update the value, revision and task view under entry ownership. Old recency events still describe continuous residency. Dictionary, pressure and rollback operations must validate the value revision.
 
-Timed renewal requires a live striped mapping, unchanged weight and no automatic refresh, detachment or pending publication. With fixed durations the key and entry owners release a new publication revision or snapshot. The previous recorded times stay valid lower bounds. Maintenance takes the key and follows the current clocks. A selected victim is physically replaced. Expired-read cleanup and a late refresh cannot remove or overwrite a newer publication.
+An independent writer can renew a fixed TTL or TTI under the entry monitor
+when the value has an atomic representation or a publication snapshot.
+It needs a live mapping, unchanged weight, the system clock and no removal
+listener, expiration scheduler, automatic refresh or active transform.
+The directory probe retains the matching identity. A miss or conflict
+retries under the key before any structural change. The writer rechecks
+the epoch, publication, flight, eviction and expiry under the entry
+monitor. A committed expiration claim stays closed even after an extension.
+The new revision or snapshot publishes the value and timestamps together.
+Earlier index times remain lower bounds. Maintenance takes the key and
+rechecks the current clocks under the same entry monitor.
 
 A variable Put can renew under the entry monitor alone when the previous
 schedule covers the new deadline. It takes the expiry callback outside

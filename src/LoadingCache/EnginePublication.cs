@@ -1,4 +1,3 @@
-using System.Diagnostics.CodeAnalysis;
 using LoadingCache.Diagnostics;
 using LoadingCache.Policy;
 
@@ -61,18 +60,14 @@ internal sealed partial class CacheEngine<TKey, TValue>
 
         uint hash = _entries.Hash(key);
         if (
-            _useConcurrentResidentWrites
-            && TryReplaceResidentValueWithoutGate(
-                key,
-                hash,
-                value,
-                weight,
-                out Entry? replacementPolicyToken
-            )
+            _canReplaceUnderEntry
+            && _entries.TryGetReplacement(key, hash, out Entry? candidate)
+            && Volatile.Read(ref candidate.IsReady)
+            && TryReplaceResidentValueWithoutGate(key, candidate, value, weight)
         )
         {
             // Replacements in this partition publish only a read observation.
-            _policy.OnAccess(replacementPolicyToken!);
+            _policy.OnAccess(candidate);
             return;
         }
         using SynchronousEvictionScope evictionScope = BeginSynchronousEvictionScope();
@@ -91,6 +86,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
             return;
         }
 
+        Entry? replacementPolicyToken;
         bool forceWriteMaintenance;
         using (EnterPublication(hash, out forceWriteMaintenance))
         {
@@ -250,7 +246,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
         // validated the old epoch and still needs the ownership handoff.
         foreach (Entry entry in detached)
         {
-            if (aggregateRemovals && !_useConcurrentResidentWrites)
+            if (aggregateRemovals && !_useUntimedResidentWrites)
                 continue;
             lock (entry.Sync)
             {
@@ -301,7 +297,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
         if (HasKeyStripes && ForHash(entry.Hash).Buffered)
             entry.BeginObserving();
         entry.PublicationPending = true;
-        if (_useConcurrentResidentWrites && _testHooks?.BeforeEntryPublicationCommit is null)
+        if (_useUntimedResidentWrites && _testHooks?.BeforeEntryPublicationCommit is null)
         {
             // Initial state precedes Insert's release. No expiry or reference
             // metadata can change here. A concurrent replacement either
@@ -351,22 +347,15 @@ internal sealed partial class CacheEngine<TKey, TValue>
             RemoveCurrentEntryLocked(existing, RemovalCause.Replaced, replacement: replacement);
     }
 
-    // This partition has no time/reference/removal/ownership or bulk-ledger work. Only
-    // this entry is owned while committing; policy transport and counters run after release.
+    // A same-weight resident replacement keeps this identity and has
+    // no retirement callback. Offer policy feedback after release.
     private bool TryReplaceResidentValueWithoutGate(
         TKey key,
-        uint hash,
+        Entry entry,
         TValue value,
-        long weight,
-        [NotNullWhen(true)] out Entry? policyToken
+        long weight
     )
     {
-        policyToken = null;
-        if (!_entries.TryGetValue(key, hash, out Entry? entry) || !Volatile.Read(ref entry.IsReady))
-        {
-            return false;
-        }
-
         lock (entry.Sync)
         {
             if (
@@ -387,9 +376,18 @@ internal sealed partial class CacheEngine<TKey, TValue>
             // retired under this monitor, including the directory-wide Clear.
             // Missing snapshots are fenced by structural-removal history. Preserve
             // logical same-key mutation detection without a global sequence write.
-            MarkDictionaryTransformScopeMutation(key);
-            ReplaceStrongValueLocked(entry, value);
-            policyToken = entry;
+            if (_requiresReadTime)
+            {
+                // A transform's comparer can run user code. Fall back to
+                // normal key ownership before checking its logical scope.
+                if (TransformContext.Value is not null || !TryRenewFixedLocked(entry, value))
+                    return false;
+            }
+            else
+            {
+                MarkDictionaryTransformScopeMutation(key);
+                ReplaceStrongValueLocked(entry, value);
+            }
         }
 
         RecordRemovalCounter(RemovalCause.Replaced);
@@ -443,21 +441,8 @@ internal sealed partial class CacheEngine<TKey, TValue>
                 retiredValue = entry.ImmutableStrongValue;
                 if (_requiresReadTime)
                 {
-                    var sample = SampleExpiration();
-                    if (
-                        entry.IsEvicted
-                        || entry.PublicationRevision == long.MaxValue
-                        || IsExpired(entry, sample)
-                    )
+                    if (!TryRenewFixedLocked(entry, value))
                         return false;
-
-                    // The previous timestamps remain safe lower bounds.
-                    // Maintenance checks the renewed ages under this key.
-                    ((TimedEntry)entry).RenewFixed(value, sample.Now);
-                    // Coordinated writes service due deadlines directly.
-                    // The current index visit can stay at its earlier time.
-                    if (!HasKeyStripes && _hasExpiration)
-                        AdvanceExpirationLocked(sample.Now);
                 }
                 else
                 {
@@ -491,6 +476,29 @@ internal sealed partial class CacheEngine<TKey, TValue>
             if (reweigh)
                 Monitor.Exit(_gate);
         }
+    }
+
+    private bool TryRenewFixedLocked(Entry entry, TValue value)
+    {
+        var timed = (TimedEntry)entry;
+        // Expiration can already have claimed this mapping without
+        // unlinking it yet. A duration change cannot undo that decision.
+        if (
+            timed.DeadlineVersion <= 0
+            || timed.PublicationRevision == long.MaxValue
+            || timed.IsEvicted
+        )
+            return false;
+        var sample = SampleExpiration();
+        if (IsExpired(timed, sample))
+            return false;
+
+        // The previous timestamps remain safe lower bounds. Each visit
+        // rechecks the current ages under the same entry monitor.
+        timed.RenewFixed(value, sample.Now);
+        if (!HasKeyStripes && _hasExpiration)
+            AdvanceExpirationLocked(sample.Now);
+        return true;
     }
 
     private void ReplaceStrongValueLocked(Entry entry, TValue value)
@@ -760,7 +768,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
     private void RetireVictim(Entry entry)
     {
         RemovalCause cause = _weigher is null ? RemovalCause.Size : RemovalCause.Weight;
-        if (_useConcurrentResidentWrites && _testHooks?.BeforeEntryMutationCommit is null)
+        if (_useUntimedResidentWrites && _testHooks?.BeforeEntryMutationCommit is null)
         {
             // The policy owner already unlinked this exact victim. Under
             // entry ownership revoke the current mapping and any refresh.

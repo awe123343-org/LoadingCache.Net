@@ -30,7 +30,8 @@ internal sealed partial class CacheEngine<TKey, TValue> : IDisposable
     private readonly CoarseExpirationClock? _coarseExpirationClock;
     private readonly bool _requiresReadTime;
     private readonly bool _useAtomicResidentReads;
-    private readonly bool _useConcurrentResidentWrites;
+    private readonly bool _useUntimedResidentWrites;
+    private readonly bool _canReplaceUnderEntry;
     private readonly bool _useFixedResidentReads;
     private readonly bool _immutableWeakReads;
     private readonly bool _useFixedWriteSnapshots;
@@ -325,7 +326,7 @@ internal sealed partial class CacheEngine<TKey, TValue> : IDisposable
             : int.MaxValue;
         // An eviction listener observes the value at retirement. A
         // replacement itself is visible only to a removal listener.
-        _useConcurrentResidentWrites =
+        _useUntimedResidentWrites =
             !options.SupportsBulkLoading
             && !_requiresReadTime
             && (independent || options.EvictionListener is null)
@@ -336,6 +337,20 @@ internal sealed partial class CacheEngine<TKey, TValue> : IDisposable
                     OnValueRetired: null,
                     RemovalListener: null,
                 };
+        // A fixed renewal moves the next visit forward. Only the value,
+        // task view and timestamps change, all under the entry monitor.
+        // Keep structural publication and victim retirement on the timed path.
+        _canReplaceUnderEntry =
+            _useUntimedResidentWrites
+            || (
+                independent
+                && _useFixedResidentReads
+                && !_hasAutomaticRefresh
+                && (_useFixedWriteSnapshots || Entry.SupportsAtomicStrongValue)
+                && !options.EnableExpirationScheduler
+                && options.RemovalListener is null
+                && ReferenceEquals(_timeProvider, TimeProvider.System)
+            );
         // Workstation collects the surviving window frequently during churn.
         // Server GC amortizes allocation across heaps and measured faster with
         // fresh identities. Keep the process's own collector and settings.

@@ -262,6 +262,16 @@ internal sealed partial class CacheEngine<TKey, TValue>
             return false;
         }
 
+        // A miss takes the key and probes again before it can publish.
+        // A concurrent resize or unlink need not be retried here.
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal bool TryGetReplacement(TKey key, uint hash, [NotNullWhen(true)] out Entry? entry)
+        {
+            var table = Volatile.Read(ref _buckets);
+            entry = Search(table, null, 0, key, hash, out int generation);
+            return entry is not null && entry.TryKeepIdentity(generation);
+        }
+
         // The caller must validate the snapshot or retain this generation
         // before letting an entry escape. Both read modes share one probe.
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -315,7 +325,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
 
         private Entry? Search(
             Entry?[] table,
-            Entry first,
+            Entry? first,
             int seen,
             TKey key,
             uint hash,
