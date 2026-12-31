@@ -7,6 +7,132 @@ public sealed class ConcurrentMutationTests
     private static readonly TimeSpan Watchdog = TimeSpan.FromSeconds(10);
 
     [Test]
+    public async Task AFullJournalReleasesExactlyItsWrappedPrefix()
+    {
+        // A 512-slot budget over 16 stripes on every processor count.
+        var gates = new Gates();
+        using var cache = Create(gates, maximum: 16_384);
+        await using var held = new BlockingTestHook(Watchdog);
+        gates.Maintenance = held.Invoke;
+        Task maintenance = Start(cache.CleanUp);
+        Task writer = Task.CompletedTask;
+        try
+        {
+            await held.Entered.WaitAsync(Watchdog);
+            var filled = new TaskCompletionSource(
+                TaskCreationOptions.RunContinuationsAsynchronously
+            );
+            writer = Start(() =>
+            {
+                for (int i = 0; i < 16; i++)
+                {
+                    cache.Put(2, i);
+                    cache.Invalidate(2).Should().BeTrue();
+                }
+                filled.SetResult();
+                cache.Put(2, 42);
+            });
+            await gates.Full.Task.WaitAsync(Watchdog);
+            filled.Task.IsCompletedSuccessfully.Should().BeTrue();
+            writer.IsCompleted.Should().BeFalse();
+        }
+        finally
+        {
+            held.Release();
+            await Task.WhenAll(maintenance, writer).WaitAsync(Watchdog);
+        }
+
+        held.TimedOut.Should().BeFalse();
+        cache.CleanUp();
+        var stats = cache.GetPolicyWriteBufferStatistics();
+        stats.Enqueued.Should().Be(33);
+        stats.Dequeued.Should().Be(stats.Enqueued);
+        cache.TryGet(2, out int value).Should().BeTrue();
+        value.Should().Be(42);
+        Check(cache);
+    }
+
+    [Test]
+    public async Task InterruptedReplayReturnsOnlyTheAppliedSlots()
+    {
+        var gates = new Gates();
+        int reads = 0;
+        using var cache = Create(gates, maximum: 16_384, onReplay: () =>
+        {
+            if (++reads == 3)
+                throw new InvalidOperationException("interrupted replay");
+        });
+        await WhilePolicyBusy(cache, gates, () =>
+        {
+            for (int i = 0; i < 16; i++)
+            {
+                cache.Put(2, i);
+                cache.Invalidate(2).Should().BeTrue();
+            }
+        });
+
+        Action clean = cache.CleanUp;
+        clean.Should().ThrowExactly<InvalidOperationException>().WithMessage("interrupted replay");
+        cache.GetPolicyWriteBufferStatistics().Queued.Should().Be(30);
+
+        // The next publisher needs both released slots for commit and rollback.
+        cache.Put(2, 42);
+        gates.Full.Task.IsCompleted.Should().BeFalse();
+        cache.GetPolicyWriteBufferStatistics().Queued.Should().Be(31);
+        Check(cache);
+        cache.GetPolicyWriteBufferStatistics().Dequeued.Should().Be(33);
+        cache.TryGet(2, out int value).Should().BeTrue();
+        value.Should().Be(42);
+    }
+
+    [Test]
+    public async Task AWriterCanReplayARefillWithoutAnotherHandoff()
+    {
+        var gates = new Gates();
+        await using var replay = new BlockingTestHook(Watchdog);
+        Action? pause = null;
+        using var cache = Create(gates, maximum: 65_536, onReplay: () =>
+            Interlocked.Exchange(ref pause, null)?.Invoke()
+        );
+
+        // Start a journal for this key and drain the setup records.
+        await WhilePolicyBusy(cache, gates, () =>
+        {
+            cache.Put(2, 0);
+            cache.Invalidate(2);
+        });
+        cache.CleanUp();
+        pause = replay.Invoke;
+        var writer = Start(() =>
+        {
+            for (int i = 0; i < 64 && !replay.Entered.IsCompleted; i++)
+            {
+                cache.Put(2, i);
+                cache.Invalidate(2).Should().BeTrue();
+            }
+        });
+        try
+        {
+            await replay.Entered.WaitAsync(Watchdog);
+            // The policy owner has captured the old identities. An independent
+            // caller can already publish the next one into the same stripe.
+            await Start(() => cache.GetOrAdd(2, static _ => 99).Should().Be(99))
+                .WaitAsync(Watchdog);
+        }
+        finally
+        {
+            replay.Release();
+            await writer.WaitAsync(Watchdog);
+        }
+
+        replay.TimedOut.Should().BeFalse();
+        cache.GetPolicyWriteBufferStatistics().Queued.Should().Be(0);
+        cache.TryGet(2, out int result).Should().BeTrue();
+        result.Should().Be(99);
+        Check(cache);
+    }
+
+    [Test]
     public async Task ABufferedStripeLeavesTheServerPoolBehind()
     {
         const int capacity = 4096;
@@ -842,7 +968,8 @@ public sealed class ConcurrentMutationTests
         int? limit = null,
         int maximum = 256,
         IEqualityComparer<int>? comparer = null,
-        int? pending = null
+        int? pending = null,
+        Action? onReplay = null
     ) =>
         new(
             new CacheEngineOptions<int, int>
@@ -857,6 +984,7 @@ public sealed class ConcurrentMutationTests
                 {
                     WritePacingClock = gates.Clock,
                     InitialWriteCursor = int.MaxValue - 3,
+                    BetweenPolicyStateReads = onReplay,
                     AfterFlightInstalled = () =>
                         Interlocked.Exchange(ref gates.Installed, null)?.Invoke(),
                     BeforeWriteDeadlineDrain = () =>

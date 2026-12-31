@@ -105,7 +105,7 @@ the victim's stripe and then its entry. A writer that already owns one
 key can try policy once without waiting. Only the winner can lock another
 stripe. A losing writer publishes to its journal and releases the key
 before any blocking wait, growth or scheduling. A producer can notice a
-new journal grant while another thread replays a captured batch. An
+new journal grant while another thread still owns the policy gate. An
 unlocked sample of the two cursors can only trigger a retry. The producer
 must reacquire the stripe and verify capacity and disposal before use.
 Entry-only readers and
@@ -156,7 +156,7 @@ occupant. Clear and
 disposal tear down the directory, both fixed indexes, any wheel links
 and pending continuations. An expiration pass normally visits up to
 128 candidates. During a captured write batch, fixed expiry can visit
-up to 1,024. Only journals with captured work contribute to that
+up to 2,048. Only journals with captured work contribute to that
 budget. Teardown can visit every entry.
 
 The policy owner installs a variable wheel visit while holding the entry
@@ -460,14 +460,26 @@ entry under its own key lock. Replacement under the same key cannot be
 retired in its place.
 
 Each ring has a captured part and a producer part. The policy owner
-captures all published tails before consuming any of them. The owner
-replays up to 256 available reads before admission and checks the
+captures all published tails before consuming any of them. Journals with
+fewer than 32 slots grant the next half at capture. In a larger journal
+the writer can use every free slot. A captured change keeps its slot
+until the owner finishes retiring victims across all stripes. This
+keeps both batches within the same space bound while the first batch's
+victims still occupy directory slots. An interrupted pass releases
+only the applied prefix. Clear resets every cursor to the same tail.
+
+After a voluntary drain, a refill on the initiating stripe lets the
+current writer serve another batch under the same policy lock. The
+writer stops after 32 batches or at the first pass without a refill.
+Small journals and synchronous eviction delivery keep a single pass.
+This limit applies to voluntary help. A cleanup can drain all prior work.
+The owner replays up to 256 available reads before admission and checks the
 adaptive sample at the end of each batch, including inline publication.
 A writer reserves space for up to two changes before mutating. After
 release it can help or arm a shared one-shot 1 ms timer. The deadline
 remains claimed until its callback owns policy, then a CAS disarms it
 before reading published tails. See [ADR 0019](adr/0019-independent-key-writes.md)
-for the cursor protocol and [resource bounds](resource-model.md) for the
+for the original cursor protocol and [resource bounds](resource-model.md) for the
 capacity formula. Continuous writes can race a policy view. Quiescent
 cleanup reconciles all prior publications.
 

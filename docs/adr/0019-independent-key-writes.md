@@ -80,13 +80,23 @@ consumers. A producer stores the identity, then publishes `Tail` with
 `Interlocked.Exchange`. The consumer reads that tail with acquire
 ordering and release-writes `Cut` before it replays any stripe. It
 processes `[Head, Cut)` and clears each reference. Producers can fill
-`[Cut, Tail)` in parallel. Each range has at most half the slots, so a
-slow consumer cannot be overwritten, even across signed cursor wrap.
-A pass takes at most `B / 2` new changes and one bounded read batch.
-Adaptation is checked at that boundary, even under uninterrupted writes
-with no explicit cleanup.
+`[Cut, Tail)` in parallel. Each pass includes one bounded read batch
+and checks adaptation even under uninterrupted writes.
+
+In 0.9.2, only journals smaller than 32 slots retain the original
+half-ring limit on each range. Larger ones allow a burst to fill every
+unused slot. Producers measure occupancy from `Released` to `Tail`.
+The consumer advances `Head` after applying and clearing a prefix,
+then publishes it as `Released` after handling all stripes' victims.
+This keeps admission and victim retirement within the same total B
+slots even when keys hash to different stripes. The largest pass is B
+changes. All cursor differences use unchecked subtraction across wrap.
 
 A producer with a quarter ring waiting tries to help after unlocking.
+When the same stripe refills during replay, a helper with a larger
+journal and no synchronous listener can retain the lock for up to
+32 passes in total. This reduces handoffs among concurrent writers.
+It can also lengthen an individual wait for the policy lock.
 A producer without enough space releases the key and checks for a new
 grant before waiting for policy. A shared load completion checks once
 more after a 1 ms timed wait so all its callers can benefit from space

@@ -175,11 +175,11 @@ publication. Execution limits, shutdown, shared completion and recursion
 detection across logical contexts still apply. A lookup capable of
 retiring an expired or collected entry reserves space before the lookup.
 
-One captured batch can admit 1,024 changes. A fixed 128-candidate sweep
+One captured batch can admit 2,048 changes in 0.9.2. A fixed 128-candidate sweep
 could let expired mappings compete with live admissions for many passes
-on a busy cache. For fixed expiry, once a root is due, allow half the
-ring capacity for each stripe with captured work, bounded to 128–1,024
-candidates in total. This covers the current batch and allows a partial
+on a busy cache. For fixed expiry, once a root is due, allow the larger
+of half the ring and the captured prefix for each contributing stripe,
+bounded to 128–2,048 candidates in total. This covers the current batch and allows a partial
 batch to catch up. Only the policy owner reads the captured cursors.
 Independent writers do no extra accounting. A busy key can still stop
 opportunistic work. A single cleanup can leave expired entries behind.

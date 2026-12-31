@@ -13,14 +13,19 @@ internal sealed partial class CacheEngine<TKey, TValue>
     private const int MinimumStripeCount = 16;
     private const int DefaultWriteCapacity = 256;
     private const int MaxConcurrentWriteCapacity = 2048;
+    private const int FullJournalThreshold = 32;
+    private const int MaxAssistedBatches = 32;
 
     // More independent key owners reduce contention during replay. Divide
-    // the existing journal budget, keeping at least 16 changes per half
+    // the existing journal budget, keeping at least 32 changes per stripe
     // when widening. Small caches and narrow machines stay at the floor.
     private static int KeyStripeCount(int capacity, int processorStripes) =>
         Math.Max(
             MinimumStripeCount,
-            Math.Min(Math.Min(capacity, MaxConcurrentWriteCapacity) / 32, processorStripes)
+            Math.Min(
+                Math.Min(capacity, MaxConcurrentWriteCapacity) / FullJournalThreshold,
+                processorStripes
+            )
         );
 
     // At most 1/32 of the configured maximum above the small-cache
@@ -60,6 +65,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
     private struct PolicyCursors(int cursor)
     {
         internal long Applied;
+        internal int Released = cursor;
         internal int Head = cursor;
         internal int Cut = cursor;
     }
@@ -86,10 +92,10 @@ internal sealed partial class CacheEngine<TKey, TValue>
         // the change may not return before the policy has applied it.
         internal bool Urgent;
 
-        // One producer (the key owner) and one consumer (policy). At
-        // most half a ring is granted to either side. [Head, Cut) is
-        // being applied and [Cut, Tail) is ready for the next pass.
-        // Monotone cursors can wrap. Their differences stay bounded.
+        // One producer (the key owner) and one consumer (policy).
+        // [Head, Cut) awaits replay. [Cut, Tail) belongs to the next pass.
+        // Applied changes in [Released, Head) can still have outstanding
+        // victims. Cursor differences stay bounded across integer wrap.
         internal Entry?[] Changes = [];
         internal bool Buffered => Changes.Length != 0;
         internal int Tail = cursor;
@@ -98,6 +104,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
         internal long Discarded;
 
         internal ref int Head => ref cursors[index].Head;
+        internal ref int Released => ref cursors[index].Released;
         internal ref int Cut => ref cursors[index].Cut;
         internal ref long Applied => ref cursors[index].Applied;
 
@@ -109,11 +116,21 @@ internal sealed partial class CacheEngine<TKey, TValue>
         internal int Pending => unchecked(Volatile.Read(ref Tail) - Volatile.Read(ref Cut));
         internal int Backlog => unchecked(Volatile.Read(ref Tail) - Head);
 
-        internal bool HasRoom(int needed) => !Buffered || Pending <= Changes.Length / 2 - needed;
+        internal bool HasRoom(int needed)
+        {
+            int length = Changes.Length;
+            if (length == 0)
+                return true;
+            // Small rings guarantee a second batch even during a slow
+            // replay. Larger rings can use all slots outside the batch.
+            if (length < FullJournalThreshold)
+                return Pending <= length / 2 - needed;
+            int occupied = unchecked(Volatile.Read(ref Tail) - Volatile.Read(ref Released));
+            return occupied <= length - needed;
+        }
 
-        // Announce the captured batch before replaying any stripe. A
-        // producer may immediately use the next half, without wrapping
-        // into the entries this policy owner is about to consume.
+        // Freeze the prefix before replaying any stripe. On a small
+        // journal this also grants the next half to the producer.
         internal bool Capture()
         {
             // Preserve the remainder of an interrupted pass.
@@ -159,6 +176,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
             Array.Clear(Changes);
             Head = Tail;
             Volatile.Write(ref Cut, Tail);
+            Volatile.Write(ref Released, Tail);
         }
     }
 
@@ -289,7 +307,6 @@ internal sealed partial class CacheEngine<TKey, TValue>
         return EnterExclusive();
     }
 
-    // The consumer grants space at capture, before replay or retirement.
     // An unlocked check can only suggest a retry. The stripe owner always
     // validates the reservation again before touching the journal.
     private bool TryEnterForCapacity(KeyStripe stripe, int required, bool sharedLoad)
@@ -397,8 +414,20 @@ internal sealed partial class CacheEngine<TKey, TValue>
             try
             {
                 _assisting = true;
-                if (_disposed == 0 && DrainChanges() && stripe.Pending > 0)
+                // A refill of this stripe during replay is evidence that
+                // another writer needs the same work. Amortize the handoff
+                // without monopolizing the gate or delaying synchronous
+                // callbacks. Each pass ends with a fresh capacity grant.
+                int passes =
+                    _stripeCapacity >= FullJournalThreshold && _evictionListener is null
+                        ? MaxAssistedBatches
+                        : 1;
+                do
+                {
+                    if (_disposed != 0 || !DrainChanges() || stripe.Pending <= 0)
+                        break;
                     _policy.ObserveConcurrentWrites();
+                } while (--passes != 0);
             }
             finally
             {
@@ -435,7 +464,6 @@ internal sealed partial class CacheEngine<TKey, TValue>
             return false;
         _policy.BeginChanges();
         // Producers keep updating their stripe while this batch replays.
-        // Touch it once to release the batch and once to retire victims.
         _batchVictims = true;
         try
         {
@@ -447,23 +475,36 @@ internal sealed partial class CacheEngine<TKey, TValue>
         finally
         {
             _batchVictims = false;
-            foreach (var stripe in _stripes)
-                if (stripe.Victims is not null)
-                    RetireVictims(stripe);
+            try
+            {
+                foreach (var stripe in _stripes)
+                    if (stripe.Victims is not null)
+                        RetireVictims(stripe);
+            }
+            finally
+            {
+                // One admission may evict from any stripe. Keep its space
+                // charged until all retirements finish, even across stripes.
+                // An interrupted replay releases only the applied prefix.
+                if (_stripeCapacity >= FullJournalThreshold)
+                    foreach (var stripe in _stripes)
+                        if (stripe.Released != stripe.Head)
+                            Volatile.Write(ref stripe.Released, stripe.Head);
+            }
         }
         return true;
     }
 
-    // A captured journal can admit up to half its ring while the other
-    // half refills. Allow that much expiry work per contributing stripe.
+    // Keep a half ring of expiry work per contributing stripe and cover
+    // a larger captured prefix up to the global candidate budget.
     // Head and Cut belong to the policy owner, even as Tail advances.
     private int ExpirationBudgetForBatch()
     {
         int budget = 0;
         foreach (var stripe in _stripes)
             if (stripe.Head != stripe.Cut)
-                budget += _stripeCapacity / 2;
-        return Math.Clamp(budget, ExpirationAdvanceBudget, MaxConcurrentWriteCapacity / 2);
+                budget += Math.Max(_stripeCapacity / 2, unchecked(stripe.Cut - stripe.Head));
+        return Math.Clamp(budget, ExpirationAdvanceBudget, MaxConcurrentWriteCapacity);
     }
 
     private void Replay(KeyStripe stripe)

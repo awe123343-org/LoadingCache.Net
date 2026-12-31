@@ -41,14 +41,18 @@ two changes each can specify a smaller power of two.
 For P logical processors, D is
 `max(16, min(B/32, 64, 4 * ceilPowerOfTwo(P)))`. On a ten-core machine
 D is 16 at N = 1,024 and 64 at N = 65,536. This divides the same B
-among more writers. Each journal has B / D slots. At most half hold captured work and half
-hold new work including a publisher's reserved space. A publisher checks
-one or two available slots under its key lock before changing membership.
-A stripe with no journal has at most one such publisher and no queued
-work. Consumer and producer together retain at most B changes. A pass
-captures at most B / 2 changes. A quarter-full producer can help and a full
-producer must wait or help after releasing the stripe. New publications
-during replay remain covered by a one-shot timer or a later pass.
+among more writers. Each journal has B / D slots. A publisher checks
+for one or two slots under the key lock before changing membership.
+A stripe without a journal has at most one such publisher and no queued work.
+The consumer and producers together retain at most B changes.
+
+Journals smaller than 32 slots reserve half for writers during replay.
+Larger journals share all slots between replay and producers. A batch
+can capture up to B changes. These slots remain charged through victim
+retirement. A quarter-full producer can help and a full producer must
+wait or help after releasing the stripe. On larger journals without a
+synchronous eviction listener, a voluntary helper can drain up to 32
+batches if its stripe keeps refilling. A one-shot timer covers short tails.
 
 The admission count bounds journal work. One heavy admission can
 displace many lighter residents. During replay, the policy owner links
@@ -190,9 +194,10 @@ confirmation. Later publications reuse it without allocating a timer
 or a confirmation per key.
 
 Expiration normally budgets 128 candidates per pass. A fixed index
-with a due root during journal replay allows half the capacity of each
-contributing stripe, clamped to 128–1,024 candidates in total. The
-policy owner reads each captured cursor pair at most once for this
+with a due root during journal replay allows the larger of the captured
+count and half the capacity of each contributing stripe, clamped to
+128–2,048 candidates in total. The policy owner reads each captured
+cursor pair at most once for this
 calculation. Each group holds up to 16 slots. A stale group consumes
 one unit. Separately, read maintenance without journal writes can repair
 up to 16 groups per configured clock, stopping at the first accurate

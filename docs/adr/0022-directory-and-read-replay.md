@@ -30,7 +30,8 @@ A change in writer identity alone was a poor predictor of overlap.
 See the [turnover tests](../benchmarks/runtime-0.9.2/controls.md#counting-hot-reads-under-concurrent-writes).
 
 Widen the key stripes when the processor count and journal budget allow
-it. Each owner still captures at most half its journal. The total
+it. Larger journals now share space across the captured and producer
+ranges as described in [ADR 0019](0019-independent-key-writes.md). The total
 [space bound](../resource-model.md#publication-overshoot) stays fixed.
 Sampling a count visits more owners. Combining their counters would put
 a shared atomic update back on every insertion and eviction.
