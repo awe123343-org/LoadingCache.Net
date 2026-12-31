@@ -131,11 +131,16 @@ on .NET and 29 on Java, keeping nine. For resident hits use the
 160 ms samples.
 
 For admission, run [PublicShift](../reuse-0.9.1/PublicShift.cs) in `cost`
-mode. Use sizes 1,024, 8,192 and 32,768 and seeds `913 2381 15077 23993
-30851 48121 70373`. Export the same inputs for Java. For example
+mode. Include the sustained inputs from 0.9.1 to revisit the reported
+miss increase on the mixed loop. Use 21, 11 and 7 seeds of the form
+`31253 + 1427i` starting at i = 0 for sizes 1,024, 8,192 and 32,768
+respectively. Add the seven short-trace seeds below at each size and
+run in ascending order. Export the same inputs for Java. For size 8,192
 
 ```bash
-seeds=(913 2381 15077 23993 30851 48121 70373)
+seeds=(913 2381 15077 23993 30851)
+for ((i=0; i<11; ++i)); do seeds+=("$((31253 + 1427*i))"); done
+seeds+=(48121 70373)
 run_probe PublicShift "$current" cost 8192 "${seeds[@]}"
 run_probe PublicShift "$current" cost export "$o/inputs" 8192 "${seeds[@]}"
 java -cp "$o:$jar" PublicShift "$o/inputs" default
@@ -143,7 +148,9 @@ java -cp "$o:$jar" PublicShift "$o/inputs" default
 
 Report the mean request hit percentage and the mean fraction of requested
 weight served from cache over seeds, with paired differences in percentage
-points. Check loaded minus evicted weight against the final cache contents.
+points. For continuity with 0.9.1 also report the median hit percentage
+on just the original sustained seeds. Check loaded minus evicted weight
+against the final cache contents.
 Sample outstanding weight every 1,024 requests after the cold block. This
 includes pending eviction accounting, so report it separately from settled
 weight. The [resident HTTP budget](../../v1-service-profile.md) and
