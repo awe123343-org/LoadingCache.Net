@@ -293,7 +293,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
         using (EnterKey(hash, required))
         {
             ThrowIfDisposedLocked();
-            if (_entries.TryGetValue(key, hash, out Entry? current))
+            if (_entries.TryGetLocked(key, hash, out Entry? current))
             {
                 if (!current.IsReady)
                     flight = JoinPendingLocked(current);

@@ -814,6 +814,62 @@ public sealed class EntryDirectoryTests
     }
 
     [Test]
+    [Arguments("sync")]
+    [Arguments("async")]
+    [Arguments("put")]
+    public async Task MissRechecksTheCollisionChainBeforeInstallingAnEquivalentKey(
+        string operation,
+        CancellationToken cancellationToken
+    )
+    {
+        await using var held = new BlockingTestHook(Watchdog);
+        var comparer = new CollisionComparer();
+        using var engine = Create(comparer);
+        engine.Put(3, 103);
+        engine.Put(4, 104);
+
+        // Pause on the second entry. Prepending a mapping changes neither
+        // the suffix being searched nor the stripe's unlink counter.
+        comparer.OnNextComparison = () => comparer.OnNextComparison = held.Invoke;
+        Task probe = Task.Run(
+            async () =>
+            {
+                if (operation == "put")
+                    engine.Put(257, 201);
+                else if (operation == "sync")
+                    engine.GetOrAdd(257, static _ => -1, CancellationToken.None).Should().Be(101);
+                else
+                {
+                    int loaded = await engine.GetAsync(
+                        257,
+                        static (_, _) => Task.FromResult(-1),
+                        CancellationToken.None
+                    );
+                    loaded.Should().Be(101);
+                }
+            },
+            CancellationToken.None
+        );
+        try
+        {
+            await held.Entered.WaitAsync(Watchdog, cancellationToken);
+            engine.Put(1, 101);
+            engine.Put(2, 102);
+        }
+        finally
+        {
+            held.Release();
+            await probe.WaitAsync(Watchdog, CancellationToken.None);
+        }
+        held.TimedOut.Should().BeFalse();
+        engine.CleanUp();
+        engine.EstimatedCount.Should().Be(4);
+        engine.TryGet(1, out int value).Should().BeTrue();
+        value.Should().Be(operation == "put" ? 201 : 101);
+        engine.AssertInvariants();
+    }
+
+    [Test]
     [Arguments(0)]
     [Arguments(int.MinValue)]
     [Arguments(int.MaxValue)]

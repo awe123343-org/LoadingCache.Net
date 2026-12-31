@@ -262,6 +262,17 @@ internal sealed partial class CacheEngine<TKey, TValue>
             return false;
         }
 
+        // The caller holds the key stripe or the coordinated gate.
+        // Growth and unlink cannot change this chain. A racing reader
+        // can only retain the same identity.
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal bool TryGetLocked(TKey key, uint hash, [NotNullWhen(true)] out Entry? entry)
+        {
+            entry = Search(_buckets, null, 0, key, hash, out _);
+            entry?.KeepIdentityLocked();
+            return entry is not null;
+        }
+
         // A miss takes the key and probes again before it can publish.
         // A concurrent resize or unlink need not be retried here.
         [MethodImpl(MethodImplOptions.AggressiveInlining)]

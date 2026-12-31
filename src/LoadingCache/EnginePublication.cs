@@ -93,7 +93,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
             ThrowIfDisposedLocked();
             MarkDictionaryTransformMutation(key, hash);
             RecordBulkMutationLocked(key);
-            _entries.TryGetValue(key, hash, out Entry? existing);
+            _entries.TryGetLocked(key, hash, out Entry? existing);
             if (
                 explicitDuration.HasValue
                 && variableDuration > TimeSpan.Zero

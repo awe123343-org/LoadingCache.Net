@@ -28,6 +28,13 @@ clears the old link before any reuse. A reader that needs the suffix
 samples the counter and reloads the head. It retries a miss if the counter
 or directory changed. A hit still has to pass normal identity validation.
 
+When a put or load misses optimistically, the key owner searches
+again from the current bucket head before installing a mapping.
+A concurrent insertion can have prepended a comparer-equal key
+without changing the unlink counter. The stripe or coordinated gate
+excludes changes to the chain and reuse of a resident entry during
+this second search. Readers can still retain that same identity.
+
 Growth holds all writers. It exposes a second table and moves each chain
 tail first. Before shortening any link, the grower makes its old suffix
 reachable in the new table. A reader checks both tables before accepting
