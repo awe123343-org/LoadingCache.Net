@@ -415,8 +415,8 @@ internal sealed partial class CacheEngine<TKey, TValue>
                             && _testHooks?.BeforeCompletion is null;
                         // Until entry.Sync is released, a ready task reader
                         // cannot create a different task for this publication.
-                        if (!_weakValues && flight is AsyncFlight && !inline)
-                            entry.SharedTask = flight.SharedTask;
+                        if (!inline && !_weakValues && flight is AsyncFlight source)
+                            entry.BeginTaskDelivery(source);
                         RecordFlightResult(flight, CacheCounterKind.LoadSuccesses);
                         if (inline && _disposed == 0)
                         {
@@ -473,7 +473,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
         }
 
         evictionScope.Dispatch(force: forceWriteMaintenance);
-        CompletePromise(flight, value);
+        CompletePromise(flight, value, publication: publishedEntry);
     }
 
     private void CompleteCancellation(Flight flight, OperationCanceledException exception) =>
@@ -550,6 +550,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
             {
                 lock (publishedEntry.Sync)
                 {
+                    publishedEntry.EndTaskDelivery(flight);
                     removedPublication = TryRollbackPublicationLocked(
                         publishedEntry,
                         publishedRevision
@@ -598,7 +599,8 @@ internal sealed partial class CacheEngine<TKey, TValue>
         Flight flight,
         TValue value,
         Exception? error = null,
-        bool canceled = false
+        bool canceled = false,
+        Entry? publication = null
     )
     {
         try
@@ -622,6 +624,8 @@ internal sealed partial class CacheEngine<TKey, TValue>
                 FinishExecutionLocked(flight);
             disposeSource = TryRetireFlightLocked(flight, completing: true);
             flight.Commit(value, error, canceled && flight is AsyncFlight);
+            if (flight is AsyncFlight && publication is not null)
+                publication.EndTaskDelivery(flight);
         }
         try
         {

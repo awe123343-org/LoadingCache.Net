@@ -128,6 +128,91 @@ public sealed class SynchronousEvictionRaceTests
     }
 
     [Test]
+    [Arguments("observe")]
+    [Arguments("replace")]
+    [Arguments("refresh")]
+    [Arguments("shutdown")]
+    public async Task FirstTaskObserverDuringEvictionSeesThePublishingFlight(
+        string action,
+        CancellationToken token
+    )
+    {
+        await using var callback = new BlockingTestHook(Timeout);
+        var reload = new TaskCompletionSource<int>(
+            TaskCreationOptions.RunContinuationsAsynchronously
+        );
+        int calls = 0;
+        await using var cache = CacheBuilder
+            .Create<int, int>(1)
+            .MaxConcurrentLoads(4)
+            .EvictionListener(notification =>
+            {
+                if (notification.Key == 1)
+                    callback.Invoke();
+            })
+            .BuildAsyncLoading(
+                (_, _) => Interlocked.Increment(ref calls) == 1 ? Task.FromResult(200) : reload.Task
+            );
+        cache.Put(1, 100);
+        cache.CleanUp();
+        var owner = Task.Run(
+            () => cache.GetAsync(2, CancellationToken.None).AsTask(),
+            CancellationToken.None
+        );
+        try
+        {
+            await callback.Entered.WaitAsync(Timeout, token);
+            (await cache.GetAsync(2, token)).Should().Be(200);
+            var refresh =
+                action == "refresh" ? cache.RefreshAsync(2, CancellationToken.None).AsTask() : null;
+            cache.TryGetTask(2, out var view).Should().BeTrue();
+            view!.IsCompleted.Should().BeFalse();
+            cache.TryGetTask(2, out var again).Should().BeTrue();
+            again.Should().BeSameAs(view);
+            if (action == "shutdown")
+            {
+                await cache.DisposeAsync().AsTask().WaitAsync(Timeout, token);
+                await FluentActions
+                    .Awaiting(() => view.WaitAsync(Timeout, token))
+                    .Should()
+                    .ThrowExactlyAsync<ObjectDisposedException>();
+                callback.Release();
+                await FluentActions
+                    .Awaiting(() => owner.WaitAsync(Timeout, token))
+                    .Should()
+                    .ThrowExactlyAsync<ObjectDisposedException>();
+                return;
+            }
+
+            if (action == "replace")
+                cache.Put(2, 300);
+            if (refresh is not null)
+            {
+                reload.SetResult(300);
+                (await refresh.WaitAsync(Timeout, token)).Should().Be(300);
+            }
+            cache.TryGetTask(2, out var resident).Should().BeTrue();
+            if (action == "observe")
+                resident.Should().BeSameAs(view);
+            else
+                (await resident!.WaitAsync(Timeout, token)).Should().Be(300);
+            view.IsCompleted.Should().BeFalse();
+            callback.Release();
+            (await owner.WaitAsync(Timeout, token)).Should().Be(200);
+            (await view.WaitAsync(Timeout, token)).Should().Be(200);
+            cache.TryGetTask(2, out var after).Should().BeTrue();
+            after.Should().BeSameAs(resident);
+            cache.ReservedLoadCount.Should().Be(0);
+        }
+        finally
+        {
+            callback.Release();
+            reload.TrySetResult(300);
+            callback.TimedOut.Should().BeFalse();
+        }
+    }
+
+    [Test]
     public async Task BulkPromisesWaitForRequestedAndPrefetchedEvictionCallbacks()
     {
         await using var callback = new BlockingTestHook(Timeout);

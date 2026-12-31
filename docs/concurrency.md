@@ -248,6 +248,9 @@ An eligible single-key installer can keep a synchronous load or the
 synchronous part of an async load private. A cache that also supports
 bulk loading can do this for a single key. A load timeout or an eviction
 waiting to be delivered before the loader starts requires a shared flight.
+An asynchronous removal notification only enters the bounded inbox.
+An async loader with a synchronous eviction listener needs a shared
+flight even if its backend returns a completed task.
 The key owner protects these transitions.
 
 1. Install the exact placeholder, claim the start and charge the
@@ -339,6 +342,14 @@ A shared load checks for buffered work before committing. It first
 requests maintenance, arms the deferred-write timer or uses the
 reliable fallback outside both locks. A strong async task view can
 still join the flight and shutdown can find it during this handoff.
+
+After ready publication a cold async source can temporarily occupy the
+task slot. It no longer owns a pending mapping. A value reader sees the
+resident value immediately. The first task reader or refresh that
+needs the old task materializes the promise under entry ownership.
+After committing, the publisher replaces its own source with that task
+or clears the slot if nobody observed it. A replacement or refresh can
+take the slot first. A bulk owner cannot serve as a sibling's task.
 
 Timer-disposal errors are observed secondary faults, counted through `MaintenanceFaults` when enabled without changing selected outcomes or valid publication. Capture loader token before arming: a custom timer may fire synchronously. Detach active timers during shutdown and dispose outside the gate. No promise registry may disappear before a potentially blocking custom timer cleanup, and disposal never waits for arbitrary backend/token/listener work.
 

@@ -480,7 +480,8 @@ internal sealed partial class CacheEngine<TKey, TValue>
 
         // Cold: self for a sync owner, the shared marker for an async
         // prefix, Flight after a join, suspension or a shared start.
-        // Ready: null, a task for the current value, or a refresh carrying it.
+        // Ready: a cold async source awaiting delivery, its optional task,
+        // or a refresh carrying that task alongside the previous value.
         private object? _load;
 
         internal Task<TValue>? SharedTask
@@ -501,6 +502,32 @@ internal sealed partial class CacheEngine<TKey, TValue>
                     Volatile.Write(ref _load, value);
             }
         }
+
+        // An async publication may still owe a synchronous eviction
+        // callback. Keep the source available until completion commits,
+        // but materialize the promise only for an actual task observer.
+        internal void BeginTaskDelivery(AsyncFlight source) =>
+            Volatile.Write(ref _load, (object?)source.ExistingTask ?? source);
+
+        internal void EndTaskDelivery(Flight source)
+        {
+            if (!ReferenceEquals(Volatile.Read(ref _load), source))
+                return;
+            lock (Sync)
+            {
+                // An observer may have materialized the task, or a write
+                // or refresh may have superseded this publication.
+                if (IsReady && ReferenceEquals(_load, source))
+                    SharedTask = source.ExistingTask;
+            }
+        }
+
+        // A bulk owner can still be visible during its ready handoff.
+        // Its result belongs to the leader, not an arbitrary sibling.
+        private Task<TValue>? TaskViewLocked() =>
+            _load is AsyncFlight { IsRefresh: false } view and not BulkAsyncFlight
+                ? view.SharedTask
+                : SharedTask;
 
         private static readonly object AsyncPrefix = new();
 
@@ -528,7 +555,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
 
         internal Flight? Flight
         {
-            get => _load is { } owner ? owner as Flight : null;
+            get => _load is Flight owner && (owner.IsRefresh || !IsReady) ? owner : null;
             set => Volatile.Write(ref _load, value);
         }
 
@@ -571,7 +598,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
                 if (value is not null)
                 {
                     System.Diagnostics.Debug.Assert(value.IsRefresh && Flight is null);
-                    value.ResidentTask = _load as Task<TValue>;
+                    value.ResidentTask = TaskViewLocked();
                     Volatile.Write(ref _load, value);
                 }
                 else if (_load is Flight { IsRefresh: true } current)
@@ -685,9 +712,10 @@ internal sealed partial class CacheEngine<TKey, TValue>
         /// </summary>
         internal Task<TValue>? GetOrCreateSharedTaskLocked()
         {
-            if (SharedTask is not null || WeakValue.IsWeak)
+            var task = TaskViewLocked();
+            if (task is not null || WeakValue.IsWeak)
             {
-                return SharedTask;
+                return task;
             }
 
             if (!Volatile.Read(ref IsReady) || !TryGetValue(out TValue? value))
