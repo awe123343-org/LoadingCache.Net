@@ -40,6 +40,7 @@ public sealed class TimeoutAdversarialTests
                 .SpinUntil(() => readStatistics().InFlightLoads == 0, Watchdog)
                 .Should()
                 .BeTrue();
+            cache.ReservedLoadCount.Should().Be(1);
             Task<string> second = cache.GetAsync(2).AsTask();
             await WaitForCompletion(second);
             await FluentActions
@@ -170,11 +171,13 @@ public sealed class TimeoutAdversarialTests
             backend.TrySetResult("late");
         }
         using var watchdog = new CancellationTokenSource(Watchdog);
-        while (cache.Statistics.InFlightLoads != 0)
+        // The loader can finish before its timeout callbacks release the reservation.
+        while (cache.ReservedLoadCount != 0)
         {
             watchdog.Token.ThrowIfCancellationRequested();
             await Task.Yield();
         }
+        cache.Statistics.InFlightLoads.Should().Be(0);
         clock.Advance(TimeSpan.FromSeconds(timeout ? 1 : 2));
         cache.TryGet(1, out _).Should().BeFalse();
         (await cache.GetAsync(2)).Should().Be("retry");
