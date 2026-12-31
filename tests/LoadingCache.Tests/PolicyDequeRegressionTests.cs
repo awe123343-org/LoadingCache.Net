@@ -907,6 +907,28 @@ public sealed class PolicyDequeRegressionTests
         policy.GetReadBufferStatistics().Queued.Should().Be(0);
     }
 
+    [Test]
+    public void RetiringAWeightedEpochDropsEveryLinkIncludingZeroWeightRuns()
+    {
+        var policy = new WindowTinyLfuPolicy<int>(maximum: 1000, maximumCount: 128);
+        var nodes = Enumerable.Range(0, 64).Select(i => Node(i, i % 4 == 0 ? 5 : 0)).ToArray();
+        foreach (var node in nodes)
+            policy.Add(node).Should().BeEmpty();
+        foreach (var node in nodes.Take(8))
+            policy.RecordAccess(node).Should().BeTrue();
+        AssertRepresentation(policy);
+        var order = policy.Snapshot(hottest: false, limit: nodes.Length);
+        List<PolicyNode<int>> retired = [];
+        policy.RetireAll(retired.Add);
+        retired.Should().Equal(order);
+        retired.Should().HaveCount(nodes.Length);
+        foreach (var node in nodes)
+            AssertRetired(node);
+        policy.WeightedSize.Should().Be(0);
+        policy.ResidentCount.Should().Be(0);
+        AssertRepresentation(policy);
+    }
+
     private static PolicyNode<int>.Standalone Node(int value, long weight = 1) =>
         new(value, weight, unchecked((uint)value * 0x9E3779B9u));
 

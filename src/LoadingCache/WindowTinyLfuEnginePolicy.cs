@@ -1263,11 +1263,12 @@ internal sealed class WindowTinyLfuEnginePolicy : IDisposable
         _protectedReads = null;
         _establishedReads = 0;
         WindowTinyLfuPolicy<PolicyEntry> replacement = CreatePolicy(owner);
-        while (_policy.RetireFirst() is { } node)
+        _policy.RetireAll(static node =>
         {
-            if (ReferenceEquals(node.Value.Node, node))
-                node.Value.Node = null;
-        }
+            var token = node.Value;
+            if (ReferenceEquals(token.Node, node))
+                token.Node = null;
+        });
         // Close cold-start read admission before publishing the replacement. An overlapping
         // read that already passed the old flag still carries its exact, retired entry token.
         Volatile.Write(ref _readMode, _coldStartEnabled ? Cold : Buffered);
