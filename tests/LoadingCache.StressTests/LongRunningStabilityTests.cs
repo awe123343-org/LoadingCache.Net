@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Globalization;
+using System.Runtime;
 using System.Runtime.InteropServices;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -75,6 +76,7 @@ public sealed class LongRunningStabilityTests
                 statistics,
                 seconds,
                 Runtime = RuntimeInformation.FrameworkDescription,
+                ServerGc = GCSettings.IsServerGC,
                 Architecture = RuntimeInformation.ProcessArchitecture.ToString(),
                 OperatingSystem = RuntimeInformation.OSDescription,
                 Processors = Environment.ProcessorCount,

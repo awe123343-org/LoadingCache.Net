@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Globalization;
+using System.Runtime;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text.Json;
@@ -30,6 +31,7 @@ Write(
         Workers = 8,
         BatchOperations = 64,
         Runtime = RuntimeInformation.FrameworkDescription,
+        ServerGc = GCSettings.IsServerGC,
         Architecture = RuntimeInformation.ProcessArchitecture.ToString(),
         OperatingSystem = RuntimeInformation.OSDescription,
         StopwatchFrequency = Stopwatch.Frequency,
