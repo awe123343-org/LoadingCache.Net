@@ -743,8 +743,9 @@ internal static class Program
             _policySeed = (uint)Field(policy.GetType(), "_policySeed").GetValue(policy)!;
             Type bufferType = _buffer.GetType();
             _consumerGate = Field(bufferType, "_consumerGate").GetValue(_buffer)!;
-            _recordStatistics = (bool)Field(bufferType, "_recordStatistics").GetValue(_buffer)!;
-            if (_recordStatistics)
+            object? drops = Field(bufferType, "_dropCounters").GetValue(_buffer);
+            _recordStatistics = drops is not null;
+            if (drops is not null)
             {
                 object? counters = Field(engineType, "_counters").GetValue(_engine);
                 if (counters is not null)
@@ -753,7 +754,9 @@ internal static class Program
                         Field(counters.GetType(), "_stripeMask").GetValue(counters)!;
                 }
 
-                if (Field(bufferType, "_dropCounters").GetValue(_buffer) is long[] dropCounters)
+                // The 0.9.1 baseline used a padded array. Newer buffers share
+                // the engine's counter stripes. Resolve both before timing.
+                if (drops is long[] dropCounters)
                 {
                     int stride = (int)
                         bufferType
@@ -763,6 +766,10 @@ internal static class Program
                             )!
                             .GetRawConstantValue()!;
                     _dropStripeMask = dropCounters.Length / stride - 1;
+                }
+                else
+                {
+                    _dropStripeMask = (int)Field(drops.GetType(), "_stripeMask").GetValue(drops)!;
                 }
             }
             // Older frozen libraries couple success totals to drop statistics. Resolve this
