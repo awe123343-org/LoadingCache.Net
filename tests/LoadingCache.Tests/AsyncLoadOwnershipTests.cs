@@ -523,6 +523,42 @@ public sealed class AsyncLoadOwnershipTests
     [Test]
     [Arguments(false)]
     [Arguments(true)]
+    public async Task ACompletedBackendKeepsFlowChangesInsidePublication(bool suppressed)
+    {
+        var context = new AsyncLocal<int> { Value = 1 };
+        bool? loaderFlow = null;
+        bool? publicationFlow = null;
+        await using var cache = CacheBuilder
+            .CreateWeighted<int, int>(64, 32, (_, _) =>
+            {
+                publicationFlow = ExecutionContext.IsFlowSuppressed();
+                ExecutionContext.RestoreFlow();
+                context.Value = 2;
+                return 1;
+            })
+            .BuildAsyncLoading(
+                (key, _) =>
+                {
+                    loaderFlow = ExecutionContext.IsFlowSuppressed();
+                    return Task.FromResult(key);
+                }
+            );
+
+        Task<int> result;
+        using (suppressed ? ExecutionContext.SuppressFlow() : default(IDisposable))
+        {
+            result = cache.GetAsync(1).AsTask();
+            ExecutionContext.IsFlowSuppressed().Should().Be(suppressed);
+            context.Value.Should().Be(1);
+        }
+        (await result.WaitAsync(Timeout)).Should().Be(1);
+        loaderFlow.Should().Be(suppressed);
+        publicationFlow.Should().BeTrue();
+    }
+
+    [Test]
+    [Arguments(false)]
+    [Arguments(true)]
     public async Task AsyncPublicationIsolatesTheWeigherFromTheCaller(bool fail)
     {
         var context = new AsyncLocal<int> { Value = 1 };

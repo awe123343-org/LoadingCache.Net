@@ -151,9 +151,6 @@ internal sealed partial class CacheEngine<TKey, TValue>
             }
             else
             {
-                using AsyncFlowControl? flow = ExecutionContext.IsFlowSuppressed()
-                    ? null
-                    : ExecutionContext.SuppressFlow();
                 var publication = PublishCompletedAsync(entry, load, start);
                 if (!publication.IsCompleted)
                     throw new InvalidOperationException("A completed backend changed state.");
@@ -179,6 +176,12 @@ internal sealed partial class CacheEngine<TKey, TValue>
     )
     {
         var value = await backend.ConfigureAwait(false);
+        // The async method builder restores the exact caller context on
+        // return, including its flow flag. Suppress inside this boundary
+        // so undoing suppression needs no second context copy. Nothing
+        // below this point may suspend.
+        if (!ExecutionContext.IsFlowSuppressed())
+            _ = ExecutionContext.SuppressFlow();
         long weight;
         TimeSpan duration;
         long timestamp;
