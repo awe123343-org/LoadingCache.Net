@@ -1,7 +1,7 @@
 # Public API and behaviour baseline
 
 The core and DI packages have [checked-in reference signatures](../tools/LoadingCache.ApiBaseline/baselines/).
-The 0.9.0 public API matches 0.8.0. Users upgrading from 0.2 or earlier
+The 0.9.1 public API matches 0.9.0. Users upgrading from 0.2 or earlier
 should follow the [migration guide](migration-0.5.md) and rebuild.
 
 ## Mechanical check

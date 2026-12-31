@@ -40,6 +40,7 @@ internal sealed class WindowTinyLfuPolicy<T>
     private double _previousSampleHitRate;
     private int _evictionsUntilProbe;
     private int _promotionBalance;
+    private long _largestAdmission;
     private bool _windowReused;
     private bool _replaceProtected;
     internal long Maximum { get; private set; }
@@ -132,6 +133,8 @@ internal sealed class WindowTinyLfuPolicy<T>
 
     internal bool IsSketchInitialized => _sketch.IsInitialized;
 
+    internal bool SampleRepeats { get; private set; }
+
     internal int Frequency(uint hash) => _sketch.Frequency(hash);
 
     internal IReadOnlyList<PolicyNode<T>> Snapshot(bool hottest, int limit)
@@ -195,6 +198,7 @@ internal sealed class WindowTinyLfuPolicy<T>
         if (!_unitWeight && node.Weight > 0)
         {
             _positiveAdmissions++;
+            _largestAdmission = Math.Max(_largestAdmission, node.Weight);
             _weightPressure |= WeightedSize > Maximum;
         }
         EnsureSketchInitializedIfThresholdReached();
@@ -983,14 +987,15 @@ internal sealed class WindowTinyLfuPolicy<T>
         int protectedCount = _protected.PositiveCount;
         int positive = _window.PositiveCount + _probation.PositiveCount + protectedCount;
         int interval = Math.Clamp(positive / 4, 64, 16_384);
+        bool reuse = _evictionsUntilProbe == 0 && _adaptive && positive > 512 && _windowReused;
+        // One large admission can displace an entire window of small
+        // entries. Keep their frequency evidence through the next interval.
+        // Use the initial window so hill climbing cannot move this boundary.
+        SampleRepeats = !_unitWeight && reuse && _largestAdmission <= InitialWindowMaximum(Maximum);
         _replaceProtected =
-            _evictionsUntilProbe == 0
-            && _adaptive
-            && positive > 512
-            && protectedCount > positive / 4
-            && _windowReused
-            && _promotionBalance > interval / 128;
+            reuse && protectedCount > positive / 4 && _promotionBalance > interval / 128;
         _evictionsUntilProbe = interval;
+        _largestAdmission = 0;
         _windowReused = false;
         _promotionBalance = 0;
     }
@@ -998,6 +1003,8 @@ internal sealed class WindowTinyLfuPolicy<T>
     private void ResetPressure()
     {
         _evictionsUntilProbe = 0;
+        _largestAdmission = 0;
+        SampleRepeats = false;
         _replaceProtected = false;
         _windowReused = false;
         _promotionBalance = 0;
@@ -1126,18 +1133,36 @@ internal sealed class WindowTinyLfuPolicy<T>
                     * (Maximum <= 512 ? TinyHillClimberStepDecayRate : HillClimberStepDecayRate);
 
         Adjustment = TruncateTowardZero(amount);
-        if (!_unitWeight && turnover)
+        if (
+            Adjustment > 0
+            && SampleRepeats
+            && _replaceProtected
+            && _positiveHits > _positiveAdmissions
+        )
         {
+            // Promotions are already replacing the old protected set. A larger
+            // window would take space from the segment doing the work.
+            Adjustment = 0;
+        }
+        else if (!_unitWeight && turnover)
+        {
+            long earned = TruncateTowardZero(Maximum * ((double)_windowHits / _positiveHits));
             // At the first turnover, cold-fill misses and dropped reads can
             // dominate the estimate. Probe at most one more current window.
             if (_previousSampleHitRate == 0 && Adjustment > 0)
                 Adjustment = Math.Min(Adjustment, WindowMaximum);
-            // An early contraction may give up only the part of the window
-            // that exceeds its share of hits on positive-weight entries.
-            if (Adjustment < 0)
+            else if (Adjustment < 0)
             {
-                long earned = TruncateTowardZero(Maximum * ((double)_windowHits / _positiveHits));
+                // Preserve the window's share of positive hits on contraction.
                 Adjustment = Math.Max(Adjustment, Math.Min(0, earned - WindowMaximum));
+            }
+            else if (Adjustment > 0 && SampleRepeats && !_replaceProtected)
+            {
+                // A scan that reads each key twice can put every hit in
+                // the window. Grow towards its hit share, but limit the
+                // extra transfer to the share observed outside it.
+                long growth = Math.Min(earned - WindowMaximum, Maximum - earned);
+                Adjustment = Math.Max(Adjustment, growth);
             }
         }
         _previousSampleHitRate = hitRate;

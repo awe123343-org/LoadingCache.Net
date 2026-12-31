@@ -6,6 +6,165 @@ namespace LoadingCache.Tests;
 public sealed class WeightedPolicyTests
 {
     [Test]
+    [Arguments(11, true)]
+    [Arguments(12, false)]
+    public void AnAdmissionLargerThanTheInitialWindowKeepsRepeatEvidenceForOneInterval(
+        int weight,
+        bool sample
+    )
+    {
+        const int capacity = 1024;
+        var policy = new WindowTinyLfuPolicy<int>(capacity, seed: 739);
+        policy.WindowMaximum.Should().Be(11);
+        int id = 0;
+        void Admit(int size = 1)
+        {
+            uint hash = unchecked((uint)id * 0x9E3779B9u);
+            policy.Add(new PolicyNode<int>.Standalone(id++, size, hash));
+        }
+
+        for (int i = 0; i <= capacity; i++)
+            Admit();
+        policy.RecordAccess(policy.WindowHead!);
+        Admit(weight);
+        for (int i = 0; i < capacity / 4; i++)
+            Admit();
+        policy.SampleRepeats.Should().Be(sample);
+
+        policy.RecordAccess(policy.WindowHead!);
+        for (int i = 0; i < capacity / 4; i++)
+            Admit();
+        policy.SampleRepeats.Should().BeTrue();
+        policy.AssertInvariants();
+    }
+
+    [Test]
+    [Arguments(true)]
+    [Arguments(false)]
+    public void RepeatSamplingRequiresReuseAcrossACompleteEvictionInterval(bool resize)
+    {
+        const int capacity = 1024;
+        var policy = new WindowTinyLfuPolicy<int>(capacity, seed: 919);
+        int id = 0;
+        void Admit(int count)
+        {
+            for (int i = 0; i < count; i++)
+            {
+                uint hash = unchecked((uint)id * 0x9E3779B9u);
+                policy.Add(new PolicyNode<int>.Standalone(id++, 1, hash));
+            }
+        }
+
+        Admit(capacity);
+        policy.RecordAccess(policy.WindowHead!);
+        Admit(1);
+        policy.SampleRepeats.Should().BeFalse();
+        policy.RecordAccess(policy.WindowHead!);
+        Admit(capacity / 4 - 1);
+        policy.SampleRepeats.Should().BeFalse();
+        Admit(1);
+        policy.SampleRepeats.Should().BeTrue();
+        if (resize)
+            policy.SetMaximum(capacity * 2);
+        else
+            Admit(capacity / 4);
+        policy.SampleRepeats.Should().BeFalse();
+        policy.AssertInvariants();
+    }
+
+    [Test]
+    [Arguments(0)]
+    [Arguments(16)]
+    public void RepeatedScanKeysLeaveRoomForTheReturningHotSet(int hotStride)
+    {
+        const int capacity = 1024;
+        const int requests = 4 * capacity;
+        var policy = new WindowTinyLfuPolicy<int>(
+            2 * capacity,
+            seed: 347,
+            maximumCount: 2 * capacity,
+            lazySketch: true
+        );
+        var random = new Random(347);
+        var entries = new PolicyNode<int>?[3 * capacity];
+
+        int HotKey(int _) => random.Next(3 * capacity / 4);
+
+        // The second use of a scan key fits even the smallest window.
+        // Some scans also touch the original set throughout.
+        int ScanKey(int i) => hotStride != 0 && i % hotStride == 0 ? HotKey(i) : capacity + i / 2;
+
+        ReplayBlock(policy, entries, requests, HotKey);
+        ReplayBlock(policy, entries, requests, ScanKey);
+        int hits = ReplayBlock(policy, entries, requests, HotKey);
+        hits.Should().BeGreaterThan(requests * 95 / 100);
+    }
+
+    [Test]
+    public void SuccessiveWorkingSetsCanWarmUpWithSparseProtectedHits()
+    {
+        const int capacity = 1024;
+        const int requests = 4 * capacity;
+        var policy = new WindowTinyLfuPolicy<int>(
+            2 * capacity,
+            seed: 347,
+            maximumCount: 2 * capacity,
+            lazySketch: true
+        );
+        var random = new Random(347);
+        var entries = new PolicyNode<int>?[12 * capacity];
+        for (int block = 0; block < 12; block++)
+        {
+            int start = block * capacity;
+            int hits = ReplayBlock(
+                policy,
+                entries,
+                requests,
+                _ => start + random.Next(5 * capacity / 8),
+                sparseProtected: block != 0
+            );
+
+            // Each new set incurs up to 640 compulsory misses. A growing
+            // window used to cause more than 2,000 misses in one block.
+            hits.Should().BeGreaterThan(requests * 7 / 10, "block {0} should warm up", block);
+        }
+    }
+
+    private static int ReplayBlock(
+        WindowTinyLfuPolicy<int> policy,
+        PolicyNode<int>?[] entries,
+        int requests,
+        Func<int, int> keyAt,
+        bool sparseProtected = false
+    )
+    {
+        int hits = 0;
+        for (int i = 0; i < requests; i++)
+        {
+            int key = keyAt(i);
+            if (entries[key] is { IsAlive: true } current)
+            {
+                hits++;
+                // Keep every promotion even when feedback on protected hits is sparse.
+                if (!sparseProtected || current.Queue != PolicyQueue.Protected || (i & 7) == 0)
+                    policy.RecordAccess(current);
+            }
+            else
+            {
+                uint hash = unchecked((uint)key * 0x9E3779B9u);
+                var node = new PolicyNode<int>.Standalone(key, 2, hash);
+                entries[key] = node;
+                policy.Add(node);
+            }
+            if (policy.MaintenanceDue)
+                policy.Maintain();
+        }
+
+        policy.AssertInvariants();
+        return hits;
+    }
+
+    [Test]
     public void ADisjointWorkingSetCanWarmUpAndTheOriginalCanReturn()
     {
         const int size = 8192;

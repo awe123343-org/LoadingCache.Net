@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.9.1 — experimental
+
+- Give first hits and probation promotions more room in weighted caches.
+  Under sustained turnover or read contention the policy samples repeat
+  hits on window and protected entries. Eviction order can change.
+  Request counts, expiry checks and refresh decisions still see every hit.
+- Keep more space for promoted entries while a new weighted working
+  set replaces the old one. This reduces repeated misses during
+  sustained changes in demand.
+- Reduce storage for strong entries with fixed expiry and no automatic
+  refresh. An explicit refresh still preserves the original deadline on
+  failure. The public API and .NET 8 minimum are unchanged.
+
+See the [Server GC comparison](docs/benchmarks/reuse-0.9.1/README.md)
+for workload changes, remaining regressions and memory measurements.
+
 ## 0.9.0 — experimental
 
 The public API and minimum .NET 8 requirement are unchanged.

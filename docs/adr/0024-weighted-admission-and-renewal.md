@@ -1,6 +1,6 @@
 # ADR 0024 — Weighted admission, hot reads and variable renewal
 
-Experimental 0.9 candidate, 29 December 2026.
+Implemented in 0.9.0 and refined in 0.9.1.
 [Measurements](../benchmarks/weighted-0.9/README.md) ·
 [Admission](0002-adaptive-policy.md) ·
 [Policy ownership](0020-latest-state-policy.md) ·
@@ -113,6 +113,41 @@ The interval can outlive a short burst. The
 [policy replays](../benchmarks/weighted-0.9/shifts.csv) include this
 cost alongside the gains on sustained changes of demand.
 
+## Reserve feedback for new demand in 0.9.1
+
+With a weighted limit, a burst of reads of the same resident can fill
+the ring before a probation hit reaches the policy. Losing a promotion
+can cost another load. For a window or protected entry we have already
+seen, losing a repeat costs only a frequency and recency observation.
+Keep the counted slots and [sample repeats](../concurrency.md) before
+the ordinary ring offer. The policy publishes a mode so an uncontended
+hit can skip both the policy lookup and the stripe table lookup.
+
+Use the eviction interval above as evidence of turnover. Require some
+window reuse and exclude intervals with an admission heavier than the
+initial window. One such entry can displace many light candidates that
+depend on their frequencies to survive. Separately, readers with a
+pending drain can sample after reservation collisions have expanded
+the table. This second signal works even when there are no evictions.
+
+With sparser feedback, an increase in the window can take space from
+protected just as promotions are replacing a previous hot set. Hold
+that increase while the replacement rule is active and observed
+positive hits exceed positive admissions. Leave the victim rule,
+whole-entry transfers and work budget intact.
+
+Otherwise a small probe can take several turnovers to catch up with
+moving demand. After the first turnover, if replacement is inactive,
+allow a growing window to approach its share of observed positive
+hits. Limit the proposed transfer to the main cache's share of those
+hits and keep the ordinary probe as a floor. Apply this only when the
+reuse interval enables sampling. This bounds the extra growth even
+when a scan reads every key twice. Every second read in such a scan
+can hit a tiny window. Using window hits alone would hand it most of
+the cache, displacing the set that will be needed on return. The
+[working sets](../benchmarks/reuse-0.9.1/README.md) compare first use,
+return and sustained turnover.
+
 ## Reserve maintenance work when it can arise
 
 A strong, untimed striped miss can install a placeholder, find a value
@@ -152,7 +187,10 @@ bulk-capable caches, weak references and owned values stay coordinated.
 
 - `WeightedPolicyTests` covers all placements of zeros in eight positions,
   updates through the full weight range, a multi-entry transfer across
-  counted hits, hot-set replacement and return, and interrupted adjustments.
+  counted hits, repeated hot-set changes under sparse feedback, return
+  from paired scans, and interrupted adjustments.
+- `ReadBeforeEvictionTests` exercises collisions, a full ring, probation
+  promotions, and the sampling reset on clear and resize.
 - `PolicyDequeRegressionTests` compares the direct and general eviction
   paths with and without positive window reuse, including merged reads
   and a protected zero-weight entry.
