@@ -6,5 +6,9 @@ namespace LoadingCache.Expiration;
 internal interface ITimerItem
 {
     int TimerSlot { get; set; }
+
+    // Only the owning wheel can use this index, and only for a live slot.
+    int TimerBucket { get; set; }
+
     ulong TimerDeadline { get; set; }
 }

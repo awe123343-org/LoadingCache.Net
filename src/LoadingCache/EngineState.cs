@@ -144,6 +144,10 @@ internal sealed partial class CacheEngine<TKey, TValue>
     {
         internal FixedWritePublication? PublishedWrite;
         internal int ExpirationSlot;
+
+        // Pair the indices here so the wheel needs only two links and
+        // an item reference. Fixed expiration only uses the slot.
+        public int TimerBucket { get; set; }
         internal long WriteTimestamp;
         internal long AccessTimestamp;
 

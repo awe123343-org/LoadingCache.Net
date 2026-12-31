@@ -40,13 +40,12 @@ internal sealed class TimerWheel<T>
     // The base unit is one normalized tick. The parent engine converts its
     // TimeProvider timestamp into this unit before crossing the module boundary.
     private readonly Bucket[] _buckets;
-    private readonly Queue<BucketWork> _work = new();
+    private readonly Queue<byte> _work = new();
     private readonly Level[] _levels;
     private const int PageShift = 7;
     private const int PageSize = 1 << PageShift;
     private Link[]?[] _pages = [];
     internal ulong CurrentTime { get; private set; }
-    private ulong _nextLinkSequence;
     internal int Count { get; private set; }
 
     internal TimerWheel(ulong initialTime = 0)
@@ -124,9 +123,12 @@ internal sealed class TimerWheel<T>
         for (int id = 1; id <= Count; id++)
             At(id).Item!.TimerSlot = -1;
         foreach (ref var bucket in _buckets.AsSpan())
-            bucket.Head = bucket.Tail = 0;
+        {
+            bucket.Head = bucket.Tail = bucket.Frontier = 0;
+            bucket.Visit = Visit.None;
+        }
         foreach (ref var level in _levels.AsSpan())
-            level.Occupied = level.Queued = 0;
+            level.Occupied = 0;
         _pages = [];
         Count = 0;
         _work.Clear();
@@ -151,10 +153,10 @@ internal sealed class TimerWheel<T>
     private bool Owns(T node, int id) =>
         id > 0 && id <= Count && ReferenceEquals(At(id).Item, node);
 
-    internal int GetBucketId(T node) => Owns(node, node.TimerSlot) ? At(node.TimerSlot).Bucket : -1;
+    internal int GetBucketId(T node) => Owns(node, node.TimerSlot) ? node.TimerBucket : -1;
 
     // The link identity is the entry, never its position. Move the last
-    // link into the hole without changing its sequence or bucket order.
+    // link into the hole, preserving bucket order and any pending boundary.
     // At most one empty page survives a drop in the number of timers.
     private void ReleaseSlot(int id, T node)
     {
@@ -165,12 +167,15 @@ internal sealed class TimerWheel<T>
             ref var moved = ref At(id);
             moved = At(last);
             moved.Item!.TimerSlot = id;
+            ref var bucket = ref _buckets[moved.Item.TimerBucket];
+            if (bucket.Frontier == last)
+                bucket.Frontier = id;
             if (moved.Previous == 0)
-                _buckets[moved.Bucket].Head = id;
+                bucket.Head = id;
             else
                 At(moved.Previous).Next = id;
             if (moved.Next == 0)
-                _buckets[moved.Bucket].Tail = id;
+                bucket.Tail = id;
             else
                 At(moved.Next).Previous = id;
         }
@@ -217,9 +222,7 @@ internal sealed class TimerWheel<T>
 
         while (budget > 0 && _work.Count != 0)
         {
-            BucketWork work = _work.Dequeue();
-            _levels[work.Level].Queued &= ~(1UL << work.Index);
-            ProcessBucket(work, ref budget, ref dueNodes);
+            ProcessBucket(ref _buckets[_work.Dequeue()], ref budget, ref dueNodes);
         }
 
         // A non-empty result owns its list even if a later advance runs before enumeration.
@@ -269,13 +272,16 @@ internal sealed class TimerWheel<T>
     internal void AssertInvariants()
     {
         HashSet<int> seen = [];
+        HashSet<byte> visits = [.. _work];
+        if (visits.Count != _work.Count)
+            throw new InvalidOperationException("A bucket was queued twice.");
         foreach (Bucket bucket in _buckets)
         {
             bool occupied = (_levels[bucket.Level].Occupied & (1UL << bucket.Index)) != 0;
             if (occupied != (bucket.Head != 0))
                 throw new InvalidOperationException("Timer bucket occupancy is inconsistent.");
             int previous = 0;
-            ulong sequence = 0;
+            bool foundFrontier = bucket.Frontier == 0;
             for (int id = bucket.Head; id != 0; id = At(id).Next)
             {
                 ref var link = ref At(id);
@@ -283,39 +289,40 @@ internal sealed class TimerWheel<T>
                     id > Count
                     || link.Item?.TimerSlot != id
                     || !seen.Add(id)
-                    || link.Bucket != bucket.Id
-                    || link.Sequence <= sequence
+                    || link.Item.TimerBucket != bucket.Id
                     || link.Previous != previous
                 )
                     throw new InvalidOperationException("A timer bucket link is inconsistent.");
                 previous = id;
-                sequence = link.Sequence;
+                foundFrontier |= id == bucket.Frontier;
             }
+
+            if (
+                !foundFrontier
+                || (bucket.Frontier != 0 && bucket.Visit != Visit.Resume)
+                || visits.Remove(bucket.Id) != (bucket.Visit != Visit.None)
+            )
+                throw new InvalidOperationException("A pending timer prefix is inconsistent.");
 
             if (bucket.Tail != previous)
                 throw new InvalidOperationException("A timer bucket tail is inconsistent.");
         }
 
-        if (seen.Count != Count)
+        if (seen.Count != Count || visits.Count != 0)
             throw new InvalidOperationException("Timer wheel count is inconsistent.");
     }
 
-    private void ProcessBucket(BucketWork work, ref int budget, ref List<T>? dueNodes)
+    private void ProcessBucket(ref Bucket bucket, ref int budget, ref List<T>? dueNodes)
     {
-        ref Bucket bucket = ref GetBucket(work.Level, work.Index);
-        ulong frontier = work.FrontierSequence;
-        if (frontier == 0 && bucket.Tail != 0)
-            frontier = At(bucket.Tail).Sequence;
-        while (bucket.Head != 0)
+        // One pass stops at its original tail, even when the tail moves
+        // or is unlinked between slices. New links wait for another visit.
+        if (bucket.Visit == Visit.Fresh)
+            bucket.Frontier = bucket.Tail;
+        bucket.Visit = Visit.None;
+        while (bucket.Frontier != 0)
         {
             int id = bucket.Head;
-            ref var link = ref At(id);
-            // A slot can be recycled while a continuation is outstanding.
-            // Sequence belongs to the link, so a later insertion cannot
-            // pass the old frontier even if it reused the very same id.
-            if (link.Sequence > frontier)
-                break;
-            var node = link.Item!;
+            var node = At(id).Item!;
             Unlink(id);
             if (IsDue(node.TimerDeadline, CurrentTime))
             {
@@ -326,7 +333,8 @@ internal sealed class TimerWheel<T>
                 LinkToWheel(id, node.TimerDeadline);
             if (--budget == 0)
             {
-                Enqueue(work.Level, work.Index, frontier);
+                bucket.Visit = Visit.Resume;
+                _work.Enqueue(bucket.Id);
                 break;
             }
         }
@@ -367,16 +375,16 @@ internal sealed class TimerWheel<T>
         }
     }
 
-    private void Enqueue(int level, int index, ulong frontierSequence = 0)
+    private void Enqueue(int level, int index)
     {
-        ulong mask = 1UL << index;
-        if ((_levels[level].Queued & mask) != 0)
-        {
-            return;
-        }
+        ref Bucket bucket = ref GetBucket(level, index);
+        if (bucket.Visit == Visit.None)
+            _work.Enqueue(bucket.Id);
 
-        _levels[level].Queued |= mask;
-        _work.Enqueue(new BucketWork(level, index, frontierSequence));
+        // Time can move past a partially drained bucket. Refresh its
+        // boundary so recently added timers do not wait a rotation.
+        bucket.Visit = Visit.Fresh;
+        bucket.Frontier = 0;
     }
 
     private void LinkToWheel(int id, ulong deadline)
@@ -386,11 +394,8 @@ internal sealed class TimerWheel<T>
             ? BucketIndex(0, CurrentTime)
             : BucketIndex(level, deadline);
         ref Bucket bucket = ref GetBucket(level, index);
-        if (_nextLinkSequence == ulong.MaxValue)
-            throw new InvalidOperationException("Timer link sequence exhausted.");
         ref var link = ref At(id);
-        link.Bucket = bucket.Id;
-        link.Sequence = ++_nextLinkSequence;
+        link.Item!.TimerBucket = bucket.Id;
         link.Previous = bucket.Tail;
         link.Next = 0;
         if (bucket.Tail == 0)
@@ -407,7 +412,11 @@ internal sealed class TimerWheel<T>
     private void Unlink(int id)
     {
         ref var link = ref At(id);
-        ref Bucket bucket = ref _buckets[link.Bucket];
+        ref Bucket bucket = ref _buckets[link.Item!.TimerBucket];
+        // Shrink only the captured prefix. If the last eligible item
+        // was its head, the next slice must leave all newcomers alone.
+        if (bucket.Frontier == id)
+            bucket.Frontier = link.Previous;
         if (link.Previous == 0)
         {
             bucket.Head = link.Next;
@@ -486,32 +495,35 @@ internal sealed class TimerWheel<T>
         }
     }
 
-    private readonly record struct BucketWork(int Level, int Index, ulong FrontierSequence);
+    private enum Visit : byte
+    {
+        None,
+        Fresh,
+        Resume,
+    }
 
-    // The wheel has at most 64 buckets at each level. Queued continuations
-    // outlive unlinks, so occupancy and the work queue need independent masks.
     private struct Level
     {
         internal int Offset;
         internal ulong Occupied;
-        internal ulong Queued;
     }
 
     private struct Link
     {
         internal T? Item;
-        internal ulong Sequence;
-        internal int Bucket;
         internal int Previous;
         internal int Next;
     }
 
     private struct Bucket(int id, int level, int index)
     {
-        internal readonly int Id = id;
+        // The five levels have 165 buckets in total.
+        internal readonly byte Id = checked((byte)id);
+        internal Visit Visit;
         internal readonly byte Level = checked((byte)level);
         internal readonly byte Index = checked((byte)index);
         internal int Head;
         internal int Tail;
+        internal int Frontier;
     }
 }

@@ -11,9 +11,55 @@ public sealed class TimerWheelTests
     {
         internal T Value { get; } = value;
         public int TimerSlot { get; set; }
+        public int TimerBucket { get; set; }
         public ulong TimerDeadline { get; set; }
         internal bool IsScheduled => TimerSlot > 0;
         internal bool IsRetired => TimerSlot < 0;
+    }
+
+    [Test]
+    public void RemovingAMovedFrontierLeavesTheRestOfThePassFrozen()
+    {
+        var wheel = new TimerWheel<TestTimer<int>>();
+        var nodes = Enumerable.Range(0, 5).Select(i => new TestTimer<int>(i)).ToArray();
+        wheel.Schedule(nodes[0], 64);
+        foreach (var item in nodes[1..4])
+            wheel.Schedule(item, 1);
+
+        // The first expiration compacts the original tail into its slot.
+        wheel.Advance(1, 1).DueNodes.Should().Equal(nodes[1]);
+        wheel.AssertInvariants();
+        wheel.Schedule(nodes[4], 1);
+        wheel.Reschedule(nodes[3], 1).Should().BeTrue();
+        wheel.Deschedule(nodes[0]).Should().BeTrue();
+        wheel.AssertInvariants();
+
+        var rest = wheel.Advance(1, 8);
+        rest.DueNodes.Should().Equal(nodes[2]);
+        rest.HasPending.Should().BeFalse();
+        wheel.Advance(1, 8).DueNodes.Should().Equal(nodes[4], nodes[3]);
+        wheel.AssertInvariants();
+    }
+
+    [Test]
+    public void ElapsedBucketRevisitsTheSuffixAfterAPartialPass()
+    {
+        var wheel = new TimerWheel<TestTimer<int>>();
+        var first = new TestTimer<int>(1);
+        var second = new TestTimer<int>(2);
+        var late = new TestTimer<int>(3);
+        wheel.Schedule(first, 1);
+        wheel.Schedule(second, 1);
+        wheel.Advance(1, 1).DueNodes.Should().Equal(first);
+        wheel.Schedule(late, 1);
+
+        // The current tick moves past the pending bucket. Without the
+        // elapsed visit, late has to wait for a full wheel rotation.
+        var result = wheel.Advance(2, 8);
+        result.DueNodes.Should().Equal(second, late);
+        result.HasPending.Should().BeFalse();
+        wheel.Count.Should().Be(0);
+        wheel.AssertInvariants();
     }
 
     [Test]
