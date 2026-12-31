@@ -40,12 +40,13 @@ public final class WriterControl {
         var callbacks = new AtomicLong();
         var builder = Caffeine.newBuilder().recordStats();
         switch (mode) {
-            case "weight" -> builder.maximumWeight(2L * CAPACITY).weigher((key, value) -> 2);
+            case "weight", "weight-ttl" -> builder.maximumWeight(2L * CAPACITY).weigher((key, value) -> 2);
             case "plain" -> builder.maximumSize(CAPACITY);
             case "listener" -> builder.maximumSize(CAPACITY)
                 .evictionListener((key, value, cause) -> callbacks.incrementAndGet());
-            default -> throw new IllegalArgumentException("Expected weight, plain or listener.");
+            default -> throw new IllegalArgumentException("Expected weight, weight-ttl, plain or listener.");
         }
+        if (mode.equals("weight-ttl")) builder.expireAfterWrite(java.time.Duration.ofMinutes(20));
         if (direct) builder.executor(Runnable::run);
         LoadingCache<Key, Key> cache = builder.build(key -> key);
         var process = ManagementFactory.getPlatformMXBean(OperatingSystemMXBean.class);
@@ -57,6 +58,8 @@ public final class WriterControl {
             cache.put(key, key);
         }
         cache.cleanUp();
+        if (callbacks.get() != (mode.equals("listener") ? CAPACITY : 0))
+            throw new IllegalStateException("Wrong prefill listener count.");
         var eviction = cache.policy().eviction().orElseThrow();
         long[] ticks = new long[LENGTH];
         long[] peaks = new long[workers];
@@ -105,7 +108,7 @@ public final class WriterControl {
             CacheStats delta = cache.stats().minus(before);
             if (error.get() != null) throw new IllegalStateException(error.get());
             if (cache.estimatedSize() != CAPACITY
-                    || eviction.weightedSize().orElse(CAPACITY) != (mode.equals("weight") ? 2L : 1L) * CAPACITY
+                    || eviction.weightedSize().orElse(CAPACITY) != (mode.startsWith("weight") ? 2L : 1L) * CAPACITY
                     || delta.missCount() != LENGTH || delta.hitCount() != 0
                     || delta.loadSuccessCount() != LENGTH || delta.loadFailureCount() != 0
                     || delta.evictionCount() != LENGTH

@@ -16,17 +16,22 @@ Console.Error.WriteLine(RuntimeInformation.FrameworkDescription);
 Console.Error.WriteLine(Stopwatch.Frequency);
 
 long callbacks = 0;
+bool weighted = args[1] is "weight" or "weight-ttl";
 var builder = args[1] switch
 {
-    "weight" => CacheBuilder.CreateWeighted<Key, Key>(Capacity * 2, Capacity * 2, static (_, _) =>
-        2
+    "weight" or "weight-ttl" => CacheBuilder.CreateWeighted<Key, Key>(
+        Capacity * 2,
+        Capacity * 2,
+        static (_, _) => 2
     ),
     "plain" => CacheBuilder.Create<Key, Key>(Capacity),
     "listener" => CacheBuilder
         .Create<Key, Key>(Capacity)
         .EvictionListener(_ => Interlocked.Increment(ref callbacks)),
-    _ => throw new ArgumentException("Expected weight, plain or listener."),
+    _ => throw new ArgumentException("Expected weight, weight-ttl, plain or listener."),
 };
+if (args[1] == "weight-ttl")
+    builder.ExpireAfterWrite(TimeSpan.FromMinutes(20));
 using var cache = builder.RecordStatistics().BuildLoading(static key => key);
 using var process = Process.GetCurrentProcess();
 for (int i = 0; i < 2 * Capacity; i++)
@@ -35,6 +40,19 @@ for (int i = 0; i < 2 * Capacity; i++)
     cache.Put(key, key);
 }
 cache.CleanUp();
+AwaitCallbacks(Capacity);
+
+// The last batch may already be with a timer dispatching outside the policy lock.
+void AwaitCallbacks(long expected)
+{
+    if (args[1] != "listener")
+        return;
+    if (Volatile.Read(ref callbacks) < expected)
+        SpinWait.SpinUntil(() => Volatile.Read(ref callbacks) >= expected, TimeSpan.FromSeconds(5));
+    if (Volatile.Read(ref callbacks) != expected)
+        throw new InvalidOperationException("Wrong eviction listener count.");
+}
+
 var ticks = new long[Length];
 var peaks = new long[workers];
 double Micros(double p) =>
@@ -80,6 +98,7 @@ for (int round = 0; round < Rounds; round++)
     foreach (var thread in threads)
         thread.Join();
     cache.CleanUp();
+    AwaitCallbacks(delivered + Length);
     double ns = Stopwatch.GetElapsedTime(begin).TotalNanoseconds / Length;
     double cpuNs = (process.TotalProcessorTime - cpu).TotalNanoseconds / Length;
     double bytes = (double)(GC.GetTotalAllocatedBytes(true) - allocated) / Length;
@@ -88,7 +107,7 @@ for (int round = 0; round < Rounds; round++)
     var after = cache.Statistics;
     if (
         cache.EstimatedCount != Capacity
-        || cache.Policy.Eviction.WeightedSize != Capacity * (args[1] == "weight" ? 2 : 1)
+        || cache.Policy.Eviction.WeightedSize != Capacity * (weighted ? 2 : 1)
         || after.Misses - before.Misses != Length
         || after.Hits != before.Hits
         || after.LoadSuccesses - before.LoadSuccesses != Length
@@ -97,7 +116,7 @@ for (int round = 0; round < Rounds; round++)
         || after.InFlightLoads != 0
         || after.MaintenanceBacklog != 0
         || after.MaintenanceFaults != 0
-        || callbacks - delivered != (args[1] == "listener" ? Length : 0)
+        || Volatile.Read(ref callbacks) - delivered != (args[1] == "listener" ? Length : 0)
     )
         throw new InvalidOperationException("Invalid window.");
 
