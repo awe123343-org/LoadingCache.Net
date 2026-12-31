@@ -50,9 +50,9 @@ Journals smaller than 32 slots reserve half for writers during replay.
 Larger journals share all slots between replay and producers. A batch
 can capture up to B changes. These slots remain charged through victim
 retirement. A quarter-full producer can help and a full producer must
-wait or help after releasing the stripe. On larger journals without a
-synchronous eviction listener, a voluntary helper can drain up to 32
-batches if its stripe keeps refilling. A one-shot timer covers short tails.
+wait or help after releasing the stripe. On larger journals a voluntary
+helper can drain up to 32 batches if its stripe keeps refilling. A
+synchronous listener can shorten this turn. A one-shot timer covers short tails.
 
 The admission count bounds journal work. One heavy admission can
 displace many lighter residents. During replay, the policy owner links
@@ -62,7 +62,15 @@ locks. It completes the lists before releasing the policy lock.
 
 Synchronous eviction delivery holds one captured event per victim until
 the operation dispatches its callbacks. A nested callback has a separate
-batch. A thread can retain one cleared list of up to 256 elements per
+batch. In an untimed size cache with only an eviction listener, a
+buffered stripe that no longer recycles entries can hold the retired
+entries themselves. Voluntary replay stops after collecting twice the
+journal budget, plus the rest of the current batch. At most 6,144
+identities per delivery can use this storage, including during a
+resize. Further events use copies. A slow callback can keep the
+remaining entries and their payloads live until delivery.
+
+A thread can retain one cleared list of up to 256 elements per
 closed engine type. A cache can also retain one cleared overflow list
 with at most 2,048 elements and 64 KiB of element storage. Larger batches
 still deliver every eviction and release the array after dispatch. These

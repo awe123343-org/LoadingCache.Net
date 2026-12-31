@@ -716,6 +716,19 @@ internal sealed partial class CacheEngine<TKey, TValue>
         long weight = 0;
         bool weighted = _weigher is not null;
         var cause = weighted ? RemovalCause.Weight : RemovalCause.Size;
+        // A buffered server stripe no longer reuses entries. After exact
+        // retirement both payloads are stable and the next policy link
+        // is free. Timed, weighted and dual-listener paths keep snapshots.
+        var delivery =
+            _evictionListener is not null
+            && !weighted
+            && !_hasExpiration
+            && _listenerDispatcher is null
+            && stripe.Buffered
+            && (_spareCapacity == 0 || _reuseColdEntriesOnly)
+            && ReferenceEquals(_currentEvictionScope?.Owner, this)
+                ? _currentEvictionScope
+                : null;
         lock (stripe)
         {
             while (victims is not null)
@@ -728,6 +741,8 @@ internal sealed partial class CacheEngine<TKey, TValue>
                 retired++;
                 if (weighted)
                     weight = SaturatingAdd(weight, entry.ResidentWeight);
+                if (delivery is not null && !entry.RemovalNotified && delivery.TryCapture(entry))
+                    continue;
                 if (_observesRemovals)
                     QueueRemovalNotificationLocked(entry, cause, eviction: true, out _);
                 if (_spareCapacity != 0)

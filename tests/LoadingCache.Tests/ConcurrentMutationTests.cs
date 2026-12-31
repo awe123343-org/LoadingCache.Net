@@ -133,6 +133,121 @@ public sealed class ConcurrentMutationTests
     }
 
     [Test]
+    public async Task ListenerDeliveryBoundsVoluntaryReplayEvenIfEveryBatchRefills()
+    {
+        const int capacity = 16_384;
+        const int stripes = 16;
+        const int batch = 8 * stripes;
+        // The eighth change on the first stripe starts the helper.
+        const int first = batch - stripes + 1;
+        var gates = new Gates();
+        var stops = Enumerable.Range(0, 10).Select(_ => new BlockingTestHook(Watchdog)).ToArray();
+        int delivered = 0;
+        int replayed = -1;
+        using var cache = Create(
+            gates,
+            maximum: capacity,
+            onReplay: () =>
+            {
+                if (replayed < 0)
+                    return;
+                int offset = replayed++;
+                if (offset % batch == 0 && offset / batch < stops.Length)
+                    stops[offset / batch].Invoke();
+            },
+            listener: _ => Interlocked.Increment(ref delivered)
+        );
+
+        void Insert(int start, int count)
+        {
+            for (int i = start; i < start + count; i++)
+                cache.Put(i, i);
+        }
+
+        // Start a journal on each stripe, then reach capacity without eviction.
+        await WhilePolicyBusy(cache, gates, () => Insert(0, stripes));
+        Insert(stripes, capacity - stripes);
+        cache.CleanUp();
+        replayed = 0;
+        int inserted = first;
+        Task writer = Start(() => Insert(capacity, first));
+        try
+        {
+            foreach (var stop in stops)
+            {
+                await Task.WhenAny(writer, stop.Entered).WaitAsync(Watchdog);
+                if (writer.IsCompleted)
+                    break;
+                await Start(() => Insert(capacity + inserted, batch)).WaitAsync(Watchdog);
+                inserted += batch;
+                stop.Release();
+            }
+            await writer.WaitAsync(Watchdog);
+        }
+        finally
+        {
+            foreach (var stop in stops)
+                await stop.DisposeAsync();
+            await writer.WaitAsync(Watchdog);
+        }
+
+        // Delivery must interrupt the refills, leaving one batch for cleanup.
+        stops.Should().OnlyContain(stop => !stop.TimedOut);
+        delivered.Should().BeInRange(1024, 1024 + batch - 1);
+        delivered.Should().Be(inserted - batch);
+        replayed = -1;
+        cache.CleanUp();
+        delivered.Should().Be(inserted);
+        Check(cache);
+    }
+
+    [Test]
+    public async Task BufferedVictimsKeepTheirOwnValuesThroughListenerReentryAndFailure()
+    {
+        const int capacity = 16_384;
+        const int stripes = 16;
+        const int extra = 7 * stripes;
+        var gates = new Gates();
+        var delivered = new List<RemovalNotification<int, int>>();
+        CacheEngine<int, int>? owner = null;
+        using var cache = Create(gates, maximum: capacity, listener: notice =>
+        {
+            delivered.Add(notice);
+            if (delivered.Count == 1)
+            {
+                owner!.Clear();
+                owner.Put(notice.Key, -1);
+                throw new InvalidOperationException();
+            }
+        });
+        owner = cache;
+
+        await WhilePolicyBusy(cache, gates, () =>
+        {
+            for (int key = 0; key < stripes; key++)
+                cache.Put(key, key);
+        });
+        for (int key = stripes; key < capacity; key++)
+            cache.Put(key, key);
+        cache.CleanUp();
+
+        for (int key = capacity; key < capacity + extra; key++)
+            cache.Put(key, key);
+        delivered.Should().BeEmpty();
+        cache.CleanUp();
+
+        delivered.Should().HaveCount(extra).And.OnlyHaveUniqueItems(n => n.Key);
+        delivered
+            .Should()
+            .OnlyContain(n => n.Cause == RemovalCause.Size && n.Weight == 1 && n.Value == n.Key);
+        cache.GetStatistics().ListenerFailures.Should().Be(1);
+        cache.EstimatedCount.Should().Be(1);
+        cache.TryGet(delivered[0].Key, out int value).Should().BeTrue();
+        value.Should().Be(-1);
+        Check(cache);
+    }
+
+    [Test]
     public async Task ABufferedStripeLeavesTheServerPoolBehind()
     {
         const int capacity = 4096;
@@ -969,7 +1084,8 @@ public sealed class ConcurrentMutationTests
         int maximum = 256,
         IEqualityComparer<int>? comparer = null,
         int? pending = null,
-        Action? onReplay = null
+        Action? onReplay = null,
+        Action<RemovalNotification<int, int>>? listener = null
     ) =>
         new(
             new CacheEngineOptions<int, int>
@@ -980,11 +1096,13 @@ public sealed class ConcurrentMutationTests
                 RecordStatistics = true,
                 MaxConcurrentLoads = limit,
                 MaxPendingLoadKeys = pending,
+                EvictionListener = listener,
                 TestHooks = new LoadingCacheTestHooks
                 {
                     WritePacingClock = gates.Clock,
                     InitialWriteCursor = int.MaxValue - 3,
                     BetweenPolicyStateReads = onReplay,
+                    SpareCapacity = listener is null ? null : 0,
                     AfterFlightInstalled = () =>
                         Interlocked.Exchange(ref gates.Installed, null)?.Invoke(),
                     BeforeWriteDeadlineDrain = () =>

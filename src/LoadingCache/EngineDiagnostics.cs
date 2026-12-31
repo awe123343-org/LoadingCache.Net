@@ -442,7 +442,45 @@ internal sealed partial class CacheEngine<TKey, TValue>
             _spareEvictionScope = this;
         }
 
-        internal bool HasPending => _notifications is { Count: > 0 };
+        // A buffered size eviction has already detached these entries
+        // from both the directory and policy. Their links can serve one
+        // delivery. Drop each link before handing control to user code.
+        private Entry? _first;
+        private Entry? _last;
+        private int _captured;
+
+        private bool HasCopies => _notifications is { Count: > 0 };
+        internal bool HasPending => _first is not null || HasCopies;
+
+        // One ordinary notification changes the rest of this scope to
+        // snapshots, preserving delivery order across both representations.
+        internal bool TryCapture(Entry retired)
+        {
+            if (HasCopies || _captured == 3 * MaxConcurrentWriteCapacity)
+                return false;
+            retired.KeepIdentityLocked();
+            retired.RemovalNotified = true;
+            if (_last is { } previous)
+                previous.Next = retired;
+            else
+                _first = retired;
+            _last = retired;
+            _captured++;
+            return true;
+        }
+
+        // Stop after two journals. A final batch may carry up to a
+        // third one. The hard limit above also covers unrelated drains.
+        internal bool CanContinue(CacheEngine<TKey, TValue> owner) =>
+            ReferenceEquals(Owner, owner)
+            && _captured > 0
+            && !HasCopies
+            && _captured
+                < 2
+                    * Math.Min(
+                        owner._stripeCapacity * owner._stripes.Length,
+                        MaxConcurrentWriteCapacity
+                    );
 
         internal void Add(RemovalNotification<TKey, TValue> notification) =>
             (
@@ -455,6 +493,26 @@ internal sealed partial class CacheEngine<TKey, TValue>
             if (restore)
             {
                 _currentEvictionScope = Parent;
+            }
+
+            if (_first is { } item)
+            {
+                _first = _last = null;
+                _captured = 0;
+                while (item is not null)
+                {
+                    var next = (Entry?)item.Next;
+                    item.Next = null;
+                    Owner!.DispatchSynchronousEviction(
+                        new(
+                            item.StrongKey,
+                            item.ImmutableStrongValue,
+                            RemovalCause.Size,
+                            item.ResidentWeight
+                        )
+                    );
+                    item = next;
+                }
             }
 
             if (_notifications is { Count: > 0 } notifications)

@@ -471,8 +471,22 @@ only the applied prefix. Clear resets every cursor to the same tail.
 After a voluntary drain, a refill on the initiating stripe lets the
 current writer serve another batch under the same policy lock. The
 writer stops after 32 batches or at the first pass without a refill.
-Small journals and synchronous eviction delivery keep a single pass.
+Small journals keep a single pass. A synchronous listener normally does
+too. For size eviction on a buffered stripe that has stopped recycling,
+the writer can retain the detached entries until delivery. It stops
+helping after collecting twice the journal budget or on the first copied
+notification. The current pass always finishes. This applies only to
+strong, untimed mappings with no separate removal listener.
 This limit applies to voluntary help. A cleanup can drain all prior work.
+
+The policy owner unlinks each victim and the key owner retires that
+exact mapping before the operation takes its identity. The operation
+uses the now free policy links in retirement order. Once a notification
+needs a copy, every later notification in the delivery uses a copy too.
+The caller detaches the chain outside all locks, clears each link before
+calling the listener and then dispatches the copies. Nested operations
+cannot extend that chain or acquire a retired entry as a spare.
+
 The owner replays up to 256 available reads before admission and checks the
 adaptive sample at the end of each batch, including inline publication.
 A writer reserves space for up to two changes before mutating. After

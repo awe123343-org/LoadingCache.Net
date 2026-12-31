@@ -416,17 +416,19 @@ internal sealed partial class CacheEngine<TKey, TValue>
                 _assisting = true;
                 // A refill of this stripe during replay is evidence that
                 // another writer needs the same work. Amortize the handoff
-                // without monopolizing the gate or delaying synchronous
-                // callbacks. Each pass ends with a fresh capacity grant.
-                int passes =
-                    _stripeCapacity >= FullJournalThreshold && _evictionListener is null
-                        ? MaxAssistedBatches
-                        : 1;
+                // without monopolizing the gate. Each pass grants new capacity.
+                // A listener can shorten the turn to deliver captured victims.
+                int passes = _stripeCapacity >= FullJournalThreshold ? MaxAssistedBatches : 1;
                 do
                 {
                     if (_disposed != 0 || !DrainChanges() || stripe.Pending <= 0)
                         break;
                     _policy.ObserveConcurrentWrites();
+                    if (
+                        _evictionListener is not null
+                        && _currentEvictionScope?.CanContinue(this) != true
+                    )
+                        break;
                 } while (--passes != 0);
             }
             finally

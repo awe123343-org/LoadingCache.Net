@@ -470,6 +470,66 @@ public sealed class EngineRetentionTests
         GC.KeepAlive(cache);
     }
 
+    [Test]
+    public async Task BufferedShrinkPreservesOrderAndReleasesBothKindsOfNotifications()
+    {
+        // Exceed the limit on held identities in a single synchronous delivery.
+        const int capacity = 8_192;
+        var selected = new List<int>();
+        var delivered = new List<int>();
+        var values = new List<WeakReference>();
+        var watchdog = TimeSpan.FromSeconds(10);
+        await using var held = new BlockingTestHook(watchdog);
+        using var cache = new CacheEngine<int, Payload>(
+            new CacheEngineOptions<int, Payload>
+            {
+                MaximumSize = capacity,
+                SupportsBulkLoading = false,
+                EvictionListener = notice =>
+                {
+                    delivered.Add(notice.Key);
+                    values.Add(new WeakReference(notice.Value));
+                },
+                TestHooks = new LoadingCacheTestHooks
+                {
+                    SpareCapacity = 0,
+                    WritePacingClock = new WriteMaintenanceBackstopTests.TrackingClock(),
+                    BeforePolicyMaintenance = held.Invoke,
+                    BeforeVictimRetirement = key => selected.Add((int)key),
+                },
+            }
+        );
+        // Put once on each stripe while maintenance holds the policy lock.
+        var maintenance = Task.Run(cache.CleanUp);
+        try
+        {
+            await held.Entered.WaitAsync(watchdog);
+            for (int key = 0; key < 16; key++)
+                cache.Put(key, new Payload());
+        }
+        finally
+        {
+            held.Release();
+            await maintenance.WaitAsync(watchdog);
+        }
+        held.TimedOut.Should().BeFalse();
+        FillAndShrink(cache, capacity);
+        delivered.Should().HaveCount(capacity - 1).And.Equal(selected);
+        var references = values.ToArray();
+        CollectTargets(references);
+        references.Should().OnlyContain(reference => !reference.IsAlive);
+        GC.KeepAlive(cache);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void FillAndShrink(CacheEngine<int, Payload> cache, int capacity)
+    {
+        for (int key = 16; key < capacity; key++)
+            cache.Put(key, new Payload());
+        cache.CleanUp();
+        cache.Policy.Eviction!.SetMaximum(1);
+    }
+
     [MethodImpl(MethodImplOptions.NoInlining)]
     private static WeakReference[] ShrinkAndClear(ICache<int, Payload> cache)
     {
