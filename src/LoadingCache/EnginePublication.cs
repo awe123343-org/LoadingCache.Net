@@ -94,7 +94,16 @@ internal sealed partial class CacheEngine<TKey, TValue>
             MarkDictionaryTransformMutation(key, hash);
             RecordBulkMutationLocked(key);
             _entries.TryGetValue(key, hash, out Entry? existing);
-            if (!TryReplaceResidentValueLocked(existing, value, weight, out replacementPolicyToken))
+            if (
+                explicitDuration.HasValue
+                && variableDuration > TimeSpan.Zero
+                && existing is VariableOrRefreshEntry timed
+                && TryReplaceVariableLocked(timed, value, weight, variableDuration)
+            )
+                replacementPolicyToken = timed;
+            else if (
+                !TryReplaceResidentValueLocked(existing, value, weight, out replacementPolicyToken)
+            )
                 PublishNewEntryLocked(key, hash, value, weight, variableDuration, existing);
         }
 

@@ -449,40 +449,60 @@ internal sealed partial class CacheEngine<TKey, TValue>
         QueueReplacementNotificationLocked(entry.StrongKey, old, weight);
     }
 
-    // The transform still owns the validated key and entry. Keep the
-    // existing schedule on extension: the old deadline rechecks the
-    // current publication. A selected victim needs a new identity.
-    private bool TryRenewVariableEntryLocked(
-        Entry entry,
-        TKey key,
+    // A shorter explicit duration may require a wheel edit. The caller
+    // owns the key and journal space. Revalidate the current value under
+    // the same entry lock used by covered renewals and victim retirement.
+    private bool TryReplaceVariableLocked(
+        VariableOrRefreshEntry entry,
         TValue value,
         long weight,
         TimeSpan duration
     )
     {
-        if (
-            !HasKeyStripes
-            || _hasAutomaticRefresh
-            || entry.Flight is not null
-            || entry.PolicyDetached
-            || entry.PublicationPending
-            || entry.ResidentWeight != weight
-            || entry.IsEvicted
-        )
+        if (!HasKeyStripes)
             return false;
+        lock (entry.Sync)
+        {
+            if (entry.Retired || !entry.IsReady || !CanRenewVariableEntryLocked(entry, weight))
+                return false;
+            long now = GetPublicationTimestamp();
+            if (IsVariableExpired(entry, now))
+                return false;
+            _testHooks?.BeforeEntryMutationCommit?.Invoke(entry.Sync);
+            RenewVariableEntryLocked(entry, value, weight, duration, now);
+            return true;
+        }
+    }
 
+    // A selected victim needs a new identity. A transform or explicit
+    // duration update can otherwise retain the mapping and its weight.
+    private bool CanRenewVariableEntryLocked(Entry entry, long weight) =>
+        HasKeyStripes
+        && !_hasAutomaticRefresh
+        && entry.Flight is null
+        && !entry.PolicyDetached
+        && !entry.PublicationPending
+        && entry.ResidentWeight == weight
+        && !entry.IsEvicted;
+
+    private void RenewVariableEntryLocked(
+        VariableOrRefreshEntry entry,
+        TValue value,
+        long weight,
+        TimeSpan duration,
+        long now
+    )
+    {
         // A later selection must acquire this same key before retirement.
-        // Only a shorter deadline needs a new wheel position. The journal
-        // carries that change when another thread owns the wheel.
-        MarkDictionaryTransformMutation(key, entry.Hash);
-        long now = GetPublicationTimestamp();
+        // Keep an earlier visit. An uncovered reduction, immediate expiry
+        // or cancellation goes through the reliable journal.
         bool reschedule =
             duration == TimeSpan.MaxValue
-            || duration < GetRemainingDuration(entry, now, ExpirationKind.Variable);
-        ReplaceVariableValue((VariableOrRefreshEntry)entry, value, weight, now, duration);
+            || duration <= TimeSpan.Zero
+            || !IsVariableDeadlineCovered(entry, now, duration);
+        ReplaceVariableValue(entry, value, weight, now, duration);
         if (reschedule)
             RescheduleEntryLocked(entry);
-        return true;
     }
 
     private TimeSpan ComputeCreateDuration(TKey key, TValue value) =>
@@ -675,6 +695,8 @@ internal sealed partial class CacheEngine<TKey, TValue>
             // scheduled another visit on the very same mapping.
             if (entry.TimerSlot != 0)
                 continue;
+            if (HasKeyStripes && TryRearmLiveVariableLocked(wheel, entry, now))
+                continue;
             if (!_entries.IsCurrent(entry))
             {
                 wheel.Retire(entry);
@@ -694,6 +716,38 @@ internal sealed partial class CacheEngine<TKey, TValue>
             }
         }
         wheel.ReturnBatch(advanced);
+    }
+
+    // Striped entries are strong. The gate excludes Clear and the entry
+    // lock fences removal and replacement. The unlocked hint can only
+    // route us to the full key check, never decide freshness.
+    private bool TryRearmLiveVariableLocked(
+        TimerWheel<VariableOrRefreshEntry> wheel,
+        VariableOrRefreshEntry entry,
+        ulong now
+    )
+    {
+        if (IsVariableDue(entry, _expirationTimestamp))
+            return false;
+        lock (entry.Sync)
+        {
+            if (
+                !entry.IsReady
+                || entry.Retired
+                || entry.PolicyDetached
+                || entry.DeadlineVersion <= 0
+            )
+                return false;
+            var remaining = GetRemainingDuration(
+                entry,
+                _expirationTimestamp,
+                ExpirationKind.Variable
+            );
+            if (remaining <= TimeSpan.Zero)
+                return false;
+            ScheduleDeadlineLocked(wheel, entry, now, remaining);
+            return true;
+        }
     }
 
     private bool TryRetireVariableLocked(Entry entry, long now)
@@ -813,7 +867,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
         RemoveCurrentEntryLocked(entry, collected: true);
     }
 
-    private static void ScheduleDeadlineLocked(
+    private void ScheduleDeadlineLocked(
         TimerWheel<VariableOrRefreshEntry> wheel,
         Entry entry,
         ulong now,
@@ -831,6 +885,12 @@ internal sealed partial class CacheEngine<TKey, TValue>
         ulong deadline = AddExpirationTicks(now, remaining);
         if (timed.TimerSlot > 0)
         {
+            // Keep the first two edits exact. On a frequently edited key,
+            // an earlier visit can absorb further reductions down to half
+            // the remaining lifetime. The live deadline never moves here.
+            // A detached visit below always rearms at the exact deadline.
+            if (HasKeyStripes && timed.DeadlineVersion > 3 && deadline < timed.TimerDeadline)
+                deadline -= (deadline - now) / 2;
             wheel.Reschedule(timed, deadline);
         }
         else

@@ -159,12 +159,17 @@ and pending continuations. An expiration pass normally visits up to
 up to 2,048. Only journals with captured work contribute to that
 budget. Teardown can visit every entry.
 
-The policy owner installs a variable wheel visit while holding the entry
-monitor that protects the sampled deadline. A striped writer can leave
-that visit alone when the new deadline is no earlier. An earlier visit
-always rechecks the current duration. An uncovered earlier deadline goes
-through the key owner and its reliable journal. The prompt variable
-scheduler remains coordinated.
+The policy owner installs each variable wheel visit under the entry
+monitor. A striped edit can reuse a visit that falls on or before the new
+deadline. A deadline before that visit needs the key owner and journal.
+After two edits, bringing a scheduled visit forward can reserve a check
+halfway to the new deadline. Further reductions can share that check.
+Lookup and policy queries always use the exact duration.
+
+An early visit rechecks the live entry under its monitor and schedules
+the exact remaining lifetime. Only a later edit can add another early
+check. Removal still revalidates under the key and entry locks. Prompt
+variable scheduling keeps exact visits and coordinated updates.
 
 For strong, striped variable expiry without automatic refresh, readers and
 unconditional writes can sample an atomic value and its deadline before
@@ -173,9 +178,12 @@ deadline revision, releases each changed field, then releases the new
 revision. A reader acquires the revision, value, publication, timestamp and
 duration, samples time and verifies the revision again. Seeing a new field
 also exposes the closed or newer revision. Conflicts resolve the current
-mapping under key ownership. A callback runs outside both locks. Its result
-must still match the observed revision and a live entry at commit, even
-when two edits share a clock tick. Rollback also advances the revision.
+mapping under key ownership. A same-weight explicit replacement can keep
+the live entry while moving its visit. A flight, a pending publication
+or a selected victim rules out that shortcut. Callbacks run outside
+both locks. Their results must still match the observed revision and a
+live entry at commit, even when two edits share a clock tick. Rollback
+also advances the revision.
 
 One terminal record supports synchronous monitor waits and a lazy shared Task created with `RunContinuationsAsynchronously`. Public ValueTasks are per-call containers. The synchronous path never blocks on an arbitrary user task. No lock contains await, `.Wait()` or `.Result`.
 

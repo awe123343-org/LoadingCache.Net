@@ -293,15 +293,17 @@ internal sealed partial class CacheEngine<TKey, TValue>
                         if (
                             snapshot.State == DictionaryTransformState.Present
                             && _expiry is not null
-                            && TryRenewVariableEntryLocked(
-                                current!,
-                                key,
-                                mutation.Value,
-                                weight,
-                                duration
-                            )
+                            && CanRenewVariableEntryLocked(current!, weight)
                         )
                         {
+                            MarkDictionaryTransformMutation(key, hash);
+                            RenewVariableEntryLocked(
+                                (VariableOrRefreshEntry)current!,
+                                mutation.Value,
+                                weight,
+                                duration,
+                                GetPublicationTimestamp()
+                            );
                             renewed = current;
                             break;
                         }
