@@ -415,9 +415,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
         if (
             _requiresReadTime
             && (
-                !HasKeyStripes
-                || !_useFixedResidentReads
-                || _hasAutomaticRefresh
+                !_useFixedResidentReads
                 || reweigh
                 || (!_useFixedWriteSnapshots && !Entry.SupportsAtomicStrongValue)
             )
@@ -456,6 +454,10 @@ internal sealed partial class CacheEngine<TKey, TValue>
                     // The previous timestamps remain safe lower bounds.
                     // Maintenance checks the renewed ages under this key.
                     ((TimedEntry)entry).RenewFixed(value, sample.Now);
+                    // Coordinated writes service due deadlines directly.
+                    // The current index visit can stay at its earlier time.
+                    if (!HasKeyStripes && _hasExpiration)
+                        AdvanceExpirationLocked(sample.Now);
                 }
                 else
                 {

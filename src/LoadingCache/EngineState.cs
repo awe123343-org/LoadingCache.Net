@@ -160,7 +160,12 @@ internal sealed partial class CacheEngine<TKey, TValue>
 
         internal void PublishWriteSnapshot(TValue value, long timestamp)
         {
-            Volatile.Write(ref PublishedWrite, new FixedWritePublication(value, timestamp));
+            // The revision now names the complete publication. An
+            // atomic reader can validate the value and timestamp directly.
+            Volatile.Write(
+                ref PublishedWrite,
+                SupportsAtomicStrongValue ? null : new FixedWritePublication(value, timestamp)
+            );
         }
 
         internal void PublishInitialWriteSnapshot(TValue value, long timestamp)
@@ -191,6 +196,8 @@ internal sealed partial class CacheEngine<TKey, TValue>
             SetValue(value, weak: false);
             Volatile.Write(ref WriteTimestamp, timestamp);
             Volatile.Write(ref AccessTimestamp, timestamp);
+            if (this is RefreshEntry refresh)
+                refresh.HasRefreshFailure = false;
             Volatile.Write(ref DeadlineVersion, ++PublicationRevision);
         }
 

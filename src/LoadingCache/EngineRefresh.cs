@@ -561,8 +561,10 @@ internal sealed partial class CacheEngine<TKey, TValue>
                                     );
                                     publishedRevision = entry.PublicationRevision;
                                     _entries.SetPolicyDetached(entry, false);
+                                    // The old task belonged to the previous value. As
+                                    // for a Put, the first task reader installs a new
+                                    // stable snapshot under this same entry lock.
                                     entry.RefreshFlight = null;
-                                    entry.SharedTask = _weakValues ? null : Task.FromResult(value);
                                     InvokeHook(_testHooks?.BeforeRefreshSnapshotPublished);
                                     if (_useFixedWriteSnapshots)
                                     {
@@ -670,7 +672,11 @@ internal sealed partial class CacheEngine<TKey, TValue>
                     )
                     {
                         entry.PublicationPending = true;
-                        previousSnapshot.Restore(entry, _testHooks?.BeforeRefreshSnapshotRestored);
+                        previousSnapshot.Restore(
+                            entry,
+                            _useFixedWriteSnapshots,
+                            _testHooks?.BeforeRefreshSnapshotRestored
+                        );
                         _entries.SetPolicyDetached(entry, previousSnapshot.PolicyDetached);
                         restored = true;
                     }
@@ -931,13 +937,11 @@ internal sealed partial class CacheEngine<TKey, TValue>
         private readonly long _refreshFailureTimestamp;
         private readonly bool _hasRefreshFailure;
 
-        internal void Restore(Entry entry, Action? beforeSnapshotRestored)
+        internal void Restore(Entry entry, bool protectReaders, Action? beforeSnapshotRestored)
         {
             var timed = entry as TimedEntry;
-            if (timed?.PublishedWrite is not null)
-            {
-                timed.PrepareWriteSnapshotUpdate();
-            }
+            if (protectReaders)
+                timed!.PrepareWriteSnapshotUpdate();
             entry.SharedTask = null;
             long previous = entry.BeginPublication();
             entry.SetValue(Value, _weakValue);
@@ -971,8 +975,8 @@ internal sealed partial class CacheEngine<TKey, TValue>
                 : _sharedTask is { IsCompletedSuccessfully: true } ? _sharedTask
                 : Task.FromResult(Value);
             entry.RefreshFlight = null;
-            if (timed?.PublishedWrite is not null)
-                timed.PublishWriteSnapshot(Value, _writeTimestamp);
+            if (protectReaders)
+                timed!.PublishWriteSnapshot(Value, _writeTimestamp);
         }
     }
 
