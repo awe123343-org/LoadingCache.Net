@@ -367,8 +367,8 @@ internal sealed partial class CacheEngine<TKey, TValue>
             try
             {
                 _assisting = true;
-                if (_disposed == 0)
-                    DrainChanges();
+                if (_disposed == 0 && DrainChanges() && stripe.Pending > 0)
+                    _policy.ObserveConcurrentWrites();
             }
             finally
             {

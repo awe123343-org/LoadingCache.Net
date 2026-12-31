@@ -258,9 +258,18 @@ internal sealed class WindowTinyLfuEnginePolicy : IDisposable
         }
     }
 
-    // On saturation or contention fall back to the ring.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static bool TryCountRecentHit(PolicyEntry token, int generation, int observed)
     {
+        // An already hot, protected mapping can absorb repeated hits
+        // without bouncing its cache line between readers.
+        if (
+            generation == 0
+            && PolicyEntry.IsCapped(observed)
+            && (~observed & PolicyEntry.ProtectedHitMask) >= ProtectedReadWindow.ConcurrentHitLimit
+        )
+            return true;
+
         return (observed & PolicyEntry.HitMask(observed)) != 0
             && (generation == 0 || (~observed >> PolicyEntry.RecentBits) == generation)
             && Interlocked.CompareExchange(ref token.Observed, observed - 1, observed) == observed;
@@ -369,6 +378,8 @@ internal sealed class WindowTinyLfuEnginePolicy : IDisposable
 
     internal long WindowMaximum => _policy.WindowMaximum;
     internal bool ColdWindow => _policy.ColdWindow;
+
+    internal void ObserveConcurrentWrites() => _protectedReads?.ObserveConcurrentWrites();
 
     internal void BeginPublication(PolicyEntry token)
     {

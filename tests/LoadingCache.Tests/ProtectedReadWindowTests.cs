@@ -171,6 +171,77 @@ public sealed class ProtectedReadWindowTests
     }
 
     [Test]
+    [Arguments(7, false)]
+    [Arguments(8, true)]
+    public void ConcurrentWritesCapOnlyEstablishedRepeatsForOneTurn(int first, bool cap)
+    {
+        var gate = new object();
+        using var policy = Create(gate);
+        var hot = Fill(policy, gate)[0];
+        policy.OnAccess(hot);
+        lock (gate)
+        {
+            policy.BeginChanges();
+            policy.BeginChanges();
+        }
+        long enqueued = policy.GetReadBufferStatistics().Enqueued;
+        for (int i = 0; i < first; i++)
+            policy.OnAccess(hot);
+        policy.PendingRecentHits.Should().Be(first);
+
+        lock (gate)
+            policy.ObserveConcurrentWrites();
+        Advance();
+        policy.OnAccess(hot, PolicyEntry.MaxGeneration);
+        for (int i = 0; i < 4; i++)
+            policy.OnAccess(hot);
+        policy.PendingRecentHits.Should().Be(4);
+        for (int i = 0; i < 32; i++)
+            policy.OnAccess(hot);
+        policy.PendingRecentHits.Should().Be(cap ? 8 : 36);
+        policy.GetReadBufferStatistics().Enqueued.Should().Be(enqueued);
+
+        // Without more concurrent writes even a hot entry returns to
+        // ordinary counting when the slot comes around again.
+        Advance();
+        for (int i = 0; i < 28; i++)
+            policy.OnAccess(hot);
+        policy.PendingRecentHits.Should().Be(28);
+        policy.CleanUp();
+        policy.AssertInvariants();
+
+        void Advance()
+        {
+            lock (gate)
+            {
+                policy.BeginChanges();
+                for (int i = 0; i < 4; i++)
+                    policy.Reconcile(new PolicyEntry(), retired: false);
+                policy.FinishChanges();
+            }
+        }
+    }
+
+    [Test]
+    [Arguments(false, 0)]
+    [Arguments(false, PolicyEntry.ProtectedCapacity - 1)]
+    [Arguments(true, 0)]
+    [Arguments(true, PolicyEntry.ProtectedCapacity - 1)]
+    public void AFullCounterPreservesTheSlotAndCappingMode(bool cap, int slot)
+    {
+        var token = new PolicyEntry();
+        token.ObserveProtected(slot, cap);
+        int initial = token.Observed;
+        for (int count = 0; count <= PolicyEntry.ProtectedHitMask; count++)
+        {
+            int stamp = initial - count;
+            PolicyEntry.ProtectedSlot(stamp).Should().Be(slot);
+            PolicyEntry.IsCapped(stamp).Should().Be(cap);
+            PolicyEntry.Hits(stamp).Should().Be(count);
+        }
+    }
+
+    [Test]
     public void JournalAdmissionsRenewActiveCountsAndReleaseQuietMappings()
     {
         var gate = new object();

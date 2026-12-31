@@ -510,15 +510,23 @@ Both inline and buffered writers can fold reads of protected mappings
 in a [bounded FIFO](adr/0022-directory-and-read-replay.md).
 An ordinary offer first pins the identity. The slot id and the generation
 of a recyclable entry occupy disjoint ranges of the same counter word.
-The policy owner assigns and withdraws slots. A reader can only increment
-the exact stamp it observed or offer an ordinary read. An exchange closes
-a count before replay. A racing hit therefore joins this count, retries
-through the ring, or belongs to a later observation of the same permanent
-identity. Only policy observations are lossy. Every four admissions the policy owner
+The policy owner assigns and withdraws slots. Only a successful CAS on
+the observed stamp increments a count. An exchange closes a count before
+replay. A racing hit can also use the ring or join a later observation of
+the same permanent identity. Every four admissions the policy owner
 settles the oldest slot. It can renew an active protected mapping at the
 tail. A full FIFO gives the slot to the newcomer. A worker that just
 replayed writes leaves newly opened slots for subsequent hits. Explicit
 cleanup settles counted hits under the policy gate.
+
+If a writer drains the journals and its own stripe already has another
+batch waiting, the policy marks the current FIFO span. A marked slot
+renewed with at least eight hits counts the first eight in its next turn.
+Further hits in that turn skip the shared counter. The cap expires on
+the next replay unless pressure recurs. Each slot encodes this decision
+in its own stamp. The rule affects only approximate policy feedback.
+Request statistics, expiration and the first promotion still see the
+same accesses.
 
 Outside the plain cold-start path, opening or renewing a protected slot
 requires a run of 256 already protected observations at replay. A window

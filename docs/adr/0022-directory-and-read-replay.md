@@ -13,13 +13,21 @@ lost most of the observations and the workers still spent much of their
 time waiting for maintenance. Giving each worker a different portion of
 the same read distribution did not remove that bottleneck.
 
-Keep the protected FIFO active across journal batches. Count up to 63
+Keep the protected FIFO active across journal batches. Normally count up to 63
 hits on a pinned mapping, then spill into the ordinary read transport.
 Recent entries keep four count bits. Their generation range ends below
 the first protected slot. The policy owner drains one protected slot
 per four admissions and can renew an active mapping at the tail. Explicit
 cleanup drains without renewal. A worker that just replayed a batch
 does not immediately spend its remaining read budget on the new slots.
+
+Under overlapping writes, repeatedly incrementing the same mapping can
+cost more than replay. In 0.9.2 a writer that finds its own journal still
+pending after a drain marks the current FIFO span. An entry that already
+received eight hits can count up to eight more in its next turn. This
+bounds contention on a hot counter and leaves first observations alone.
+A change in writer identity alone was a poor predictor of overlap.
+See the [turnover tests](../benchmarks/runtime-0.9.2/controls.md#counting-hot-reads-under-concurrent-writes).
 
 Widen the key stripes when the processor count and journal budget allow
 it. Each owner still captures at most half its journal. The total

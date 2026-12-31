@@ -303,3 +303,67 @@ to 329 µs. The large gain at 64 keys reproduced on both runtimes.
 The single-key p99.9 is noisy and p99.99 increased on both runtimes.
 The many-key case allocated 1.18 B/join instead of 0.09. Every
 cancellation source still owns its own registration list.
+
+### Counting hot reads under concurrent writes
+
+After a writer drains the journals, a fresh batch on its own stripe is
+evidence of overlapping writes. Mark the current protected FIFO span.
+On renewal, a mapping that already recorded eight hits counts up to
+eight more during the next turn. Later reads can skip the counter
+write. This affects policy feedback only.
+
+The ten-worker shared stream used 65,536 residents, seven reads per
+addition, six warmup and seven measured rounds of 524,288 additions.
+Use the median of three process medians, ns/op. Rotate the builds
+between processes. The baseline here is an intermediate 0.9.2 build
+with ordinary protected counts. The limits of 15 and 8 apply both to
+qualification in the previous turn and to counting in the next.
+
+| Runtime | Workload         | Ordinary |    15 |     8 |
+| ------- | ---------------- | -------: | ----: | ----: |
+| .NET 10 | Weight put       |    24.56 | 23.33 | 22.03 |
+| .NET 10 | Weight + TTL put |    36.21 | 34.60 | 32.28 |
+| .NET 10 | Weight load      |    28.43 | 27.20 | 25.41 |
+| .NET 8  | Weight put       |    30.04 | 27.66 | 21.89 |
+| .NET 8  | Weight + TTL put |    33.49 | 32.74 | 31.15 |
+| .NET 8  | Weight load      |    33.24 | 30.90 | 29.61 |
+
+Variation was larger on .NET 8. The three weight put medians at eight
+were 21.89, 21.57 and 30.82 ns. A different approach estimated hits
+from a thread-local sample. It helped .NET 10 in an earlier comparison
+but took .NET 8 weight put from 24.62 to 29.41 ns.
+
+#### Does the counter change which keys survive?
+
+Use twelve blocks of 4n requests with n = 65,536. In the first four
+blocks, use a unique key on every eighth request and otherwise pick
+uniformly from n/8 hot keys. For the remaining blocks, either alternate
+two blocks of a disjoint uniform set of n keys and two of the original
+pattern, or move to a fresh hot set of 7n/8 with the same scan. The last
+four blocks measure late hits. Use the same request and sketch seeds
+for both builds. Concurrent workers take strided slices of each block
+and meet at a barrier between blocks.
+
+The table averages 48 paired differences per row in percentage points,
+over the two traces, six seeds and four configurations. Use weight two
+with and without TTL and the mixed and wide weights of the
+[admission comparison](method.md). A/A uses two copies of the control.
+The concurrent order varies between runs.
+
+| Workers | Build   |   Hits | Late hits | Weight hits |
+| ------: | ------- | -----: | --------: | ----------: |
+|       4 | A/A     | +0.010 |    −0.081 |      +0.022 |
+|       4 | Limit 8 | −0.051 |    −0.422 |      −0.041 |
+|      10 | A/A     | −0.208 |    −0.359 |      −0.208 |
+|      10 | Limit 8 | −0.057 |    +0.005 |      −0.026 |
+
+In a separate control, two producers took strict turns of 4,096
+requests. An earlier heuristic that sampled on writer changes lost
+7.45 points of late hits on the returning trace with request seed
+99,193. Reject it. Forcing the eight-hit cap on every eligible renewal
+preserved those late hits. Across five paired seeds at weight two with
+and without TTL and six more per profile for unit, mixed and wide
+weights, the largest loss was 0.125 points overall and 0.374 points
+late. The cap never activated for the mixed-weight returning trace
+in this last control. Retain the full admission comparison as a
+separate check.

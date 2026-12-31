@@ -10,13 +10,19 @@ internal sealed class ProtectedReadWindow(WindowTinyLfuPolicy<PolicyEntry> polic
     private const int Capacity = PolicyEntry.ProtectedCapacity;
     private const int AdmissionsPerSlot = 4;
     internal const int MinimumProtectedSize = Capacity * AdmissionsPerSlot;
+    internal const int ConcurrentHitLimit = 8;
 
     private readonly PolicyEntry?[] _slots = new PolicyEntry?[Capacity];
+    private int _sharedSlots;
     private int _head;
     private int _span;
     private int _admissions;
 
     internal bool IsEmpty => _span == 0;
+
+    // A backlog after a drain suggests overlapping writers. Only slots
+    // present now can earn one turn with a capped count on renewal.
+    internal void ObserveConcurrentWrites() => _sharedSlots = _span;
 
     internal void Observe(PolicyEntry token)
     {
@@ -25,11 +31,11 @@ internal sealed class ProtectedReadWindow(WindowTinyLfuPolicy<PolicyEntry> polic
         Append(token);
     }
 
-    private void Append(PolicyEntry token)
+    private void Append(PolicyEntry token, bool cap = false)
     {
         int slot = (_head + _span++) & (Capacity - 1);
         _slots[slot] = token;
-        token.ObserveProtected(slot);
+        token.ObserveProtected(slot, cap);
     }
 
     // A shift to a scan may produce no more hits. Limit the delay to one
@@ -67,6 +73,9 @@ internal sealed class ProtectedReadWindow(WindowTinyLfuPolicy<PolicyEntry> polic
         int slot = _head;
         _head = (_head + 1) & (Capacity - 1);
         _span--;
+        bool shared = _sharedSlots != 0;
+        if (shared)
+            _sharedSlots--;
         if (_slots[slot] is not { } token)
             return;
         _slots[slot] = null;
@@ -78,7 +87,7 @@ internal sealed class ProtectedReadWindow(WindowTinyLfuPolicy<PolicyEntry> polic
             && renew
             && node.Queue == PolicyQueue.Protected
         )
-            Append(token);
+            Append(token, cap: shared && hits >= ConcurrentHitLimit);
     }
 
     internal int PendingHits
@@ -103,6 +112,8 @@ internal sealed class ProtectedReadWindow(WindowTinyLfuPolicy<PolicyEntry> polic
 
     internal void AssertInvariants(HashSet<PolicyNode<PolicyEntry>> nodes)
     {
+        if (_sharedSlots < 0 || _sharedSlots > _span)
+            throw new InvalidOperationException("The marked span exceeds the protected FIFO.");
         foreach (var node in nodes)
         {
             int slot = PolicyEntry.ProtectedSlot(node.Value.Observed);
