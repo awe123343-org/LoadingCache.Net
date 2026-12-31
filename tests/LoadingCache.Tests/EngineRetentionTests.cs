@@ -455,6 +455,36 @@ public sealed class EngineRetentionTests
         GC.KeepAlive(cache);
     }
 
+    [Test]
+    public void CompletedEvictionBatchesDoNotRetainValues()
+    {
+        int delivered = 0;
+        using var cache = CacheBuilder
+            .Create<int, Payload>(1024)
+            .EvictionListener(_ => delivered++)
+            .Build();
+        var values = ShrinkAndClear(cache);
+        delivered.Should().Be(1023);
+        CollectTargets(values);
+        values.Should().OnlyContain(reference => !reference.IsAlive);
+        GC.KeepAlive(cache);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static WeakReference[] ShrinkAndClear(ICache<int, Payload> cache)
+    {
+        var values = new WeakReference[1024];
+        for (int key = 0; key < values.Length; key++)
+        {
+            var value = new Payload();
+            cache.Put(key, value);
+            values[key] = new WeakReference(value);
+        }
+        cache.Policy.Eviction!.SetMaximum(1);
+        cache.Clear();
+        return values;
+    }
+
     /// <summary>Explicit removal releases both mapping and policy references to old values.</summary>
     [Test]
     public void RepeatedReplacementAndCleanupDoNotRetainHistoricalValues()
