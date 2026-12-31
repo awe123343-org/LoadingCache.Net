@@ -119,9 +119,19 @@ Pending loads do not consume resident capacity and ordinary capacity eviction do
 
 Disposal rejects new operations with `ObjectDisposedException`, attempts to terminate active promises with that exception, and starts cache-owned cancellation outside locks. A concurrent loader outcome may win promise completion, but cannot publish after closure. All `DisposeAsync` calls share bookkeeping completion: active-snapshot promises are terminal and cancellation has begun before return. It does not await arbitrary loaders/token callbacks. Concurrent synchronous disposal guarantees closure but may return before the first caller finishes teardown; it does not block on async work.
 
-Backend terminal ownership is separate from promise completion. A bulk group's bounded completion gate completes all owned-key promises and its owner promise consistently; shutdown can win while a backend owner is blocked in a listener. The gate performs only internal signalling, not callbacks, timer disposal or engine retirement. Reservations remain until actual retirement conditions hold.
+One outcome wins for all the keys owned by a bulk group. The group
+selects the outcome under its lock and delivers it outside the lock,
+with sibling promises first. Shutdown can win while the loader is
+blocked in a listener or help deliver a previously selected outcome.
 
-Finalisation retains the active registry through timer/CTS cleanup attempts and promise notification. A timeout with no running backend may still need that registry so disposal can find its pending promise. Ordinary completion coordinates terminal signalling with reservation removal, so the next immediate distinct load is not rejected by an already completed ordinary reservation. Timer-disposal exceptions are secondary infrastructure failures: counted in `MaintenanceFaults` when enabled, without replacing the loader outcome or rolling back a valid/newer publication. They do not prove a custom provider released its resources.
+Timer and cancellation cleanup keep their registry ownership until
+the required attempts finish. A timeout with no running backend may
+still need that registry so disposal can find its pending promise.
+Ordinary single-key completion commits the outcome and returns
+capacity together under key ownership. A continuation can start a
+distinct load even while other waiters are still being notified.
+
+Timer-disposal exceptions are secondary infrastructure failures: counted in `MaintenanceFaults` when enabled, without replacing the loader outcome or rolling back a valid/newer publication. They do not prove a custom provider released its resources.
 
 Bulk failure removes only its pending owners or exact entry/revision publications. Publication ownership is recorded before clearing the flight or performing fallible initialisation, allowing partial initialisation to be cleaned up and retried without deleting newer refreshes or explicit values. Refresh rollback restores the old data/deadline using a _new_ revision and snapshot identity, preventing ABA.
 

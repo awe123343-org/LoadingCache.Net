@@ -179,8 +179,9 @@ One terminal record supports synchronous monitor waits and a lazy shared Task cr
 
 Clock configuration selects the entry layout at construction. Fixed
 expiry needs the publication, access and index state. Variable expiry
-and automatic refresh also need a timer node slot, variable duration
-and backoff state. Timed weak entries use this extended layout too.
+adds duration and wheel state, sharing the fixed index slot and access
+timestamp fields. Automatic refresh adds failure backoff. Timed weak
+entries use this extended layout too.
 Explicit refresh alone cannot enable automatic backoff. A rollback
 restores the clocks present on that entry and advances its revision.
 

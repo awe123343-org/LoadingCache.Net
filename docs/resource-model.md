@@ -16,8 +16,15 @@ Let N be the size bound or the resident-count limit for a weighted cache, W the 
 | Notifications   | The inbox and delivery batch each hold up to Q events. At most 2Q events can wait and one callback can be running. Payloads can retain values until delivery or drop.                                           |
 | Policy          | Intrusive resident nodes and a capped sketch sized by entry estimates, not weight bytes or historical keys.                                                                                                     |
 | Expiration      | One slot array with a tree per fixed clock, or a wheel for variable expiry. At most one optional prompt timer per cache.                                                                                        |
-| Statistics      | At most 64 × `CacheCounterKind.Count` long slots; fixed-size snapshot allocation on demand, no historical thread/key registry.                                                                                  |
+| Statistics      | At most 64 padded counter stripes. Snapshots keep fixed-size totals inline.                                                                                                                                     |
 | Weak wrappers   | Counted with node/transport metadata; collection alone does not remove wrappers. Cleanup removes exact collected versions.                                                                                      |
+
+A sparse frequency sketch starts with a dictionary of 64-byte blocks
+when the table exceeds 8,192 words and residency is below one entry
+per 32 blocks. The first increment after the dictionary reaches that
+threshold copies occupied blocks into the dense table. Both use the
+same mask and sample count. The dense table holds at most 2²⁰ words
+(8 MiB of counters) and can briefly coexist with the sparse blocks.
 
 ## Publication overshoot
 
@@ -161,8 +168,13 @@ starts at 16 slots on first use and doubles when full. At capacity S,
 each configured clock has a tree of 2 × S / 16 nullable timestamps.
 The index also covers a limit of `TimeSpan.MaxValue` so a later shrink
 can take effect immediately. Removal clears the vacated slot. Arrays
-retain their high-water capacity until clear or disposal. One
-immutable object holds the three fixed limits and fast read bounds.
+can retain their high-water capacity until clear or disposal. An explicit
+maximum reduction can also shrink the index if it has at least 8,192
+slots and both the live count and estimated refill fit in one quarter
+of the slots. The directory uses a separate threshold of 16,384 slots
+and one eighth occupancy, counting pending keys. Compaction can
+temporarily hold two arrays. A failed allocation leaves the lower
+limit in force. One immutable object holds the fixed limits and bounds.
 Changing a limit allocates a replacement for each publication attempt
 without allocating per entry. See [ADR 0023](adr/0023-fixed-expiration.md).
 
@@ -184,9 +196,20 @@ Variable expiry spends the budget on wheel nodes. Without a
 prompt scheduler, idle expired references can remain until activity,
 cleanup, clear or disposal. Lookup freshness is independent of removal.
 
-Timer buckets live in a single struct array. Each level holds one 64-bit mask for occupied slots and one for queued work. Finding the nearest occupied slot scans levels, including wraparound at each level's own width. An advance with no due nodes shares the empty result array. Each nonempty result owns its list.
+The variable wheel stores bucket heads and tails as slot numbers.
+Each level has separate occupancy and pending-work masks. Links
+reside in pages of 128 slots. Removing an item moves the last link
+into its slot and repairs the moved item's index and neighbours.
+At most one empty page remains available for reuse. The array of
+page references can retain its peak capacity until the wheel clears.
 
-Only entries with time-dependent behaviour carry timing state. A variable-expiry entry holds its scheduled `IdentityTimerNode` directly. Retirement unlinks the node. A detached due node cannot follow a recycled entry. Clear and disposal retire the remaining bucket nodes and discard wheel continuations. Retaining an old entry or node cannot retain its former neighbours through timer links. The [earlier per-insert measurements](https://github.com/awe123343-org/LoadingCache.Net/blob/v0.6.0/docs/benchmarks/entry-owned-expiration-20261001/README.md) predate the split between timed and untimed entries.
+Each entry identifies its slot. A stale entry cannot unlink a later
+occupant of that slot. Retaining an old entry cannot retain adjacent
+entries through the wheel. A due batch belongs to the caller until it
+returns the batch, including through nested advances. The wheel
+retains at most one cleared batch for reuse.
+
+The [earlier per-insert measurements](https://github.com/awe123343-org/LoadingCache.Net/blob/v0.6.0/docs/benchmarks/entry-owned-expiration-20261001/README.md) predate the split between timed and untimed entries.
 
 Memory pressure uses one timer and one concurrent sample, at most `maximumTrimCount` candidates, and no per-tick accumulating work queue. The source callback runs outside locks. Hot/cold policy snapshots visit O(limit) candidates; caller-requested dictionary snapshots visit O(slots) and their copies belong to callers.
 
@@ -202,6 +225,17 @@ Ordered output fills the value array directly. The first permutation adds a seen
 
 Close admission and revoke publication before signalling cancellation outside locks. First-terminal completion chooses waiter results. Bookkeeping may wait for bounded internal coordination, never arbitrary loader/listener/token callback code. Late faults are observed.
 
-`_runningLoads` counts claimed executions through backend retirement, including any pending publication handoff. The private reservation count and the active registry also cover installation, cancellation cleanup and finalisation. Backend completion alone does not return a permit while `CancelAsync` callbacks are still running. Timer/CTS cleanup attempts retain registry ownership until promises are terminal. Timeout, invalidation and clear cannot bypass configured C/F by detaching non-cooperative work.
+Each key stripe counts executions, private reservations and registered
+flights across directory epochs. A cancellable wait owns a separate
+promise. Adjacent joins with the same token may share one live
+registration. Distinct tokens still need a promise and registration each.
+An external cancellation source can retain reusable registration storage
+after the wait ends.
+
+A backend that ignores cancellation still consumes a permit. So can
+unfinished timeout cleanup. Ordinary completion returns capacity as it
+commits the result, before dispatching asynchronous continuations. A
+waiter can therefore still be receiving its result after admission
+capacity becomes available.
 
 Retention verification must cover distinct failures/retries/cancellation, repeated clear/invalidate/create/dispose, ignored cancellation, collected weak entries, saturated transports and paused maintenance. Allocation measurements are not retention measurements. Controlled GC tests isolate JIT roots and inspect exact graphs; endurance also checks time windows, progress, backlog and retired roots. Neither proves all workloads leak-free.
