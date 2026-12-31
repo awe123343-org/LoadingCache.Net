@@ -298,7 +298,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
             }
             else if (flight is BulkAsyncFlight bulk)
             {
-                CompleteBulkResults(bulk.Group, value);
+                CompleteBulk(bulk.Group, null);
             }
             else
             {
@@ -313,7 +313,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
             }
             else if (flight is BulkAsyncFlight bulk)
             {
-                CompleteBulkFailure(bulk.Group, exception);
+                CompleteBulk(bulk.Group, exception);
             }
             else
             {
@@ -328,7 +328,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
             }
             else if (flight is BulkAsyncFlight bulk)
             {
-                CompleteBulkFailure(bulk.Group, exception);
+                CompleteBulk(bulk.Group, exception);
             }
             else
             {

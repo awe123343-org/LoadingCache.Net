@@ -83,6 +83,64 @@ public sealed class AsyncLoadOwnershipTests
         held.TimedOut.Should().BeFalse();
     }
 
+    [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task ShutdownDeliversTheSelectedBatchWhileASiblingIsPosting(bool fail)
+    {
+        await using var held = new BlockingTestHook(Timeout);
+        await using var cache = new CacheEngine<int, int>(
+            new CacheEngineOptions<int, int> { MaximumSize = 32, SupportsBulkLoading = true }
+        );
+        var backend = new TaskCompletionSource<IReadOnlyDictionary<int, int>>(
+            TaskCreationOptions.RunContinuationsAsynchronously
+        );
+        var batch = cache
+            .GetAllAsync(Reject, null, (_, _) => backend.Task, [1, 2], CancellationToken.None)
+            .AsTask();
+        cache.TryGetTask(1, out var first).Should().BeTrue();
+        cache.TryGetTask(2, out var second).Should().BeTrue();
+        var response = CapturePost(first!, held.Invoke);
+        if (fail)
+            backend.SetException(new TestException());
+        else
+            backend.SetResult(new Dictionary<int, int> { [1] = 11, [2] = 22 });
+        try
+        {
+            await held.Entered.WaitAsync(Timeout);
+            await Task.Run(() => cache.DisposeAsync().AsTask()).WaitAsync(Timeout);
+            second!.IsCompleted.Should().BeTrue();
+            if (fail)
+            {
+                await FluentActions
+                    .Awaiting(() => second)
+                    .Should()
+                    .ThrowExactlyAsync<TestException>();
+                await FluentActions
+                    .Awaiting(() => batch.WaitAsync(Timeout))
+                    .Should()
+                    .ThrowExactlyAsync<TestException>();
+            }
+            else
+            {
+                (await second).Should().Be(22);
+                (await batch.WaitAsync(Timeout)).Values.Should().Equal(11, 22);
+            }
+        }
+        finally
+        {
+            held.Release();
+        }
+        if (fail)
+            await FluentActions
+                .Awaiting(() => response.WaitAsync(Timeout))
+                .Should()
+                .ThrowExactlyAsync<TestException>();
+        else
+            (await response.WaitAsync(Timeout)).Should().Be(11);
+        held.TimedOut.Should().BeFalse();
+    }
+
     private static Task<int> CapturePost(Task<int> request, Action posted)
     {
         var prior = SynchronizationContext.Current;

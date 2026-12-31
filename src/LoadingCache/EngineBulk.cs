@@ -822,7 +822,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
 
             RequestExpirationTimer(committingFlight: true);
             evictionScope.Dispatch();
-            CompleteBulkResults(group, leaderValue);
+            CompleteBulk(group, null);
             CompletePromise(group.Owner, leaderValue);
             return true;
         }
@@ -884,36 +884,22 @@ internal sealed partial class CacheEngine<TKey, TValue>
             );
     }
 
-    private static void CompleteBulkResults(BulkGroup group, TValue leaderValue)
-    {
-        lock (group)
-        {
-            if (group.PromisesCompleted)
-                return;
-
-            // Positions refer to validated, engine-owned arrays. There is
-            // no user comparer, enumeration, or other external work here.
-            if (group.Waiters is { } waiters)
-            {
-                foreach (var (position, promise) in waiters)
-                    promise.TrySetResult(group.Values[position]);
-            }
-
-            group.Owner.SetResult(leaderValue);
-            group.PromisesCompleted = true;
-        }
-    }
-
     private void FailBulkGroup(BulkGroup group, Exception exception)
     {
+        bool rollback;
         lock (group)
-        {
-            if (group.PromisesCompleted)
-            {
-                return;
-            }
-        }
+            rollback = !group.OutcomeChosen;
 
+        if (rollback)
+            RollbackBulkPublications(group);
+
+        // If shutdown selected the result while this backend still held
+        // its claim, finish delivering that result before retiring the owner.
+        CompleteBulk(group, exception);
+    }
+
+    private void RollbackBulkPublications(BulkGroup group)
+    {
         // Never nest the group completion gate with the engine gate. The backend
         // terminal claim still excludes competing backend outcomes; disposal may
         // independently complete the group while this exact-owner cleanup runs.
@@ -941,43 +927,45 @@ internal sealed partial class CacheEngine<TKey, TValue>
                     }
                 }
         }
-
-        CompleteBulkFailure(group, exception);
     }
 
-    private static void CompleteBulkFailure(BulkGroup group, Exception exception)
+    private static void CompleteBulk(BulkGroup group, Exception? error)
     {
         lock (group)
         {
-            if (group.PromisesCompleted)
+            if (!group.OutcomeChosen)
             {
-                return;
+                group.OutcomeChosen = true;
+                group.Error = error;
             }
-
-            if (group.Waiters is { } waiters)
-            {
-                foreach (var promise in waiters.Values)
-                {
-                    if (exception is OperationCanceledException canceled)
-                    {
-                        promise.TrySetCanceled(
-                            LoadCompletion<TValue>.CancellationTokenFor(canceled)
-                        );
-                    }
-                    else
-                    {
-                        promise.TrySetException(exception);
-                        _ = promise.Task.Exception;
-                    }
-                }
-            }
-
-            group.Owner.SetError(
-                exception,
-                exception is OperationCanceledException && group.Owner is AsyncFlight
-            );
-            group.PromisesCompleted = true;
+            error = group.Error;
         }
+
+        // The first outcome freezes the outstanding promises. A late
+        // lookup never mutates this table. Posting a continuation can
+        // block, so shutdown may also deliver this exact outcome.
+        if (group.Waiters is { } waiters)
+        {
+            foreach (var (position, promise) in waiters)
+            {
+                if (error is null)
+                    promise.TrySetResult(group.Values[position]);
+                else if (error is OperationCanceledException canceled)
+                    promise.TrySetCanceled(LoadCompletion<TValue>.CancellationTokenFor(canceled));
+                else if (promise.TrySetException(error))
+                    _ = promise.Task.Exception;
+            }
+        }
+
+        // The owner is always the first owned key. Its completion also
+        // signals a caller awaiting the entire batch.
+        if (error is null)
+            group.Owner.SetResult(group.Values[0]);
+        else
+            group.Owner.SetError(
+                error,
+                error is OperationCanceledException && group.Owner is AsyncFlight
+            );
     }
 
     private static Task<TValue> GetBulkTask(AsyncFlight flight, TKey key)
@@ -993,15 +981,22 @@ internal sealed partial class CacheEngine<TKey, TValue>
             {
                 if (group.Waiters is { } waiters && waiters.TryGetValue(index, out var pending))
                     return pending.Task;
-                if (group.PromisesCompleted && !flight.SharedTask.IsCompletedSuccessfully)
-                    return flight.SharedTask;
+                if (group.OutcomeChosen)
+                {
+                    if (group.Error is not null)
+                        return flight.SharedTask;
+                    // A probe that saw a placeholder can finish resolving
+                    // its comparer after the terminal handoff.
+                    var late = group.LateTasks ??= [];
+                    if (!late.TryGetValue(index, out var task))
+                        late.Add(index, task = Task.FromResult(group.Values[index]));
+                    return task;
+                }
 
                 var source = new TaskCompletionSource<TValue>(
                     TaskCreationOptions.RunContinuationsAsynchronously
                 );
                 (group.Waiters ??= []).Add(index, source);
-                if (group.PromisesCompleted)
-                    source.SetResult(group.Values[index]);
                 return source.Task;
             }
         }
@@ -1083,7 +1078,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
         // Disposal terminates any unfinished group without waiting for that code.
         Interlocked.CompareExchange(ref flight.TerminalClaimed, 1, 0);
         Volatile.Write(ref flight.PublishRevoked, 1);
-        CompleteBulkFailure(group, new ObjectDisposedException(nameof(LoadingCache)));
+        CompleteBulk(group, new ObjectDisposedException(nameof(LoadingCache)));
         return true;
     }
 
@@ -1280,7 +1275,9 @@ internal sealed partial class CacheEngine<TKey, TValue>
         internal TValue[] Values = null!;
         internal int OrderedPrefix;
         internal List<BulkPublication>? Publications;
-        internal bool PromisesCompleted;
+        internal bool OutcomeChosen;
+        internal Exception? Error;
+        internal Dictionary<int, Task<TValue>>? LateTasks;
         internal Flight Owner { get; set; } = null!;
         internal Dictionary<int, TaskCompletionSource<TValue>>? Waiters;
     }
