@@ -108,3 +108,46 @@ p99.99 from 2.89 to 1.32 ms relative to the overlap experiment.
 It raised p99.9 from 300 to 584 µs and elapsed cost from 278 to 304 ns.
 Reject that preference. Report the full distribution and CPU cost when
 evaluating contention changes.
+
+## How much of a slow load is a GC pause?
+
+The [writer diagnostic](../weighted-0.9/WriterControl.cs) times each load
+separately. In a diagnostic copy, emit the starting and ending Stopwatch
+ticks and round number through an EventSource immediately after a load
+exceeds 1 ms. Collect the events and CLR GC and contention events with
+EventPipe (runtime keywords `0x4001`, informational). Check that every
+slow call has a marker, the trace lost no events, and every contention
+start has a stop on the same thread. The table uses one process per row
+with ten writers and 4,194,304 measured loads, after six warmup rounds.
+
+Join the tick intervals to the trace on the monotonic clock. Count time
+from a `SuspendForGC` start through the corresponding restart end. Omit
+other suspensions and subtract the overlapping portions of same-thread
+monitor waits before summing wait time. The percentages use cumulative
+time **only in loads over 1 ms**. The last column counts calls where
+a GC suspension covered more than half of a load over 10 ms.
+
+| Profile      | Build                         | Over 1 ms | Monitor |    GC | GC majority / over 10 ms |
+| ------------ | ----------------------------- | --------: | ------: | ----: | -----------------------: |
+| Weight       | 0.9.1                         |     2,863 |   94.2% |  4.7% |                    29/41 |
+| Weight       | Overlap                       |     1,676 |   89.7% |  8.6% |                    28/28 |
+| Weight       | Overlap with a representative |       469 |   63.5% | 34.1% |                    29/29 |
+| Weight + TTL | 0.9.1                         |     3,280 |   94.7% |  4.5% |                    28/34 |
+| Weight + TTL | Overlap                       |     1,968 |   92.2% |  5.9% |                    19/19 |
+| Weight + TTL | Overlap with a representative |       379 |   56.6% | 41.9% |                    29/29 |
+
+Overlap lets the previous writer remove selected victims while the
+next writer updates the policy. The third arm also groups writers with
+full journals behind one waiting writer until it acquires the policy
+lock. The group retries after its representative leaves the lock. In
+two untraced processes per arm with weighted writes this brought
+p99.99 down from 2.74 to 0.94 ms but raised p99.9 from 279 to 410 µs
+and CPU from 1,192 to 1,274 ns/load. A few pauses can affect several
+writers, so the last column counts overlapping calls.
+
+Enabling the Workstation entry pool under Server GC cut allocation in
+a single-writer weighted stream from 176 to 72 B/load. For ten writers
+with weight and TTL, time in GC dropped from 8.85 to 3.77 ns/load,
+but elapsed time per load rose from 335 to 397 ns and p99.9 from 527
+to 874 µs across 8,388,608 measured loads per arm without overlap. Keep
+the collector-specific reuse policy.
