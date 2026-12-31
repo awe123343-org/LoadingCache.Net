@@ -151,7 +151,8 @@ internal sealed partial class CacheEngine<TKey, TValue>
 
     private CacheStatistics GetStatisticsSnapshot(bool exposeCounters)
     {
-        CacheCounterSnapshot counters = _counters?.Snapshot() ?? default;
+        CacheCounterSnapshot counters =
+            exposeCounters && _counters is not null ? _counters.Snapshot() : default;
         ReadBufferStatistics readBuffer = _policy.GetReadBufferStatistics();
         WriteBufferStatistics writeBuffer = ChangesSnapshot();
         MaintenanceStatistics maintenance = _maintenanceCoordinator.GetStatistics();
@@ -162,54 +163,49 @@ internal sealed partial class CacheEngine<TKey, TValue>
 
         // The removal causes partition the evictions. Derive both totals
         // from this sample instead of updating redundant hot counters.
-        long evictions = exposeCounters
-            ? SaturatingAdd(
-                counters[CacheCounterKind.MemoryPressureRemovals],
-                SaturatingAdd(
-                    counters[CacheCounterKind.SizeRemovals],
-                    counters[CacheCounterKind.WeightRemovals]
-                )
+        long evictions = SaturatingAdd(
+            counters[CacheCounterKind.MemoryPressureRemovals],
+            SaturatingAdd(
+                counters[CacheCounterKind.SizeRemovals],
+                counters[CacheCounterKind.WeightRemovals]
             )
-            : 0;
-        long evictedWeight =
-            exposeCounters && _weigher is not null
-                ? counters[CacheCounterKind.EvictedWeight]
-                : evictions;
+        );
+        long evictedWeight = _weigher is not null
+            ? counters[CacheCounterKind.EvictedWeight]
+            : evictions;
         return new CacheStatistics(
-            exposeCounters ? counters[CacheCounterKind.Hits] : 0,
-            exposeCounters ? counters[CacheCounterKind.Misses] : 0,
-            exposeCounters ? counters[CacheCounterKind.LoadsStarted] : 0,
-            exposeCounters ? counters[CacheCounterKind.LoadSuccesses] : 0,
-            exposeCounters ? counters[CacheCounterKind.LoadFailures] : 0,
-            exposeCounters ? counters[CacheCounterKind.LoadCancellations] : 0,
-            exposeCounters ? counters[CacheCounterKind.LoadTimeouts] : 0,
-            exposeCounters ? counters[CacheCounterKind.CoalescedWaiters] : 0,
+            counters[CacheCounterKind.Hits],
+            counters[CacheCounterKind.Misses],
+            counters[CacheCounterKind.LoadsStarted],
+            counters[CacheCounterKind.LoadSuccesses],
+            counters[CacheCounterKind.LoadFailures],
+            counters[CacheCounterKind.LoadCancellations],
+            counters[CacheCounterKind.LoadTimeouts],
+            counters[CacheCounterKind.CoalescedWaiters],
             evictions,
             RunningLoadCount,
-            exposeCounters ? counters[CacheCounterKind.TotalLoadTimeTicks] : 0,
-            exposeCounters ? counters[CacheCounterKind.BulkLoads] : 0,
-            exposeCounters ? counters[CacheCounterKind.RefreshAttempts] : 0,
-            exposeCounters ? counters[CacheCounterKind.RefreshSuccesses] : 0,
-            exposeCounters ? counters[CacheCounterKind.RefreshFailures] : 0,
-            exposeCounters ? counters[CacheCounterKind.RefreshSkipped] : 0,
-            exposeCounters ? counters[CacheCounterKind.RefreshBackoff] : 0,
-            exposeCounters ? counters[CacheCounterKind.LoadRejections] : 0,
+            counters[CacheCounterKind.TotalLoadTimeTicks],
+            counters[CacheCounterKind.BulkLoads],
+            counters[CacheCounterKind.RefreshAttempts],
+            counters[CacheCounterKind.RefreshSuccesses],
+            counters[CacheCounterKind.RefreshFailures],
+            counters[CacheCounterKind.RefreshSkipped],
+            counters[CacheCounterKind.RefreshBackoff],
+            counters[CacheCounterKind.LoadRejections],
             evictedWeight,
-            exposeCounters ? counters[CacheCounterKind.Collected] : 0,
-            exposeCounters ? counters[CacheCounterKind.ExplicitRemovals] : 0,
-            exposeCounters ? counters[CacheCounterKind.ReplacedRemovals] : 0,
-            exposeCounters ? counters[CacheCounterKind.ExpiredRemovals] : 0,
-            exposeCounters ? counters[CacheCounterKind.ClearedRemovals] : 0,
-            exposeCounters ? counters[CacheCounterKind.SizeRemovals] : 0,
-            exposeCounters ? counters[CacheCounterKind.WeightRemovals] : 0,
-            exposeCounters ? counters[CacheCounterKind.MemoryPressureRemovals] : 0,
+            counters[CacheCounterKind.Collected],
+            counters[CacheCounterKind.ExplicitRemovals],
+            counters[CacheCounterKind.ReplacedRemovals],
+            counters[CacheCounterKind.ExpiredRemovals],
+            counters[CacheCounterKind.ClearedRemovals],
+            counters[CacheCounterKind.SizeRemovals],
+            counters[CacheCounterKind.WeightRemovals],
+            counters[CacheCounterKind.MemoryPressureRemovals],
             notifications.Dropped,
-            exposeCounters
-                ? SaturatingAdd(
-                    counters[CacheCounterKind.ListenerFailures],
-                    notifications.HandlerFailures
-                )
-                : 0,
+            SaturatingAdd(
+                counters[CacheCounterKind.ListenerFailures],
+                notifications.HandlerFailures
+            ),
             SaturatingAdd(
                 SaturatingAdd(readBuffer.Queued, writeBuffer.Queued),
                 _policy.PendingRecentHits + PendingChangeHits()

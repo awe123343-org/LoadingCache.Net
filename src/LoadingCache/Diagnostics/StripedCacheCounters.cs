@@ -97,13 +97,7 @@ internal sealed class StripedCacheCounters
     /// <summary>
     /// Reads all counters with saturating aggregation.
     /// </summary>
-    internal CacheCounterSnapshot Snapshot()
-    {
-        long[] values = new long[(int)CacheCounterKind.Count];
-        for (int counter = 0; counter < (int)CacheCounterKind.Count; counter++)
-            values[counter] = Read((CacheCounterKind)counter);
-        return new CacheCounterSnapshot(values);
-    }
+    internal CacheCounterSnapshot Snapshot() => new(this);
 
     internal long Read(CacheCounterKind counter)
     {
@@ -250,11 +244,18 @@ internal sealed class StripedCacheCounters
 /// </summary>
 internal readonly struct CacheCounterSnapshot
 {
-    private readonly long[]? _values;
-
-    internal CacheCounterSnapshot(long[] values)
+    [InlineArray((int)CacheCounterKind.Count)]
+    private struct Values
     {
-        _values = values;
+        private long _first;
+    }
+
+    private readonly Values _values;
+
+    internal CacheCounterSnapshot(StripedCacheCounters counters)
+    {
+        for (int i = 0; i < (int)CacheCounterKind.Count; i++)
+            _values[i] = counters.Read((CacheCounterKind)i);
     }
 
     /// <summary>Gets a counter value, or zero for a default snapshot.</summary>
@@ -267,7 +268,7 @@ internal readonly struct CacheCounterSnapshot
                 throw new ArgumentOutOfRangeException(nameof(counter));
             }
 
-            return _values is null ? 0 : _values[(int)counter];
+            return _values[(int)counter];
         }
     }
 }
