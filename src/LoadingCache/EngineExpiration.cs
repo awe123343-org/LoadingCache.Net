@@ -668,8 +668,9 @@ internal sealed partial class CacheEngine<TKey, TValue>
         {
             return;
         }
-        foreach (var entry in advanced.DueNodes)
+        for (int i = 0; i < advanced.DueNodes.Count; i++)
         {
+            var entry = advanced.DueNodes[i];
             // A nested operation may have explicitly retired this timer or
             // scheduled another visit on the very same mapping.
             if (entry.TimerSlot != 0)
@@ -692,6 +693,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
                 ScheduleExpirationNodeLocked(entry, now);
             }
         }
+        wheel.ReturnBatch(advanced);
     }
 
     private bool TryRetireVariableLocked(Entry entry, long now)

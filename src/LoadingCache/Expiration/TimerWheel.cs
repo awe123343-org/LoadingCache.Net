@@ -41,6 +41,7 @@ internal sealed class TimerWheel<T>
     // TimeProvider timestamp into this unit before crossing the module boundary.
     private readonly Bucket[] _buckets;
     private readonly Queue<byte> _work = new();
+    private List<T>? _spare;
     private readonly Level[] _levels;
     private const int PageShift = 7;
     private const int PageSize = 1 << PageShift;
@@ -132,6 +133,7 @@ internal sealed class TimerWheel<T>
         _pages = [];
         Count = 0;
         _work.Clear();
+        _spare = null;
     }
 
     // The wheel owns all linkage. Issuing a timer spends one slot, and
@@ -232,6 +234,17 @@ internal sealed class TimerWheel<T>
         );
     }
 
+    // Ownership transfers only when the caller has finished with the
+    // whole result. A nested advance cannot reuse an outstanding batch.
+    internal void ReturnBatch(TimerAdvanceResult<T> result)
+    {
+        if (result.DueNodes is List<T> batch)
+        {
+            batch.Clear();
+            _spare = batch;
+        }
+    }
+
     internal ulong GetNextDelay()
     {
         if (HasPendingWork)
@@ -327,7 +340,12 @@ internal sealed class TimerWheel<T>
             if (IsDue(node.TimerDeadline, CurrentTime))
             {
                 ReleaseSlot(id, node);
-                (dueNodes ??= []).Add(node);
+                if (dueNodes is null)
+                {
+                    dueNodes = _spare ?? [];
+                    _spare = null;
+                }
+                dueNodes.Add(node);
             }
             else
                 LinkToWheel(id, node.TimerDeadline);

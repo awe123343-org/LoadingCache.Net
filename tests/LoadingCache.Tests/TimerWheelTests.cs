@@ -42,6 +42,27 @@ public sealed class TimerWheelTests
     }
 
     [Test]
+    public void ReturningANestedBatchCannotChangeTheOuterResult()
+    {
+        var wheel = new TimerWheel<TestTimer<int>>();
+        var nodes = Enumerable.Range(1, 4).Select(i => new TestTimer<int>(i)).ToArray();
+        foreach (var node in nodes)
+            wheel.Schedule(node, 1);
+
+        var outer = wheel.Advance(1, 2);
+        var inner = wheel.Advance(1, 1);
+        inner.DueNodes.Should().Equal(nodes[2]);
+        wheel.ReturnBatch(inner);
+        var next = wheel.Advance(1, 1);
+        next.DueNodes.Should().Equal(nodes[3]);
+        outer.DueNodes.Should().Equal(nodes[0], nodes[1]);
+        wheel.ReturnBatch(outer);
+        next.DueNodes.Should().Equal(nodes[3]);
+        wheel.ReturnBatch(next);
+        wheel.AssertInvariants();
+    }
+
+    [Test]
     public void ElapsedBucketRevisitsTheSuffixAfterAPartialPass()
     {
         var wheel = new TimerWheel<TestTimer<int>>();
