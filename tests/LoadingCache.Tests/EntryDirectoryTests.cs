@@ -10,6 +10,76 @@ public sealed class EntryDirectoryTests
     private static readonly TimeSpan Watchdog = TimeSpan.FromSeconds(10);
 
     [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task ADetachedPlaceholderCannotAttractNewWaiters(
+        bool clear,
+        CancellationToken cancellationToken
+    )
+    {
+        var comparer = new SplitComparer();
+        await using var held = new BlockingTestHook(Watchdog);
+        using var engine = new CacheEngine<int, int>(
+            new CacheEngineOptions<int, int>
+            {
+                MaximumSize = 32,
+                Comparer = comparer,
+                RecordStatistics = true,
+            }
+        );
+        var first = new TaskCompletionSource<int>(
+            TaskCreationOptions.RunContinuationsAsynchronously
+        );
+        var next = new TaskCompletionSource<int>(
+            TaskCreationOptions.RunContinuationsAsynchronously
+        );
+        Task<int> original = engine
+            .GetAsync(1, (_, _) => first.Task, CancellationToken.None)
+            .AsTask();
+        comparer.BeforeComparison = held.Invoke;
+        var paused = Task.Run(
+            () =>
+                engine.GetAsync(
+                    1,
+                    static (_, _) => throw new InvalidOperationException(),
+                    CancellationToken.None
+                ),
+            CancellationToken.None
+        );
+        try
+        {
+            // The probe holds the old key but has yet to observe its flight.
+            await held.Entered.WaitAsync(Watchdog, cancellationToken);
+            if (clear)
+                engine.Clear();
+            else
+                engine.Invalidate(1).Should().BeTrue();
+            Task<int> current = engine
+                .GetAsync(1, (_, _) => next.Task, CancellationToken.None)
+                .AsTask();
+            held.Release();
+            var joined = await paused.WaitAsync(Watchdog, cancellationToken);
+            joined.AsTask().Should().BeSameAs(current);
+            next.SetResult(20);
+            (await current.WaitAsync(Watchdog, cancellationToken)).Should().Be(20);
+            original.IsCompleted.Should().BeFalse();
+        }
+        finally
+        {
+            held.Release();
+            first.TrySetResult(10);
+            next.TrySetResult(20);
+        }
+
+        (await original.WaitAsync(Watchdog, cancellationToken)).Should().Be(10);
+        held.TimedOut.Should().BeFalse();
+        engine.TryGet(1, out int value).Should().BeTrue();
+        value.Should().Be(20);
+        engine.GetStatistics().CoalescedWaiters.Should().Be(1);
+        engine.AssertInvariants();
+    }
+
+    [Test]
     [Arguments("value")]
     [Arguments("quiet")]
     [Arguments("task")]

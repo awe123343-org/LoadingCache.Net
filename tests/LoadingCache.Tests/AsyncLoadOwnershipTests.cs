@@ -9,6 +9,67 @@ public sealed class AsyncLoadOwnershipTests
     [Test]
     [Arguments(false)]
     [Arguments(true)]
+    public async Task JoiningARunningLoadDoesNotWaitForTheDirectoryWriter(
+        bool timed,
+        CancellationToken cancellationToken
+    )
+    {
+        await using var held = new BlockingTestHook(Timeout);
+        using var engine = new CacheEngine<int, int>(
+            new CacheEngineOptions<int, int>
+            {
+                MaximumSize = 512,
+                RecordStatistics = true,
+                ExpireAfterWrite = timed ? TimeSpan.FromHours(1) : null,
+                TestHooks = new LoadingCacheTestHooks { BeforeDirectorySwap = held.Invoke },
+            }
+        );
+        var backend = new TaskCompletionSource<int>(
+            TaskCreationOptions.RunContinuationsAsynchronously
+        );
+        var owner = engine.GetAsync(0, (_, _) => backend.Task, CancellationToken.None).AsTask();
+        var writer = Task.Run(
+            () =>
+            {
+                for (int key = 1; key < 64; key++)
+                    engine.Put(key, key);
+            },
+            CancellationToken.None
+        );
+        using var request = new CancellationTokenSource();
+        try
+        {
+            await held.Entered.WaitAsync(Timeout, cancellationToken);
+            var joined = await Task.Run(
+                    () =>
+                        (
+                            Shared: engine.GetAsync(0, Reject, CancellationToken.None).AsTask(),
+                            Cancelable: engine.GetAsync(0, Reject, request.Token).AsTask()
+                        ),
+                    CancellationToken.None
+                )
+                .WaitAsync(Timeout, cancellationToken);
+            joined.Shared.Should().BeSameAs(owner);
+            await request.CancelAsync();
+            await AssertCanceled(joined.Cancelable, request.Token);
+            owner.IsCompleted.Should().BeFalse();
+        }
+        finally
+        {
+            held.Release();
+            await writer.WaitAsync(Timeout, CancellationToken.None);
+            backend.TrySetResult(42);
+        }
+        (await owner.WaitAsync(Timeout, cancellationToken)).Should().Be(42);
+        held.TimedOut.Should().BeFalse();
+        engine.GetStatistics().CoalescedWaiters.Should().Be(2);
+        engine.GetStatistics().LoadsStarted.Should().Be(1);
+        engine.AssertInvariants();
+    }
+
+    [Test]
+    [Arguments(false)]
+    [Arguments(true)]
     public async Task BatchCanJoinBeforeASingleLoaderReturnsItsTask(
         bool replace,
         CancellationToken cancellationToken

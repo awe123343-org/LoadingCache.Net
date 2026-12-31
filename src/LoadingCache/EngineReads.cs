@@ -15,12 +15,12 @@ internal sealed partial class CacheEngine<TKey, TValue>
         TKey key,
         uint hash,
         out TValue value,
-        out Entry? readyEntry,
+        out Entry? observedEntry,
         out bool refreshEligible,
         bool record = true
     )
     {
-        readyEntry = null;
+        observedEntry = null;
         refreshEligible = false;
         while (_entries.TryPeek(key, hash, out var entry, out int generation))
         {
@@ -34,7 +34,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
                     entry,
                     key,
                     out value,
-                    out readyEntry,
+                    out observedEntry,
                     out refreshEligible
                 );
             }
@@ -46,6 +46,10 @@ internal sealed partial class CacheEngine<TKey, TValue>
             // must still match the same generation.
             if (generation != 0 && entry.Generation != generation)
                 continue;
+            // A shared load has permanently claimed its identity. Never
+            // export a reusable, possibly still private placeholder.
+            if (!ready && generation == 0)
+                observedEntry = entry;
             if (ready && record)
             {
                 RecordHit();
@@ -61,7 +65,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
         Entry entry,
         TKey key,
         out TValue value,
-        out Entry? readyEntry,
+        out Entry? observedEntry,
         out bool refreshEligible
     )
     {
@@ -73,7 +77,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
         if (revision == 0 && !Volatile.Read(ref entry.IsReady))
         {
             value = default!;
-            readyEntry = null;
+            observedEntry = entry;
             refreshEligible = false;
             return false;
         }
@@ -83,7 +87,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
             // publishes both handles. Keep the target in this read.
             // A failed weak read still needs identity-checked cleanup.
             value = live;
-            readyEntry = entry;
+            observedEntry = entry;
             refreshEligible = false;
             RecordHit();
             _policy.OnAccess(entry);
@@ -101,7 +105,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
                 refreshEligible = false;
                 if (observed.Remaining > TimeSpan.Zero)
                 {
-                    readyEntry = entry;
+                    observedEntry = entry;
                     ApplyReadExpiryUpdate(
                         entry,
                         key,
@@ -118,7 +122,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
                 if (entry.RefreshFlight is null)
                 {
                     value = default!;
-                    readyEntry = null;
+                    observedEntry = null;
                     CleanUpStaleRead(entry, observed.Publication, valueCollected: false);
                     return false;
                 }
@@ -128,7 +132,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
                 key,
                 out value,
                 out _,
-                out readyEntry,
+                out observedEntry,
                 out refreshEligible,
                 materializeSharedTask: false
             );
@@ -201,7 +205,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
             {
                 CleanUpStaleRead(entry, observed, valueCollected: false);
                 value = default!;
-                readyEntry = null;
+                observedEntry = null;
                 refreshEligible = false;
                 return false;
             }
@@ -211,7 +215,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
                 key,
                 out value,
                 out _,
-                out readyEntry,
+                out observedEntry,
                 out refreshEligible,
                 materializeSharedTask: false
             );
@@ -234,7 +238,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
             TouchPublished(timed, publication, revision, accessTimestamp, now);
         }
         value = snapshotValue;
-        readyEntry = entry;
+        observedEntry = entry;
         refreshEligible = false;
         RecordHit();
         _policy.OnAccess(entry);
