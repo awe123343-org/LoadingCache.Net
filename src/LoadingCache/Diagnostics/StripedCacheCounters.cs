@@ -183,7 +183,10 @@ internal sealed class StripedCacheCounters
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private void AddToStripe(int stripe, CacheCounterKind counter, long delta)
     {
-        var values = Volatile.Read(ref _storage) ?? Allocate();
+        // A non-null array is permanent. Updates depend only on that
+        // reference and use atomic operations. A stale null takes the
+        // allocation lock and rechecks the same field.
+        var values = _storage ?? Allocate();
         ref long value = ref values[stripe * StripeStride + StripePadding + (int)counter];
         if (delta == 1)
             SaturatingCounter.Increment(ref value);

@@ -394,3 +394,35 @@ weights, the largest loss was 0.125 points overall and 0.374 points
 late. The cap never activated for the mixed-weight returning trace
 in this last control. Retain the full admission comparison as a
 separate check.
+
+## Resident hits with statistics
+
+The first full regression run on `61fee1a` exposed a slowdown on
+.NET 10 Server GC. One reader cycled through 1,024 preboxed keys with
+statistics enabled. Elapsed cost rose 16.27% and process CPU rose 15.88%
+at the median pair. Maximum absolute A/A changes were 0.76% and 1.32%.
+The three elapsed increases were 16.27%, 15.62% and 19.36%. With statistics
+disabled the median increase was 1.0%.
+
+Both builds recorded a full read buffer on about 98% of hits in this
+loop. Most reads therefore counted both a hit and a dropped observation.
+After deferring the counter allocation, the ARM64 Tier 1 code acquired
+the same array reference twice, once before each atomic addition.
+
+The table shows two more processes in opposite orders per build, using
+the same resident profile with JIT disassembly enabled. Each variant
+changes one aspect of `61fee1a`.
+
+| Build                                                          | Elapsed ns/hit | CPU ns/hit |
+| -------------------------------------------------------------- | -------------: | ---------: |
+| 0.9.1                                                          |          18.67 |      26.20 |
+| `61fee1a`                                                      |          22.10 |      31.04 |
+| Request inlining for the counter update                        |          22.10 |      31.04 |
+| Give hits their own increment method                           |          21.87 |      30.72 |
+| Restore the eager counters from `2e6a020`                      |          19.54 |      27.52 |
+| Keep lazy allocation and load the installed reference directly |          19.54 |      27.40 |
+
+The last change replaced both `ldapur` instructions with `ldr` and kept
+both `ldaddal` operations. The [array lifetime](../../concurrency.md)
+makes this safe. The full comparison uses that change and runs without
+JIT tracing.

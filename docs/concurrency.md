@@ -434,7 +434,12 @@ an empty directory takes the same monitor. If a clock re-enters and
 starts the writers, each enclosing exclusive operation acquires the new
 locks before publication. Later key operations bypass the directory
 monitor. Statistics allocate their counter array on the first nonzero
-increment. Reading an empty snapshot leaves it unallocated.
+increment. Reading an empty snapshot leaves it unallocated. The array
+is installed once under a lock. A writer seeing null rechecks under the
+same lock. Otherwise it uses the array reference directly for the atomic
+update. This relies on the [.NET object assignment guarantee](https://github.com/dotnet/runtime/blob/v8.0.0/docs/design/specs/Memory-model.md#object-assignment)
+and orders no access to unrelated fields. Snapshot readers still use
+acquire reads.
 
 A strong untimed lookup can install or join a pending load even when the
 journal is full. Its placeholder consumes a directory slot and a loader
