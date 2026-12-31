@@ -126,8 +126,12 @@ def summarise(result, profile, expiry, assembly):
     ]
     require(
         all(
-            lookup > 0 and 0 <= overlap <= lookup <= elapsed
-            for overlap, lookup, elapsed in zip(origin, timings, after_dispatch, strict=True)
+            # A hit can finish within one clock tick. An untouched slot has
+            # both a zero duration and a false completion flag.
+            (lookup > 0 or completed is True) and 0 <= overlap <= lookup <= elapsed
+            for overlap, lookup, elapsed, completed in zip(
+                origin, timings, after_dispatch, modes, strict=True
+            )
         )
         and sum(origin) >= sum(server["backend"]) > 0,
         "Inconsistent request timing or missing lookup",
