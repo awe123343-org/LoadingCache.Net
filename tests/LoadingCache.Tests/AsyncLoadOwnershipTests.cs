@@ -141,6 +141,40 @@ public sealed class AsyncLoadOwnershipTests
         held.TimedOut.Should().BeFalse();
     }
 
+    [Test]
+    public async Task ReplacingACancellingRegistrationPostsOutsideTheFlight()
+    {
+        await using var held = new BlockingTestHook(Timeout);
+        using var caller = new CancellationTokenSource();
+        var flight = new LoadCompletion<int>();
+        var original = flight.WaitAsync(caller.Token);
+        var posted = new TaskCompletionSource<bool>(
+            TaskCreationOptions.RunContinuationsAsynchronously
+        );
+        var response = CapturePost(original, () => posted.TrySetResult(Monitor.IsEntered(flight)));
+
+        // Cancellation callbacks run newest first. The token is already
+        // cancelled but the existing registration can still be removed.
+        await using var gate = caller.Token.Register(held.Invoke);
+        var cancel = caller.CancelAsync();
+        try
+        {
+            await held.Entered.WaitAsync(Timeout);
+            var next = flight.WaitAsync(caller.Token);
+            await AssertCanceled(next, caller.Token);
+            await AssertCanceled(response, caller.Token);
+            (await posted.Task.WaitAsync(Timeout)).Should().BeFalse();
+        }
+        finally
+        {
+            held.Release();
+            await cancel.WaitAsync(Timeout);
+        }
+        held.TimedOut.Should().BeFalse();
+        flight.SetResult(17);
+        (await flight.SharedTask).Should().Be(17);
+    }
+
     private static Task<int> CapturePost(Task<int> request, Action posted)
     {
         var prior = SynchronizationContext.Current;

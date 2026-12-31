@@ -69,7 +69,11 @@ internal class LoadCompletion<TValue>
                 if (Next is not null)
                     Next.Previous = Previous;
             }
-            SetCanceled(token);
+            // UnsafeRegister can call back inline while replacing a
+            // registration on an already observed task. In that case
+            // the registering thread still owns the outer lock.
+            if (!Monitor.IsEntered(owner))
+                SetCanceled(token);
         }
     }
 
@@ -77,6 +81,7 @@ internal class LoadCompletion<TValue>
     {
         if (!token.CanBeCanceled)
             return SharedTask;
+        Waiter waiter;
         lock (this)
         {
             if (_committed)
@@ -84,7 +89,6 @@ internal class LoadCompletion<TValue>
 
             // Equal tokens can span a source reset. Only share the
             // pending result if we can replace its live registration.
-            Waiter waiter;
             if (
                 _first is { } head
                 && head.Registration.Token == token
@@ -106,8 +110,13 @@ internal class LoadCompletion<TValue>
                 static (state, canceled) => ((Waiter)state!).Cancel(canceled),
                 waiter
             );
-            return waiter.Task;
+            // Only an inline cancellation could have detached this
+            // head while the registration was in progress.
+            if (ReferenceEquals(_first, waiter))
+                return waiter.Task;
         }
+        waiter.SetCanceled(token);
+        return waiter.Task;
     }
 
     internal bool TryGetResult([MaybeNullWhen(false)] out TValue value)
