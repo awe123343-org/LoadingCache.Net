@@ -86,7 +86,7 @@ Weak-key entries store a weak handle and a stable identity hash in the same dire
 | Map mutation, epoch, flight installation and reservations | Key owner for membership and registration. Exclusive ownership for a new epoch. Detached work stays registered.                                             |
 | Entry value/task/revisions/retirement                     | Entry monitor for mutable snapshots. Stable replacements release it before recording an access. Initial publication uses release stores.                    |
 | Start and backend terminal claim                          | Key ownership protects private starts and promotion. Shared flights have a once-only start claim.                                                           |
-| Bulk promise completion                                   | Separate short group gate, never nested with engine gate; bounded internal TCS/monitor signalling only.                                                     |
+| Bulk promise completion                                   | The group lock chooses one result. Delivery runs outside both the engine and group locks.                                                                   |
 | Policy/deques/sketch/write buffer                         | Policy monitor for replay and victim selection. Stripe producers publish tails. Coordinated writers share the policy monitor.                               |
 | Wheel and normalised time                                 | Engine gate, at most 128 node visits per pass.                                                                                                              |
 | Expiration indexes                                        | Policy gate owns fixed clock slots and variable wheel links. Due work validates the exact mapping under the key and entry.                                  |
@@ -241,12 +241,13 @@ Refresh rollback advances publication and deadline revisions and creates a fresh
 
 ## Flight finalisation and shutdown
 
-Limits are optional. `int.MaxValue` represents an unconfigured integer ceiling. Each shared reservation owns a slot in its key owner's packed registry until finalisation. With independent keys and finite limits, one atomic claim against `min(C, F)` reserves one execution and one pending key. The coordinated bulk path checks the two limits independently. Removal can move the last slot and update its index. All identity checks use the flight itself. A single-key flight holds its installed mapping. A bulk owner holds the exact mapping for each owned ordinal. A joiner may win the one start claim if the installer is paused. Only that winner runs the loader, always outside locks.
+Limits are optional. `int.MaxValue` represents an unconfigured integer ceiling. Each shared reservation owns a slot in its key owner's packed registry until finalisation. With independent keys and finite limits, one atomic claim against `min(C, F)` reserves one execution and one pending key. The coordinated bulk path checks the two limits independently. Removal can move the last slot and update its index. All identity checks use the flight itself. The registry stores the installed mapping beside its flight, or the mappings for each owned bulk ordinal. A suspended backend need not retain the directory through that slot. A joiner may win the one start claim if the installer is paused. Only that winner runs the loader, always outside locks.
 
-A synchronous installer can initially keep its result private in the
-independent configuration without a load timeout. Pending eviction
-callbacks at installation need a shared flight they can start. The
-key owner protects the following transitions.
+An eligible single-key installer can keep a synchronous load or the
+synchronous part of an async load private. A cache that also supports
+bulk loading can do this for a single key. A load timeout or an eviction
+waiting to be delivered before the loader starts requires a shared flight.
+The key owner protects these transitions.
 
 1. Install the exact placeholder, claim the start and charge the
    reservation and execution together. Invoke the factory outside all locks.
@@ -272,6 +273,19 @@ key owner protects the following transitions.
    closure itself. Only the last retirement after cancellation may
    dispose the shutdown source.
 
+An async installer that suspends promotes its placeholder before
+registering the backend observer. The observer holds a weak engine
+reference. It clears the flight and task before offering itself back to
+the stripe. An inline completion can use a single `ValueTask`. The async
+invocation boundary restores the caller's execution context even if a
+weigher, expiry callback or clock mutates it.
+
+A reader that acquired a shared pending flight can join without taking
+the stripe after checking the start claim, backend ownership, retirement,
+epoch and logical recursion. A private prefix, a possible recursive wait
+or an unclaimed start still needs key ownership. Joining never charges
+a second permit.
+
 Clear advances the epoch, drops queued writes and resets policy ownership
 under exclusive ownership. One release store publishes an empty directory for
 every configuration. No lookup starting after this exchange can acquire
@@ -291,20 +305,39 @@ per-key search in the new table is required. Clear resets expiry state
 without returning outstanding load permits. Disposal closes admission and
 publication before cancellation and bookkeeping outside the locks.
 
-The backend terminal claim only selects who finalises the result. A later failure must signal through that same claim. Bulk success validates output and finishes synchronous evictions before ordinary success. Under the group gate, the owner signals existing per-key promises by validated ordinal, signals the leader and marks the group complete last. Shutdown can win this gate while backend finalisation is blocked. No comparer, callback, cleanup or engine gate acquisition belongs inside it.
+The backend claim selects the owner of publication and failure cleanup.
+That owner can still fail after publication. Shutdown can select disposal
+while a backend is blocked in finalisation. Once a result wins, any caller
+helping with notification uses that exact result.
 
 Timeout retains the registry until `UnderlyingCompleted`, `CancellationCleanupCompleted` and `TimeoutFinalizationCompleted` all hold and promises are terminal. The running gauge can decrease earlier. The timeout owner marks finalisation incomplete under engine coordination, performs timer cleanup/signalling, then retries retirement. Cancellation cleanup cannot impersonate timeout finalisation, including synchronous flights without linked CTS.
 
-With a deadline, retirement claims and detaches resources once under the engine gate. Timer and linked CTS cleanup run outside it while retaining C/F and the registry. Without a deadline the flight borrows the shutdown token. After the underlying work returns, the owner can release its execution slot, mark cleanup complete, deliver the promise and retire the reservation under one gate acquisition. Hook failures still retry retirement. Ordinary promise completion and final reservation removal share this gate to prevent a spurious rejection of an immediate continuation's next load. Bulk and engine gates never nest. Final shutdown CTS disposal is outside locks.
+With a deadline, retirement claims timer and token resources once.
+Cleanup runs outside the engine gate while retaining the reservation.
+Without a deadline the flight borrows the shutdown token. The ordinary
+single-key path commits the outcome and returns admission capacity
+under key ownership. A continuation starting another load can use
+that capacity. Final disposal of the shutdown source runs outside locks.
 
-A flight release-publishes its terminal flag after the result or exception and any existing task mirror. A fast waiter acquires that flag. Blocking waiters check the flag and register under the same monitor used by completion. A late mirror replays the result under that monitor. An inline result without task observers needs no promise allocation. The backend observer holds a weak engine reference. An abandoned cache can be collected while callers can still receive their result. As long as a live engine owns the work, the execution permit remains charged until the underlying operation actually ends.
+Committing stores the result or error, freezes the linked caller waits
+and wakes synchronous waiters under the flight monitor. A late task
+view gets that same result before it escapes. Existing task views and
+cancellable waits receive it outside the flight and key locks. Even
+with asynchronous continuations, a scheduling call such as
+`SynchronizationContext.Post` can block the completing thread. A
+shutdown snapshot can help deliver an already committed outcome.
 
-A shared load may signal under key ownership only after checking for
-buffered work from publication. If work is pending, the
-operation first requests maintenance, arms the deferred-write timer or uses
-the reliable fallback outside both locks. A strong async task view shares
-the pending promise in this interval. Shutdown can still find the flight.
-Handoff does not wait for all background work to finish.
+A caller can cancel a linked wait only before the result commits.
+Unlink under the flight monitor and signal after unlocking. Coalescing
+two equal tokens requires successfully unregistering the outstanding
+callback, since the caller may have reset its cancellation source.
+An immediate callback during registration can unlink the new head.
+The registering thread then signals it after leaving the monitor.
+
+A shared load checks for buffered work before committing. It first
+requests maintenance, arms the deferred-write timer or uses the
+reliable fallback outside both locks. A strong async task view can
+still join the flight and shutdown can find it during this handoff.
 
 Timer-disposal errors are observed secondary faults, counted through `MaintenanceFaults` when enabled without changing selected outcomes or valid publication. Capture loader token before arming: a custom timer may fire synchronously. Detach active timers during shutdown and dispose outside the gate. No promise registry may disappear before a potentially blocking custom timer cleanup, and disposal never waits for arbitrary backend/token/listener work.
 
@@ -320,7 +353,15 @@ The request index assigns each distinct key a caller-order ordinal. Ordered load
 
 A fully owned request waits on its leader. Overlaps create per-key promises on demand under the group gate. Waiter cancellation only detaches the caller's waits. The suspended aggregate holds its request and waits independently of the engine. The individual fallback still needs the engine to start the next key.
 
-An async group maps each owned key to an immutable slot index. Resolving the index may call the comparer and happens outside the completion gate. The first waiter for that key creates a shared promise under the gate. The terminal claimant prepares values in separate fields before taking the gate. It resolves every outstanding promise before completing the owner. A late join under the same gate sees either that key's prepared value or the owner's failure or cancellation. The waiter token only cancels its own wait. A fully owned batch waits once on the owner and returns only requested keys in their original order. Mixed batches still join each relevant flight. Ready entries create their own completed task on first demand, independent of any pending batch task.
+An async group resolves each key to an immutable ordinal outside the
+group lock. The first terminal decision under that lock freezes the
+promise table and selects either prepared values or one error. Deliver
+the error, cancellation or corresponding value to every sibling
+before signalling the owner. A caller observing a placeholder can finish
+its comparison after the decision. It receives the existing promise,
+a task for the prepared ordinal, or the owner's failure. A separate
+late-task table preserves identity without changing the frozen table.
+The group lock never covers delivery, comparers or engine operations.
 
 Eviction events belong to their synchronous operation. Capture the exact value version under coordination and dispatch outside all locks before normal result completion. Other operations cannot steal callbacks. A slow listener does not delay another thread's shutdown. Nested callbacks own separate scopes. Scopes never cross an await and clear thread roots in a `finally` block.
 

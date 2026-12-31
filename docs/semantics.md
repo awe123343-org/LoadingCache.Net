@@ -55,7 +55,10 @@ Expired/collected read cleanup must revalidate entry identity, observed publicat
 
 Single-flight means one current flight per cache instance, comparer-equal key and generation. Invalidation, clear or replacement can leave old and new loaders running concurrently, but only the current owner can publish. Installing a placeholder does not give its creator exclusive responsibility for starting it: a joiner can help start the flight exactly once. Loader side effects never belong inside a potentially repeated `ConcurrentDictionary.GetOrAdd` factory.
 
-Caller tokens cancel only that caller's wait, using a detached waiting scope such as `Task.WaitAsync`. They are not forwarded as the shared loader token. Even if every waiter cancels, shared work may finish and populate the cache. Wait registrations are released when waiting ends. The loader token belongs to cache lifetime and optional load timeout.
+Cancellation detaches the caller's wait. Wait registrations are released
+when waiting ends. The shared loader receives a cache-owned token tied
+to lifetime and optional timeout. Even if all callers cancel, the load
+may complete and populate the cache.
 
 Success publication and failure removal check disposed state, epoch, exact entry and flight ownership in the same critical section. Internal identity is reference identity, not value equality. `Put`, `Invalidate` or `Clear` may occur between publication and promise completion.
 
@@ -71,7 +74,7 @@ valid. Sync and async callers share terminal state through the same
 protocol. A call returning `ValueTask` may be awaited only once.
 
 `ReservedLoadCount` includes installed, running and finalising work. A bulk
-group counts once. A synchronous installer reserves capacity even when
+group counts once. An installer reserves capacity even when
 no other caller needs a shared completion. Joining that load does not
 charge a second permit. `Statistics.InFlightLoads` counts executions
 from the start claim until the engine records completion. A publication
