@@ -187,6 +187,48 @@ public sealed class ExpirationEngineTests
     }
 
     [Test]
+    [Arguments(500, 3)]
+    [Arguments(8_999, 20)]
+    [Arguments(9_000, 20)]
+    [Arguments(11_000, 20)]
+    public async Task ReadDurationStartsOnReturnOnlyIfTheOldDeadlineIsStillLive(
+        int delayMilliseconds,
+        int renewalSeconds
+    )
+    {
+        var clock = new FakeTimeProvider(DateTimeOffset.UnixEpoch);
+        var expiry = new TestExpiry
+        {
+            CreateDuration = TimeSpan.FromSeconds(10),
+            ReadDuration = TimeSpan.FromSeconds(renewalSeconds),
+            OnRead = () => clock.Advance(TimeSpan.FromMilliseconds(delayMilliseconds)),
+        };
+        await using var cache = CreateVariableCache(clock, expiry);
+        cache.Put(1, "value");
+        cache.CleanUp();
+        clock.Advance(TimeSpan.FromSeconds(1));
+
+        cache.TryGet(1, out var value).Should().BeTrue();
+        value.Should().Be("value");
+        expiry.ReadCalls.Should().Be(1);
+        var remaining = cache.Policy.VariableExpiration!.GetExpiresAfter(1);
+        if (delayMilliseconds < 9_000)
+        {
+            remaining.Should().Be(expiry.ReadDuration);
+            clock.Advance(expiry.ReadDuration - TimeSpan.FromTicks(1));
+            cache.Policy.TryGetQuietly(1, out _).Should().BeTrue();
+            clock.Advance(TimeSpan.FromTicks(1));
+        }
+        else
+        {
+            remaining.Should().BeNull();
+        }
+        cache.Policy.TryGetQuietly(1, out _).Should().BeFalse();
+        cache.CleanUp();
+        cache.EstimatedCount.Should().Be(0);
+    }
+
+    [Test]
     public async Task VariableReadCallbackRunsOutsideEntryLock()
     {
         var clock = new FakeTimeProvider(DateTimeOffset.UnixEpoch);
