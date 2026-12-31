@@ -304,6 +304,33 @@ The single-key p99.9 is noisy and p99.99 increased on both runtimes.
 The many-key case allocated 1.18 B/join instead of 0.09. Every
 cancellation source still owns its own registration list.
 
+#### Can cancellation alone cause long waits?
+
+Remove the cache from that loop. Give each of ten workers a private
+array of registrations. On each operation pick a slot in round-robin
+order, unregister its previous callback and call
+`token.UnsafeRegister` with a preallocated object and a static callback
+that fails the run if invoked. Check that only the first unregister per slot returned false.
+Unregister the last callbacks before the workers exit. The common source
+is never cancelled. Use 8,192 iterations per worker and the last six of
+ten rounds in each of three processes. The table reports medians of
+process medians for a single slot per worker.
+
+| Runtime | Token      |  ns/op | CPU ns/op | p99.9 µs | p99.99 µs |
+| ------- | ---------- | -----: | --------: | -------: | --------: |
+| .NET 10 | Per worker |   8.16 |     54.66 |     0.31 |      0.58 |
+| .NET 10 | Shared     | 113.81 |    213.43 |     3.85 |     1,878 |
+| .NET 8  | Per worker |   9.87 |     66.33 |     0.35 |      0.71 |
+| .NET 8  | Shared     | 127.06 |    242.72 |     5.60 |     2,516 |
+
+Millisecond outliers can occur without any cache activity. The numbers
+do not isolate a fixed cost that can be subtracted from cache latency.
+On .NET 10 adding a monitor to the shared control reduced p99.99 to
+464 µs but raised p99.9 to 155 µs. Retrying with `SpinWait` and no
+one-millisecond sleeps raised CPU to 2,035 ns/op. Keep independent
+flights separate. Reusing a task without checking its registration
+would let a reset token cancel a waiter from an earlier lifetime.
+
 ### Counting hot reads under concurrent writes
 
 After a writer drains the journals, a fresh batch on its own stripe is
