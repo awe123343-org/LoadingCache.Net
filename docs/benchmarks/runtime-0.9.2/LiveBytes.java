@@ -69,6 +69,8 @@ public final class LiveBytes {
             case "both" -> builder.expireAfterWrite(HOUR).expireAfterAccess(HOUR);
             case "var", "weight-var" -> builder.expireAfter(new Rule(HOUR.toNanos()));
             case "infinite" -> builder.expireAfter(new Rule(Long.MAX_VALUE));
+            case "completed-eviction" -> builder.evictionListener((k,v,c) -> {});
+            case "completed-removal" -> builder.removalListener((k,v,c) -> {});
             case "plain", "empty", "weight", "task", "completed", "pending", "wait", "wait8" -> {}
             default -> throw new IllegalArgumentException(kind);
         }
@@ -160,7 +162,7 @@ public final class LiveBytes {
                 waits[key.id] = kind.equals("wait") ? shared.copy() : shared;
                 if (kind.equals("wait8")) for (int j = 0; j < 7; j++)
                     requests[7 * key.id + j] = async.get(key).copy();
-            } else if (kind.equals("completed")) {
+            } else if (kind.equals("completed") || kind.equals("completed-eviction") || kind.equals("completed-removal")) {
                 if (async.get(key).getNow(null) != key) throw new IllegalStateException();
             } else {
                 cache.put(key, key);

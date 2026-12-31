@@ -2,6 +2,7 @@ import com.github.benmanes.caffeine.cache.AsyncLoadingCache;
 import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
 import com.github.benmanes.caffeine.cache.LoadingCache;
+import com.github.benmanes.caffeine.cache.RemovalListener;
 import com.sun.management.OperatingSystemMXBean;
 import com.sun.management.ThreadMXBean;
 import java.lang.management.ManagementFactory;
@@ -12,6 +13,7 @@ import java.util.Locale;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ForkJoinPool;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 // One caller and one backend operation at a time. Timings are per unique key,
 // including any same-key joins and final cleanup, excluding backend gates.
@@ -26,6 +28,12 @@ public final class LoadPhases {
         @SuppressWarnings("unchecked")
         var a = (CompletableFuture<T>[]) new CompletableFuture<?>[n];
         return a;
+    }
+
+    static void drain(AtomicInteger delivered, int target) {
+        if (delivered == null) return;
+        if (!ForkJoinPool.commonPool().awaitQuiescence(10, TimeUnit.SECONDS) || delivered.get() != target)
+            throw new IllegalStateException("Delivered " + delivered + " of " + target + " callbacks");
     }
 
     public static void main(String[] args) {
@@ -45,6 +53,9 @@ public final class LoadPhases {
         CompletableFuture<Key>[] jobs = array(n);
         for (int i = 0; i < n; i++) jobs[i] = CompletableFuture.completedFuture(keys[i] = new Key(i));
         boolean hit = mode.endsWith("hit");
+        boolean removal = flags.contains("removal"), eviction = flags.contains("eviction");
+        if ((removal && eviction) || ((removal || eviction) && hit))
+            throw new IllegalArgumentException("Select one listener on a churn workload");
         boolean sync = mode.equals("sync") || mode.equals("sync-hit");
         boolean gated = mode.equals("pending") || mode.equals("request") || mode.startsWith("fan");
         boolean detached = mode.equals("request") || mode.equals("fanC");
@@ -63,6 +74,13 @@ public final class LoadPhases {
             CompletableFuture<Key>[] gates = gated ? array(n) : null;
             if (gated) for (int i = 0; i < n; i++) gates[i] = new CompletableFuture<>();
             var builder = Caffeine.newBuilder();
+            AtomicInteger delivered = removal || eviction ? new AtomicInteger() : null;
+            RemovalListener<Object, Object> receive = (key, value, cause) -> {
+                if (key != value) throw new IllegalStateException("Wrong eviction payload");
+                delivered.incrementAndGet();
+            };
+            if (removal) builder.removalListener(receive);
+            if (eviction) builder.evictionListener(receive);
             if (flags.contains("weighted")) builder.maximumWeight(2L * capacity).weigher((k, v) -> 2);
             else builder.maximumSize(capacity);
             if (flags.contains("ttl")) builder.expireAfterWrite(Duration.ofHours(1));
@@ -78,6 +96,7 @@ public final class LoadPhases {
             }
             if (!ForkJoinPool.commonPool().awaitQuiescence(10, TimeUnit.SECONDS)) throw new IllegalStateException();
             cache.cleanUp();
+            drain(delivered, capacity);
             CompletableFuture<Key>[] waits = array(fanIn);
             System.gc();
             long allocated = memory.getTotalThreadAllocatedBytes();
@@ -105,6 +124,7 @@ public final class LoadPhases {
                 }
             }
             cache.cleanUp();
+            drain(delivered, capacity+n);
             double ns = (System.nanoTime() - start) / (double)n;
             double processor = (os.getProcessCpuTime() - cpu) / (double)n;
             double bytes = (memory.getTotalThreadAllocatedBytes() - allocated) / (double)n;

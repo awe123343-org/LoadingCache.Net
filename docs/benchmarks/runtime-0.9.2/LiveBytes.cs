@@ -48,6 +48,8 @@ foreach (string kind in args.Skip(2))
             or "infinite"
             or "task"
             or "completed"
+            or "completed-eviction"
+            or "completed-removal"
             or "pending"
             or "wait"
             or "wait8"
@@ -213,6 +215,10 @@ static (long Allocated, long Live, long Cleared, long Disposed, long LoadAlloc, 
     long live = Live();
     long bytes = GC.GetTotalAllocatedBytes(true);
     var builder = Settings(kind, n);
+    if (kind == "completed-eviction")
+        builder.EvictionListener(static _ => { });
+    if (kind == "completed-removal")
+        builder.RemovalListener(static _ => { });
     var cache = builder
         .RecordStatistics()
         .BuildAsyncLoading((key, _) => gates is null ? Task.FromResult(key) : gates[key.Id].Task);
@@ -227,7 +233,7 @@ static (long Allocated, long Live, long Cleared, long Disposed, long LoadAlloc, 
                     for (int j = 0; j < 7; j++)
                         requests[7 * key.Id + j] = cache.GetAsync(key, token).AsTask();
             }
-            else if (kind == "completed")
+            else if (kind is "completed" or "completed-eviction" or "completed-removal")
             {
                 var loaded = cache.GetAsync(key, CancellationToken.None);
                 if (!loaded.IsCompletedSuccessfully || !ReferenceEquals(loaded.Result, key))
@@ -269,6 +275,20 @@ static (long Allocated, long Live, long Cleared, long Disposed, long LoadAlloc, 
         throw new InvalidOperationException();
     cache.Clear();
     cache.CleanUp();
+    if (
+        kind == "completed-removal"
+        && !SpinWait.SpinUntil(
+            () =>
+            {
+                var stats = cache.NotificationStatistics;
+                return !stats.HandlerRunning
+                    && stats.Queued == 0
+                    && stats.Delivered + stats.Dropped == n;
+            },
+            TimeSpan.FromSeconds(10)
+        )
+    )
+        throw new InvalidOperationException("Removal dispatch did not settle.");
     long cleared = Live() - live;
     if (cache.EstimatedCount != 0)
         throw new InvalidOperationException();

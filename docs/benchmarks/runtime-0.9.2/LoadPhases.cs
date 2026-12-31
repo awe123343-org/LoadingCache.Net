@@ -40,6 +40,10 @@ bool canceled = mode is "request" or "fanC" or "instantC";
 bool weighted = args.Contains("weighted", StringComparer.Ordinal);
 bool expiry = args.Contains("ttl", StringComparer.Ordinal);
 bool scheduled = args.Contains("pool", StringComparer.Ordinal);
+bool removal = args.Contains("removal", StringComparer.Ordinal);
+bool eviction = args.Contains("eviction", StringComparer.Ordinal);
+if ((removal && eviction) || ((removal || eviction) && hit))
+    throw new ArgumentException("Select one listener on a churn workload.");
 bool stats = !args.Contains("nostats", StringComparer.Ordinal);
 using var p = Process.GetCurrentProcess();
 using var source = new CancellationTokenSource();
@@ -67,6 +71,31 @@ for (int r = 0; r < rounds; r++)
     var builder = weighted
         ? CacheBuilder.CreateWeighted<Key, Key>(capacity * 2L, capacity, static (_, _) => 2)
         : CacheBuilder.Create<Key, Key>(capacity);
+    int delivered = 0;
+    var warm = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    var done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    void Receive(RemovalNotification<Key, Key> notification)
+    {
+        if (!ReferenceEquals(notification.Key, notification.Value))
+            throw new InvalidOperationException("Wrong eviction payload.");
+        int count = Interlocked.Increment(ref delivered);
+        if (count == capacity)
+            warm.SetResult();
+        if (count == capacity + n)
+            done.SetResult();
+    }
+    void Drain(Task signal, int target)
+    {
+        if (
+            (removal || eviction)
+            && (!signal.Wait(TimeSpan.FromSeconds(10)) || Volatile.Read(ref delivered) != target)
+        )
+            throw new InvalidOperationException($"Delivered {delivered} of {target} callbacks.");
+    }
+    if (removal)
+        builder.NotificationCapacity(n + capacity).RemovalListener(Receive);
+    if (eviction)
+        builder.EvictionListener(Receive);
     if (expiry)
         builder.ExpireAfterWrite(TimeSpan.FromHours(1));
     if (stats)
@@ -80,6 +109,7 @@ for (int r = 0; r < rounds; r++)
         cache.Put(key, key);
     }
     cache.CleanUp();
+    Drain(warm.Task, capacity);
     Task<Key>[] waits = new Task<Key>[fanIn];
     GC.Collect();
     GC.WaitForPendingFinalizers();
@@ -134,6 +164,7 @@ for (int r = 0; r < rounds; r++)
         }
     }
     cache.CleanUp();
+    Drain(done.Task, capacity + n);
     double ns = Stopwatch.GetElapsedTime(start).TotalNanoseconds / n;
     cpu = p.TotalProcessorTime - cpu;
     pause = GC.GetTotalPauseDuration() - pause;
@@ -144,6 +175,7 @@ for (int r = 0; r < rounds; r++)
         cache.ReservedLoadCount != 0
         || cache.EstimatedCount != capacity
         || counters.MaintenanceFaults != 0
+        || counters.ListenerFailures != 0
         || (
             stats
             && (
