@@ -336,8 +336,10 @@ A caller can cancel a linked wait only before the result commits.
 Unlink under the flight monitor and signal after unlocking. Coalescing
 two equal tokens requires successfully unregistering the outstanding
 callback, since the caller may have reset its cancellation source.
-An immediate callback during registration can unlink the new head.
-The registering thread then signals it after leaving the monitor.
+The flight checks up to 16 linked registrations for reuse. If a search
+exhausts that budget it checks just the head on later calls. An inline
+callback during registration may unlink a waiter anywhere in the list.
+The registering thread then signals that waiter after leaving the monitor.
 
 A shared load checks for buffered work before committing. It first
 requests maintenance, arms the deferred-write timer or uses the

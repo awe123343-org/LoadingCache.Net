@@ -16,6 +16,7 @@ internal class LoadCompletion<TValue>
     private bool _canceled;
     private bool _hasWaiters;
     private bool _committed;
+    private bool _manyTokens;
 
     // A timer may release a reservation on this observation. The
     // selected result alone does not imply that the shared task is terminal.
@@ -49,9 +50,10 @@ internal class LoadCompletion<TValue>
     // A caller with cancellation owns a separate result. Complete it
     // directly so a shared promise does not queue a work item per waiter
     // before that waiter's own asynchronous continuation can run.
-    private sealed class Waiter(LoadCompletion<TValue> owner)
+    private sealed class Waiter(LoadCompletion<TValue> owner, CancellationToken token)
         : TaskCompletionSource<TValue>(TaskCreationOptions.RunContinuationsAsynchronously)
     {
+        internal readonly CancellationToken Token = token;
         internal Waiter? Previous;
         internal Waiter? Next;
         internal CancellationTokenRegistration Registration;
@@ -68,6 +70,7 @@ internal class LoadCompletion<TValue>
                     Previous.Next = Next;
                 if (Next is not null)
                     Next.Previous = Previous;
+                Previous = Next = null;
             }
             // UnsafeRegister can call back inline while replacing a
             // registration on an already observed task. In that case
@@ -87,19 +90,16 @@ internal class LoadCompletion<TValue>
             if (_committed)
                 return SharedTask;
 
-            // Equal tokens can span a source reset. Only share the
-            // pending result if we can replace its live registration.
-            if (
-                _first is { } head
-                && head.Registration.Token == token
-                && head.Registration.Unregister()
-            )
-            {
-                waiter = head;
-            }
+            var candidate = _first;
+            if (candidate is not null && candidate.Token != token)
+                candidate = _manyTokens ? null : FindOther(candidate.Next, token);
+
+            // A reset can leave the same token with a new lifetime.
+            if (candidate is not null && candidate.Registration.Unregister())
+                waiter = candidate;
             else
             {
-                waiter = new Waiter(this) { Next = _first };
+                waiter = new Waiter(this, token) { Next = _first };
                 if (_first is not null)
                     _first.Previous = waiter;
                 _first = waiter;
@@ -110,13 +110,34 @@ internal class LoadCompletion<TValue>
                 static (state, canceled) => ((Waiter)state!).Cancel(canceled),
                 waiter
             );
-            // Only an inline cancellation could have detached this
-            // head while the registration was in progress.
-            if (ReferenceEquals(_first, waiter))
+            // Only inline cancellation can detach this waiter while
+            // registering. Its links are then both clear.
+            if (waiter.Previous is not null || ReferenceEquals(_first, waiter))
                 return waiter.Task;
         }
         waiter.SetCanceled(token);
         return waiter.Task;
+    }
+
+    // Interleaved readers can share a cancellation source even if
+    // another request joined this flight more recently. Once we see
+    // a long queue, keep only the constant-time head check.
+    private Waiter? FindOther(Waiter? current, CancellationToken token)
+    {
+        const int MaxSources = 16;
+        int remaining = MaxSources - 1; // The head has already been checked.
+        while (current is not null)
+        {
+            if (current.Token == token)
+                return current;
+            if (--remaining == 0)
+            {
+                _manyTokens = true;
+                break;
+            }
+            current = current.Next;
+        }
+        return null;
     }
 
     internal bool TryGetResult([MaybeNullWhen(false)] out TValue value)

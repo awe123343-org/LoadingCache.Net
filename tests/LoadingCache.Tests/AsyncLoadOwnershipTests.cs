@@ -142,12 +142,18 @@ public sealed class AsyncLoadOwnershipTests
     }
 
     [Test]
-    public async Task ReplacingACancellingRegistrationPostsOutsideTheFlight()
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task ReplacingACancellingRegistrationPostsOutsideTheFlight(bool interleaved)
     {
         await using var held = new BlockingTestHook(Timeout);
         using var caller = new CancellationTokenSource();
         var flight = new LoadCompletion<int>();
+        using var before = new CancellationTokenSource();
+        using var after = new CancellationTokenSource();
+        var first = flight.WaitAsync(before.Token);
         var original = flight.WaitAsync(caller.Token);
+        var last = interleaved ? flight.WaitAsync(after.Token) : null;
         var posted = new TaskCompletionSource<bool>(
             TaskCreationOptions.RunContinuationsAsynchronously
         );
@@ -161,6 +167,7 @@ public sealed class AsyncLoadOwnershipTests
         {
             await held.Entered.WaitAsync(Timeout);
             var next = flight.WaitAsync(caller.Token);
+            next.Should().BeSameAs(original);
             await AssertCanceled(next, caller.Token);
             await AssertCanceled(response, caller.Token);
             (await posted.Task.WaitAsync(Timeout)).Should().BeFalse();
@@ -170,8 +177,11 @@ public sealed class AsyncLoadOwnershipTests
             held.Release();
             await cancel.WaitAsync(Timeout);
         }
-        held.TimedOut.Should().BeFalse();
         flight.SetResult(17);
+        (await first.WaitAsync(Timeout)).Should().Be(17);
+        if (last is not null)
+            (await last.WaitAsync(Timeout)).Should().Be(17);
+        held.TimedOut.Should().BeFalse();
         (await flight.SharedTask).Should().Be(17);
     }
 
@@ -939,6 +949,33 @@ public sealed class AsyncLoadOwnershipTests
     }
 
     [Test]
+    public async Task IndependentCancellationsPreserveTheRestOfALargeFlight()
+    {
+        var flight = new LoadCompletion<int>();
+        var sources = Enumerable.Range(0, 48).Select(_ => new CancellationTokenSource()).ToArray();
+        try
+        {
+            var tasks = sources.Select(source => flight.WaitAsync(source.Token)).ToArray();
+            var repeat = flight.WaitAsync(sources[0].Token);
+            for (int i = 0; i < sources.Length; i += 2)
+            {
+                await sources[i].CancelAsync();
+                await AssertCanceled(tasks[i], sources[i].Token);
+            }
+            await AssertCanceled(repeat, sources[0].Token);
+            flight.SharedTask.IsCompleted.Should().BeFalse();
+            flight.SetResult(71);
+            for (int i = 1; i < tasks.Length; i += 2)
+                (await tasks[i].WaitAsync(Timeout)).Should().Be(71);
+        }
+        finally
+        {
+            foreach (var source in sources)
+                source.Dispose();
+        }
+    }
+
+    [Test]
     public async Task ResetSeparatesWaitersEvenWhenTheTokensCompareEqual()
     {
         using var request = new CancellationTokenSource();
@@ -950,11 +987,14 @@ public sealed class AsyncLoadOwnershipTests
             .RecordStatistics()
             .BuildAsyncLoading((_, _) => gate.Task);
 
+        using var unrelated = new CancellationTokenSource();
         var original = cache.GetAsync(1, request.Token).AsTask();
+        var other = cache.GetAsync(1, unrelated.Token).AsTask();
         request.TryReset().Should().BeTrue();
         var next = cache.GetAsync(1, request.Token).AsTask();
         var duplicate = cache.GetAsync(1, request.Token).AsTask();
-        var other = cache.GetAsync(1).AsTask();
+        duplicate.Should().BeSameAs(next);
+        next.Should().NotBeSameAs(original);
         await request.CancelAsync();
 
         await AssertCanceled(next, request.Token);
