@@ -6,18 +6,41 @@ One backend call may serve many keys. Bound backend operations (C), owned key st
 
 `IBulkSyncCacheLoader`/`IBulkAsyncCacheLoader` explicitly advertise capability and inherit single-key loading. Do not detect capability by catching user `NotSupportedException`. Otherwise use bounded single-key fallback. Input is snapshotted/validated outside locks, comparer-deduplicated, and rejected after at most K+1 records; duplicates still consume input budget. Fallback and bulk mutations default to 1,024 records unless configured otherwise.
 
-Install owned keys and reservations atomically under the engine gate, with no half-installed group on admission failure. Each key gets its own promise and start helper; any joiner can start the whole group once. Pass only missing, unowned keys to the backend. A ready read-expiry callback failing one caller must not strand an already installed shared group or release another waiter's reservation.
+Install owned keys and reservations atomically under the engine gate, with no half-installed group on admission failure. A group shares one start claim and an owner. A joiner can start the whole group once. Create a separate promise only when a caller needs a particular key. Pass only missing, unowned keys to the backend. A ready read-expiry callback failing one caller must not strand an already installed shared group or release another waiter's reservation.
 
 Snapshot and validate the full result, including missing requested keys, nulls, comparer duplicates, record limits, weights and expiry durations, before any owned publication. The map must be stable while copied. Validation is all-or-nothing; publication is independently fenced per key, not a multi-key transaction. Existing flights and concurrent mutations survive group failure. Results contain requested keys only; valid extra keys follow the journal rules in ADR0012. Capacity rejection does not prevent a waiter receiving its computed result.
 
 Caller cancellation affects only aggregate waiting. Shared groups/single flights retain cache-owned lifetime; all callers cancelling still permits completion and caching. Mark every owned key in logical-chain reentrancy detection. Timeout revokes publication for all owned keys, but underlying work/cancellation/finalisation retains reservations.
 
-Build additional bulk chain nodes locally, checking only the saved ambient chain because owned keys are already comparer-distinct. Use the existing weak engine owner and configured comparer. Install the completed chain once before invoking the loader and restore the saved parent once in `finally`; the owner-key node remains the responsibility of the ordinary factory scope. A construction failure must not change the ambient chain. Omitting a non-leader key or losing the outer cache's chain would turn a nested `Task.Run`/await load into a self-wait instead of the required reentrancy exception.
+Check the saved logical load chain for overlap with every owned key.
+Install one frame containing all siblings before calling the loader and
+restore the parent in `finally`. The frame keeps a weak reference to
+the group index. A captured context can still check the sibling keys
+after the index has gone away. This prevents an await or `Task.Run`
+inside the loader from waiting on its own batch.
 
-Synchronous owned and prefetched values create resident task views lazily through the existing entry-locked materialisation path. Async bulk promises and resident task views retain their existing behaviour. Presize result, snapshot, prepared-publication and newly owned pending-flight dictionaries only from already materialised bounded key counts. Never use the configured maximum or the loader result's `Count` as an eager capacity hint. Preserve one-pass validation, sparse/hit-heavy requests and exact entry/revision rollback ownership. `BulkAllocationSemanticsTests` covers these preservation boundaries.
+Synchronous owned and prefetched values create resident task views
+on demand. Size result and publication storage from materialised,
+bounded key counts. A loader can report an arbitrary `Count`.
+`BulkAllocationSemanticsTests` covers sparse and hit-heavy requests,
+one-pass validation and exact entry and revision ownership.
 
-Backend terminal claim and actual group completion are separate. A short completion gate signals all ≤K per-key promises and the owner consistently, setting the completed flag last. Shutdown may complete the group with `ObjectDisposedException` while a successful backend owner is blocked in a synchronous eviction listener. Normal success still follows that listener. Timer/backend arbitration remains first claimed outcome unless shutdown first actually completes the pending group.
+## Promise delivery in 0.9.2
 
-No loader/listener/comparer, mapping cleanup, timer disposal or retirement runs under the completion gate. Precompute bounded result lookups outside it; clean failed mappings with exact ownership before signalling. TCS continuations are asynchronous; synchronous owners use their own bounded monitor completion. Never nest group and engine gates. Record exact entry/revision before fallible publication steps so failed partial initialisation cleans only its own version.
+A backend terminal claim protects publication. Shutdown can still win
+the group result while the successful backend is blocked in a synchronous
+eviction listener. Normal success follows that listener. The group lock
+chooses one outcome and freezes the promises that already exist. A
+continuation can call `SynchronizationContext.Post` synchronously, even
+with asynchronous continuations enabled. Deliver each sibling and then
+the owner outside the lock. A second thread can finish delivering the
+same decision if the first is blocked.
+
+Resolve each key to its ordinal outside the group lock. A late caller
+can reuse an existing task, obtain its own completed value, or observe
+the shared error. Record the exact entry and revision before fallible
+publication steps and roll back only those mappings. Keep mapping
+cleanup, callbacks, timer disposal and retirement outside the group
+lock. See [bulk ownership](../concurrency.md#bulk-listeners-and-owned-values).
 
 Required tests cover 100 overlapping bulk/single callers, installer pause/help-start, distinct-batch progress, independent/all-caller cancellation, late timeout/fault, non-cooperative callbacks, C/F saturation, malformed/enumeration-failing input/output, callback failures, every Set/Invalidate/Clear publication gap, per-key prefetch conflicts/token rotation, post-snapshot map mutation, sync/async consumers and retired-root/weight/expiry composition. Evidence resides in `BulkLoadingTests`, `BulkAdversarialTests`, `BulkTerminalRaceTests`, `BulkPublicationRevisionTests` and `FeatureCompositionTests`; none claims arbitrary wait-graph model checking.
