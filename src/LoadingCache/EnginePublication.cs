@@ -695,9 +695,8 @@ internal sealed partial class CacheEngine<TKey, TValue>
             RetireVictim(entry);
     }
 
-    // The policy owner already unlinked these exact entries. The batch is
-    // no larger than the changes it replayed, so directory occupancy keeps
-    // the bound given by the journals.
+    // One heavy admission can displace many residents. The policy owner
+    // has unlinked them all and takes this key lock once for the list.
     private void RetireVictims(KeyStripe stripe)
     {
         var victims = stripe.Victims;

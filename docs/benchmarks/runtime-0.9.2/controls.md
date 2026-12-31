@@ -1,9 +1,10 @@
 # What limited the fast paths
 
 These are diagnostic experiments on intermediate builds with .NET 10
-Server GC. A separate endurance process shared the host. Use the
+Server GC. A separate endurance process shared the host until the
+[isolated comparisons](#isolated-comparisons). See the
 [comparison method](method.md) for the final measurements. The controls
-below isolate costs and trade-offs. Their effects overlap.
+isolate costs and trade-offs. Their effects overlap.
 
 ## Do both libraries renew on every hit?
 
@@ -151,3 +152,91 @@ with weight and TTL, time in GC dropped from 8.85 to 3.77 ns/load,
 but elapsed time per load rose from 335 to 397 ns and p99.9 from 527
 to 874 µs across 8,388,608 measured loads per arm without overlap. Keep
 the collector-specific reuse policy.
+
+## Isolated comparisons
+
+After the endurance process exited, we varied when a blocked writer
+could proceed. The control used the core sources from the first pass
+through async, expiry and admission, with the capacity estimate enabled.
+The same host ran one variant at a time.
+
+### Where to move the directory
+
+The first experiment let each writer move up to 1,024 bins under its
+own key lock once the directory reached 32,768 slots. Writers added new
+entries to the destination. Readers could still traverse the source
+until its last stripe finished. A delayed helper picked up any remaining
+stripes. The control transferred bins while holding all key locks.
+
+Four paired processes ran [GrowthStress](GrowthStress.cs) in alternating
+order. The table uses the median of the last seven rounds of nine within
+each process, then the median across processes. The maximum column is
+the median of round maxima.
+
+| Writers | Entries | Transfer   | ns/put | CPU ns/put | p99.9 µs | Maximum ms |
+| ------: | ------: | ---------- | -----: | ---------: | -------: | ---------: |
+|       1 | 262,144 | All        |    196 |        200 |      0.8 |       2.70 |
+|       1 | 262,144 | Per stripe |    221 |        223 |     14.6 |       0.27 |
+|       4 | 524,288 | All        |    138 |        430 |     36.9 |       9.31 |
+|       4 | 524,288 | Per stripe |    133 |        491 |     49.5 |       2.19 |
+|      10 | 262,144 | All        |    146 |        467 |     52.1 |       9.43 |
+|      10 | 262,144 | Per stripe |    197 |        625 |    108.7 |      11.72 |
+
+Keep the single transfer. Splitting work spread the cost over more
+calls and lost the maximum-latency benefit at ten writers. The capacity
+estimate still avoids a second large transfer near the resident limit.
+
+### How long to hold the policy lock
+
+The [writer test](../weighted-0.9/WriterControl.cs) ran all six orders of
+the three variants with ten writers. Each row covers 25,165,824 timed
+loads. Use the median elapsed cost, mean CPU and pooled latency samples.
+The last column counts individual calls exceeding 10 ms.
+
+| Limit        | Retirement                    | ns/load | CPU ns/load | p99.9 µs | p99.99 ms | p99.999 ms | Over 10 ms |
+| ------------ | ----------------------------- | ------: | ----------: | -------: | --------: | ---------: | ---------: |
+| Size         | Under lock                    |     198 |         725 |       63 |      2.86 |      16.47 |        731 |
+| Size         | Overlap                       |     197 |       1,025 |      126 |      2.45 |       7.66 |        156 |
+| Size         | Overlap with a representative |     221 |       1,128 |      291 |      0.81 |       4.84 |        160 |
+| Weight       | Under lock                    |     188 |         692 |       55 |      2.01 |      18.86 |        724 |
+| Weight       | Overlap                       |     200 |       1,028 |      124 |      2.65 |       8.67 |        164 |
+| Weight       | Overlap with a representative |     221 |       1,118 |      293 |      0.86 |       5.17 |         79 |
+| Weight + TTL | Under lock                    |     199 |         733 |       59 |      1.62 |      21.34 |        849 |
+| Weight + TTL | Overlap                       |     213 |       1,068 |      128 |      2.85 |       9.37 |        214 |
+| Weight + TTL | Overlap with a representative |     238 |       1,218 |      316 |      0.88 |       5.16 |        186 |
+
+Keep selection and retirement together. Overlap reduced the longest
+stalls, but cost at least 41% more CPU and roughly doubled p99.9 on
+this host. Grouping waiting writers made both costs higher still.
+On the shared host, the difference in CPU cost looked smaller and
+fewer calls in the control exceeded 10 ms per million loads.
+
+### When to check for space again
+
+A parked producer can miss several passes that make its stripe writable.
+Test a timed attempt to enter the policy lock after releasing the key.
+On timeout, check for room and, for the 4 ms variant, wait normally if
+the stripe is still full. For the 1 ms variant, retry under key ownership
+on every timeout. Each variant still reserves space under the key lock.
+
+Ten weighted writers, 12,582,912 loads per arm in three fresh processes.
+The host slowed between experiments. Use the control from this run.
+
+| Wait   | CPU ns/load | p99.9 µs | p99.99 ms | Over 1 ms | Over 5 ms | Over 10 ms |
+| ------ | ----------: | -------: | --------: | --------: | --------: | ---------: |
+| Normal |         858 |       86 |      4.15 |     3,875 |       984 |        316 |
+| 4 ms   |         884 |      153 |      2.32 |     8,816 |       153 |         85 |
+| 1 ms   |         915 |      658 |      0.98 |     1,087 |       133 |         81 |
+
+The 1 ms retry shortened the mean of the slowest 0.1% from 1.43 to
+0.93 ms but raised the number of calls over 500 µs from about 4,934
+to 20,037. For that mean, average the slowest 4,194 calls in each
+process and give each process equal weight. The same trade-off recurred
+with a fixed TTL.
+
+A second comparison checked once before waiting and once after an
+8 ms timeout. Over 16,777,216 weighted loads it cut calls exceeding
+10 ms from 404 to 110, but calls exceeding 1 ms rose from 4,184 to
+8,050 and elapsed cost rose from 212 to 248 ns/load. Size-only loads
+went from 196 to 246 ns/load. Keep normal monitor acquisition and
+track the rare long waits separately from the common case.

@@ -1,6 +1,6 @@
 # ADR 0024 — Weighted admission, hot reads and variable renewal
 
-Implemented in 0.9.0 and refined in 0.9.1.
+Implemented in 0.9.0 and refined in 0.9.1 and 0.9.2.
 [Measurements](../benchmarks/weighted-0.9/README.md) ·
 [Admission](0002-adaptive-policy.md) ·
 [Policy ownership](0020-latest-state-policy.md) ·
@@ -148,6 +148,25 @@ the cache, displacing the set that will be needed on return. The
 [working sets](../benchmarks/reuse-0.9.1/README.md) compare first use,
 return and sustained turnover.
 
+## Require evidence for a costly admission in 0.9.2
+
+A sketch collision can put an unproven candidate one count ahead of
+the next resident. Normally that lead wins. With unequal weights the
+same decision may displace several useful entries.
+
+Treat a one-count lead as a tie when all of the following hold.
+
+- The current eviction interval has seen no reuse in the window.
+- The candidate is heavier than the positive-weight victim.
+- Removing that victim alone would leave the cache overweight.
+
+Keep the seeded chance of admitting a high-frequency tie. Two extra
+counts still win. No additional read-side signal or per-entry history
+is needed. The [paired replays](../benchmarks/runtime-0.9.2/controls.md#which-misses-matter)
+show where the change saved misses and where frequent cleanup reversed
+the result. Request hits and hits weighted by the cost of a miss can
+move by different amounts.
+
 ## Reserve maintenance work when it can arise
 
 A strong, untimed striped miss can install a placeholder, find a value
@@ -188,7 +207,8 @@ bulk-capable caches, weak references and owned values stay coordinated.
 - `WeightedPolicyTests` covers all placements of zeros in eight positions,
   updates through the full weight range, a multi-entry transfer across
   counted hits, repeated hot-set changes under sparse feedback, return
-  from paired scans, and interrupted adjustments.
+  from paired scans, interrupted adjustments and one-count leads
+  during a multi-victim admission.
 - `ReadBeforeEvictionTests` exercises collisions, a full ring, probation
   promotions, and the sampling reset on clear and resize.
 - `PolicyDequeRegressionTests` compares the direct and general eviction

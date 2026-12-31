@@ -1,6 +1,7 @@
 # ADR 0022 — Directory ownership and read replay under churn
 
-Implemented for 0.8.0. Experimental. Extends [ADR 0021](0021-admission-and-entry-lifetime.md).
+Implemented for 0.8.0 and refined in 0.9.2. Experimental.
+Extends [ADR 0021](0021-admission-and-entry-lifetime.md).
 The cache has one capacity, frequency sketch and admission policy.
 
 ## What limited concurrent writes
@@ -37,10 +38,23 @@ first. A reader can follow a shortened chain into the second table
 without waiting for the writer. The grower allocates both the new table
 and temporary chain storage before changing any link.
 
-Pay for the link by sharing a field between a pending load, a completed
-task and a refresh. Only a refresh can carry a resident task. A bulk fill
-releases the value before dropping the group flight. Compare-and-exchange
-preserves a per-key task installed during that handoff.
+At a growth boundary with at least 1,024 mappings, the engine can size
+the next table for the estimated full cache if that estimate is within
+three times the current count. Weight-based estimates use the average
+admitted weight and respect the count limit. This can skip a transfer
+without reserving space for a large, mostly empty cache. A shift in
+weights can still trigger another resize. Keep the transfer under
+exclusive ownership. The [split transfer experiment](../benchmarks/runtime-0.9.2/controls.md#where-to-move-the-directory)
+increased both elapsed time and CPU at ten writers.
+
+Share a field between a pending load, a resident task and a refresh.
+While a cold async result is being delivered, that field can still
+hold the source. A task reader or refresh can obtain the same promise
+from it. Once the publisher commits, it may clear that slot or leave
+the requested task in place only if it still owns the slot. A refresh
+carries the old resident task separately. A bulk fill releases the
+value before dropping the group flight. Compare-and-exchange preserves
+a per-key task installed during that handoff.
 
 On Workstation GC, strong atomic entries with fixed deadlines and no
 automatic refresh can return to the existing spare list. A timed reader

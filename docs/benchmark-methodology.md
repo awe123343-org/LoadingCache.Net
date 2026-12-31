@@ -1,5 +1,15 @@
 # Benchmark methodology
 
+For 0.9.2, start with the [Server GC comparison protocol](benchmarks/runtime-0.9.2/method.md).
+Compare completed and suspended loads separately. Use continuous writers
+for long waits and a separate cold fill for directory growth. The
+[admission and contention controls](benchmarks/runtime-0.9.2/controls.md)
+include cases where faster operations cost more misses or CPU.
+The [HTTP workload with an origin](benchmarks/runtime-0.9.2/traffic.md)
+exercises weighted caches, coalescing and expiration. The
+[resident service profile](v1-service-profile.md) remains the test
+of the 5% overhead budget.
+
 For the [0.8 performance review](benchmarks/churn-0.8/README.md),
 use **Server GC** as the primary target. The
 [paired matrix](benchmarks/churn-0.8/server-results.md) compares

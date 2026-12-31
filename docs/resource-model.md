@@ -45,11 +45,16 @@ among more writers. Each journal has B / D slots. At most half hold captured wor
 hold new work including a publisher's reserved space. A publisher checks
 one or two available slots under its key lock before changing membership.
 A stripe with no journal has at most one such publisher and no queued
-work. Consumer and producer together retain at most B changes. Eviction
-can also have one selected victim awaiting exact removal. A pass captures
-at most B / 2 changes. A quarter-full producer can help and a full
+work. Consumer and producer together retain at most B changes. A pass
+captures at most B / 2 changes. A quarter-full producer can help and a full
 producer must wait or help after releasing the stripe. New publications
 during replay remain covered by a one-shot timer or a later pass.
+
+The admission count bounds journal work. One heavy admission can
+displace many lighter residents. During replay, the policy owner links
+selected victims by stripe using the retired nodes themselves. Those
+entries can remain in the directory until the owner takes their key
+locks. It completes the lists before releasing the policy lock.
 
 Synchronous eviction delivery holds one captured event per victim until
 the operation dispatches its callbacks. A nested callback has a separate
