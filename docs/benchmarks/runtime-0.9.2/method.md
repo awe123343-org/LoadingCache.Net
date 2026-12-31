@@ -52,6 +52,15 @@ java -cp "$o:$jar" LoadPhases instant 20 262144 8192 weighted ttl
 run_probe WriterControl "$previous" 10 weight-ttl "$o/old"
 run_probe WriterControl "$current" 10 weight-ttl "$o/new"
 java -cp "$o:$jar" WriterControl 10 weight-ttl "$o/jvm" default
+
+for lib in "$previous" "$current"
+do
+  run_probe GrowthStress "$lib" 262144 10 10
+  run_probe HerdBurst "$lib" 8192 10 10 64 token ttl
+  run_probe FanBurst "$lib" 65536 14 8 4 4 pool distinct
+  run_probe RequestFanout "$lib" 4096 40 distinct same
+  run_probe ResetFill "$lib" 262144 10 plain weight ttl
+done
 ```
 
 Default Caffeine uses its own executor configuration. `direct` runs tasks
@@ -78,18 +87,27 @@ except for `LiveBytes`. Run secondary controls on .NET 8 Server GC and
   delivery. Hit cases count lookups. `instantC`, `request` and `fanC` use
   a cancellable token without cancelling it. [Java](LoadPhases.java)
   copies pending futures for `request` and `fanC`. It has no matching token.
-  Use 10 .NET or 15 Java rounds of 131,072 for the listener, ambient,
-  pool and larger capacity controls. Cap pool trials at 32,768 keys.
+  For the main comparison use capacity 8,192 and 262,144 keys over
+  12 .NET or 20 Java rounds. For hits use 1,048,576 lookups. Use 10 .NET
+  or 15 Java rounds of 131,072 for the listener, ambient, pool, larger
+  capacity (65,536) and secondary runtime controls. Cap pool trials at
+  32,768 keys. The `n` column for this probe gives the capacity.
 - [WriterControl](../weighted-0.9/WriterControl.cs) measures individual
   fresh loads during continuous replacement. Keep rounds 6 through 13
   of each 14-round process. Pool the slowest 8,192 ticks per round, in
   native byte order, using the tick frequency on stderr. Compute each
   percentile against **all** 524,288 loads per retained round. Require the
   selected rank to be at least the largest per-round tail cutoff and all
-  cutoffs below 1 ms. Reconcile the pooled counts above 1 ms with the
-  complete counts. Average CPU time and allocations over all retained loads.
+  cutoffs below 10 µs. This also covers the counts above 10 and 100 µs.
+  Reconcile the count above 1 ms with the full set of calls in every window.
+  Report the median of the per-window p99 values separately. Average CPU
+  time and allocations over all retained loads. Sum pressure events and
+  process-wide monitor contentions over those windows.
 - [GrowthStress](GrowthStress.cs) fills an empty weighted cache and checks
-  one existing mapping per 32 inserts. [HerdBurst](HerdBurst.cs) measures
+  one existing mapping per 32 inserts. The workload name gives workers
+  and entries, in that order. Run ten .NET or fourteen Java rounds and
+  keep six.
+- [HerdBurst](HerdBurst.cs) measures
   joining pending keys with loader completion outside the timed interval.
   Compare `free` waits across runtimes. For .NET also run one cancellation
   source per worker (`token`), one for all workers (`shared`) and one per
@@ -100,10 +118,23 @@ except for `LiveBytes`. Run secondary controls on .NET 8 Server GC and
   starting the timer. Include registration in elapsed time and allocation.
   Time delivery, including unregistration, separately. Keep the last six
   of ten .NET or fourteen JVM rounds in each of three processes.
-  [ResetFill](ResetFill.cs) times `Clear` per entry. Keep six rounds.
-  [FanBurst](FanBurst.cs) measures groups of concurrent keys with multiple
-  callers each, keeping eight rounds. These report medians of window
-  percentiles. [RequestFanout](RequestFanout.cs) starts an unrelated
+  For total elapsed time, multiply the cost per join by the number of
+  joins, convert to ms and add delivery time **in the same window**.
+  Take the median per process, then the median across processes.
+  The workload name gives workers, pending keys, cancellation pattern
+  and expiry. Java covers `free` only.
+- [ResetFill](ResetFill.cs) times `Clear` per entry and counts bytes per
+  call. Run ten .NET or twelve Java rounds and keep six.
+- [FanBurst](FanBurst.cs) measures groups of concurrent keys with multiple
+  callers each. Run fourteen rounds of 65,536 keys and keep eight. The
+  workload name gives workers, keys per batch and callers per key.
+  The suffix `p` queues backend continuations. Each worker uses one
+  cancellation source by default. With `d` it uses one per caller
+  position across keys. The elapsed time per key includes registration.
+  The percentile clock starts just before the backend completes and
+  stops after the worker has observed every result for that key.
+  For growth, joins and fan-out, report medians of window percentiles.
+- [RequestFanout](RequestFanout.cs) starts an unrelated
   writer at the first continuation post and separates its wake-up, write
   and the overall delivery. Keep the last 30 of 40 trials per process.
 - [ResidentExpiry](../weighted-0.9/ResidentExpiry.cs) sweeps 65,536 live
@@ -130,6 +161,41 @@ except for `LiveBytes`. Run secondary controls on .NET 8 Server GC and
   `-XX:+UseG1GC -XX:G1HeapRegionSize=4m -Xms384m -Xmx2g` to stabilise
   heap deltas. Live heap, allocated bytes and OS resident memory measure
   different things. Small deltas can include unrelated runtime activity.
+
+## End-to-end fan-out
+
+For the [extended comparison](release.md#fan-out-latency), set
+`before` to the core built from `1cd4eb0`, the parent of the last
+journal change. Apply the [timing patch](FanBurst-detail.patch) to
+the scratch copy **after** collecting the primary matrix.
+
+```bash
+patch -d "$o/FanBurst" -p0 < "$d/FanBurst-detail.patch"
+dotnet build "$o/FanBurst" -c Release
+for lib in "$previous" "$before" "$current"
+do
+  run_probe FanBurst "$lib" 65536 24 8 8 8 pool distinct order
+done
+```
+
+Repeat with the parameters in [each workload name](release/e2e-summary.csv).
+Use all six orders of the three binaries. Reverse case order on alternate
+passes. For .NET 8 replace `net10.0` with `net8.0` in `run_probe`.
+`shuffle` permutes the keys once per process using seed 1087.
+
+Standard error records an `S` row per round. After the round number, each
+of four intervals reports p50, p99, p99.9 and p99.99 in µs and the number
+over 1 ms. The last field counts journal pressure. For each key measure
+setup through the last task conversion, backend release through the last
+observed result, and the full interval from the first request through that
+result. The fourth interval spans the batch. The worker awaits keys in
+reverse order, so it observes the first key last. These clocks include
+time spent serving or observing other keys.
+
+Keep the last ten rounds per process. Take medians within and then across
+processes. Sum event counts over retained rounds. Percentiles describe
+typical windows. For the absolute frequency of long waits, divide the
+total over 1 ms by the number of keys or batches, as appropriate.
 
 ## Workload checks
 
