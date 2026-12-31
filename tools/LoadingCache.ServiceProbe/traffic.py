@@ -56,15 +56,28 @@ def summarise(result, profile, expiry, assembly):
         "Cache outside its bounds after cleanup",
     )
     for field in (
-        "loadFailures", "loadTimeouts", "loadRejections", "loadCancellations",
-        "maintenanceFaults", "maintenanceBacklog", "writeBufferBacklog", "inFlightLoads",
+        "loadFailures",
+        "loadTimeouts",
+        "loadRejections",
+        "loadCancellations",
+        "maintenanceFaults",
+        "maintenanceBacklog",
+        "writeBufferBacklog",
+        "inFlightLoads",
     ):
         require(before[field] == after[field] == 0, f"Unexpected {field}")
     counts = {
         key: after[key] - before[key]
         for key in (
-            "hits", "misses", "loadsStarted", "loadSuccesses", "coalescedWaiters",
-            "expiredRemovals", "sizeRemovals", "weightRemovals", "droppedReadEvents",
+            "hits",
+            "misses",
+            "loadsStarted",
+            "loadSuccesses",
+            "coalescedWaiters",
+            "expiredRemovals",
+            "sizeRemovals",
+            "weightRemovals",
+            "droppedReadEvents",
         )
     }
     require(
@@ -108,7 +121,8 @@ def summarise(result, profile, expiry, assembly):
     row.update(percentiles(server["backend"], server["frequency"], "origin"))
     require(server["frequency"] == result["stopwatchFrequency"], "Incompatible clock frequencies")
     after_dispatch = [
-        total - dispatch for total, dispatch in zip(p["LatencyTicks"], p["DispatchTicks"], strict=True)
+        total - dispatch
+        for total, dispatch in zip(p["LatencyTicks"], p["DispatchTicks"], strict=True)
     ]
     require(
         all(
@@ -121,23 +135,30 @@ def summarise(result, profile, expiry, assembly):
     row.update(percentiles(after_dispatch, server["frequency"], "afterDispatch"))
     # Compare the intervals of the same slow requests. Subtracting two
     # percentiles would combine unrelated samples.
-    slow = sorted(range(n), key=p["LatencyTicks"].__getitem__, reverse=True)[:math.ceil(n / 100)]
+    slow = sorted(range(n), key=p["LatencyTicks"].__getitem__, reverse=True)[: math.ceil(n / 100)]
     row["tailCount"] = len(slow)
     # The residual includes scheduling the waiter's continuation. It is
     # wall time in the handler, not CPU time spent by the cache.
     residual = [t - o for t, o in zip(timings, origin, strict=True)]
     transport = [t - h for t, h in zip(after_dispatch, timings, strict=True)]
     for name, samples in (
-        ("Dispatch", p["DispatchTicks"]), ("Http", transport),
-        ("Origin", origin), ("Residual", residual),
+        ("Dispatch", p["DispatchTicks"]),
+        ("Http", transport),
+        ("Origin", origin),
+        ("Residual", residual),
     ):
         row[f"tail{name}Dominated"] = sum(2 * samples[i] > p["LatencyTicks"][i] for i in slow)
         row[f"tail{name}Share"] = round(
             sum(samples[i] for i in slow) / sum(p["LatencyTicks"][i] for i in slow), 6
         )
     row.update(percentiles(transport, server["frequency"], "transport"))
-    row.update(percentiles([t for t, done in zip(residual, modes, strict=True) if not done],
-                           server["frequency"], "suspendedResidual"))
+    row.update(
+        percentiles(
+            [t for t, done in zip(residual, modes, strict=True) if not done],
+            server["frequency"],
+            "suspendedResidual",
+        )
+    )
     for ms in (10, 50):
         row[f"over{ms}ms"] = sum(1000 * t > ms * server["frequency"] for t in p["LatencyTicks"])
     for completed, name in ((True, "immediate"), (False, "suspended")):
@@ -185,7 +206,11 @@ def trial(command, env, folder, profile, expiry):
                 args.append("--paced")
             with (folder / "client.log").open("wb") as log:
                 subprocess.run(
-                    args, env=env, check=True, stdout=log, stderr=subprocess.STDOUT,
+                    args,
+                    env=env,
+                    check=True,
+                    stdout=log,
+                    stderr=subprocess.STDOUT,
                     timeout=profile["warmupSeconds"] + profile["seconds"] + 90,
                 )
     return json.loads(output.read_bytes())
@@ -199,9 +224,17 @@ def paired(rows, smoke):
     require(len({r["runtime"] for r in rows}) == 1, "Runtime changed between trials")
     for expiry in ("ttl", "variable"):
         for metric in (
-            "cpuUs", "bytes", "loadSuccesses", "httpP99Us", "httpP999Us",
-            "afterDispatchP99Us", "immediateP99Us", "suspendedResidualP99Us", "originP99Us",
+            "cpuUs",
+            "bytes",
+            "loadSuccesses",
+            "httpP99Us",
+            "httpP999Us",
+            "afterDispatchP99Us",
+            "immediateP99Us",
+            "suspendedResidualP99Us",
+            "originP99Us",
         ):
+
             def samples(arm):
                 return [by_arm[expiry, i, arm][metric] for i in range(1, rounds + 1)]
 
@@ -229,17 +262,28 @@ def main():
     parser.add_argument("--reference", required=True, type=Path)
     parser.add_argument("--candidate", required=True, type=Path)
     parser.add_argument("--output", required=True, type=Path)
-    parser.add_argument("--probe-build", type=Path, help="Release directory built against the older assembly version")
+    parser.add_argument(
+        "--probe-build",
+        type=Path,
+        help="Release directory built against the older assembly version",
+    )
     parser.add_argument("--smoke", action="store_true")
     parser.add_argument("--paced", action="store_true", help="Spin between client arrivals")
     args = parser.parse_args()
     folder = args.output.resolve()
     folder.mkdir(parents=True)
-    build = args.probe_build or ROOT / "tools/LoadingCache.ServiceProbe/bin/Release" / args.framework
+    build = (
+        args.probe_build or ROOT / "tools/LoadingCache.ServiceProbe/bin/Release" / args.framework
+    )
     require((build / PROBE).exists(), "Build the probe in Release first")
     profile = dict(
-        mixed=True, paced=args.paced, rate=2000, maxPending=256, timeoutMilliseconds=5000,
-        warmupSeconds=2 if args.smoke else 10, seconds=4 if args.smoke else 30,
+        mixed=True,
+        paced=args.paced,
+        rate=2000,
+        maxPending=256,
+        timeoutMilliseconds=5000,
+        warmupSeconds=2 if args.smoke else 10,
+        seconds=4 if args.smoke else 30,
     )
     env = dict(os.environ, DOTNET_gcServer="1", DOTNET_NOLOGO="1")
     dotnet = args.dotnet.resolve()
@@ -254,19 +298,27 @@ def main():
         if name not in ("LoadingCache.dll", "LoadingCache.pdb"):
             require(binaries["candidate"][name] == digest, f"Unmatched driver file {name}")
     sources = {path: sha(ROOT / path) for path in source_paths()}
-    write(folder / "manifest.json", {
-        "profile": profile, "platform": platform.platform(), "dotnet": str(dotnet),
-        "framework": args.framework, "binaries": binaries,
-        "sources": sources,
-    })
+    write(
+        folder / "manifest.json",
+        {
+            "profile": profile,
+            "platform": platform.platform(),
+            "dotnet": str(dotnet),
+            "framework": args.framework,
+            "binaries": binaries,
+            "sources": sources,
+        },
+    )
     rows = []
     with (folder / "trials.csv").open("w", newline="") as file:
         writer = None
         for index in range(1 if args.smoke else 4):
             for slot, expiry in enumerate(("ttl", "variable")):
-                order = ["reference", "candidate"] if args.smoke else [
-                    "reference", "candidate", "left", "right"
-                ]
+                order = (
+                    ["reference", "candidate"]
+                    if args.smoke
+                    else ["reference", "candidate", "left", "right"]
+                )
                 if (index + slot) % 2:
                     order.reverse()
                 if index >= 2:
@@ -277,17 +329,27 @@ def main():
                     case = folder / f"{index + 1}-{expiry}-{arm}"
                     print(case.name, flush=True)
                     command = [
-                        dotnet, target / PROBE, "--mixed", "--rate", str(profile["rate"]),
-                        "--warmup-seconds", str(profile["warmupSeconds"]),
-                        "--seconds", str(profile["seconds"]),
+                        dotnet,
+                        target / PROBE,
+                        "--mixed",
+                        "--rate",
+                        str(profile["rate"]),
+                        "--warmup-seconds",
+                        str(profile["warmupSeconds"]),
+                        "--seconds",
+                        str(profile["seconds"]),
                     ]
                     result = trial(command, env, case, profile, expiry)
                     version_prefix = ".NET " + args.framework.removeprefix("net") + "."
-                    require(result["server"]["runtime"].startswith(version_prefix), "Wrong framework")
+                    require(
+                        result["server"]["runtime"].startswith(version_prefix), "Wrong framework"
+                    )
                     require(file_manifest(target) == binaries[version], "Driver changed")
                     digest = binaries[version]["LoadingCache.dll"]
                     row = {
-                        "round": index + 1, "arm": arm, "dll": digest,
+                        "round": index + 1,
+                        "arm": arm,
+                        "dll": digest,
                         **summarise(result, profile, expiry, digest),
                         "raw": sha(case / "result.json"),
                     }
@@ -298,12 +360,15 @@ def main():
                     file.flush()
                     rows.append(row)
     require(sources == {path: sha(ROOT / path) for path in source_paths()}, "Sources changed")
-    write(folder / "summary.json", {
-        "status": "smoke-only" if args.smoke else "diagnostic-only",
-        "requests": sum(r["requests"] for r in rows),
-        "trialsSha256": sha(folder / "trials.csv"),
-        "comparisons": list(paired(rows, args.smoke)),
-    })
+    write(
+        folder / "summary.json",
+        {
+            "status": "smoke-only" if args.smoke else "diagnostic-only",
+            "requests": sum(r["requests"] for r in rows),
+            "trialsSha256": sha(folder / "trials.csv"),
+            "comparisons": list(paired(rows, args.smoke)),
+        },
+    )
 
 
 if __name__ == "__main__":

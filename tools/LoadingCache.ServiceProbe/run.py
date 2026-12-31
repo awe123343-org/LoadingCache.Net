@@ -94,7 +94,9 @@ def validate_client(result, profile):
             dispatch = phase["DispatchTicks"]
             require(
                 len(dispatch) == offered
-                and all(isinstance(d, int) and 0 <= d <= t for d, t in zip(dispatch, ticks, strict=True)),
+                and all(
+                    isinstance(d, int) and 0 <= d <= t for d, t in zip(dispatch, ticks, strict=True)
+                ),
                 f"Invalid {name} dispatch delay",
             )
         for outcome, count in (
@@ -188,7 +190,8 @@ def main():
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--smoke", action="store_true")
     parser.add_argument(
-        "--diagnostic-pacing", choices=("timer", "spin"),
+        "--diagnostic-pacing",
+        choices=("timer", "spin"),
         help="Measure client dispatch delay separately. These runs do not qualify the gate.",
     )
     args = parser.parse_args()
