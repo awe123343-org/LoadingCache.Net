@@ -437,13 +437,45 @@ public sealed class AsyncLoadOwnershipTests
         throw new InvalidOperationException();
 
     [Test]
-    [Arguments(false, false)]
-    [Arguments(false, true)]
-    [Arguments(true, false)]
-    [Arguments(true, true)]
+    public async Task RemovalDeliveryDoesNotHoldTheLoadPermitOrTaskView(CancellationToken token)
+    {
+        await using var delivery = new BlockingTestHook(Timeout);
+        await using var cache = CacheBuilder
+            .Create<int, int>(1)
+            .MaxConcurrentLoads(1)
+            .RemovalListener(_ => delivery.Invoke())
+            .RecordStatistics()
+            .BuildAsyncLoading(static (key, _) => Task.FromResult(key));
+        try
+        {
+            (await cache.GetAsync(1, token)).Should().Be(1);
+            (await cache.GetAsync(2, token)).Should().Be(2);
+            cache.CleanUp();
+            await delivery.Entered.WaitAsync(Timeout, token);
+            cache.ReservedLoadCount.Should().Be(0);
+            cache.TryGetTask(2, out var ready).Should().BeTrue();
+            ready!.IsCompletedSuccessfully.Should().BeTrue();
+            (await cache.GetAsync(3, token)).Should().Be(3);
+            cache.Statistics.LoadSuccesses.Should().Be(3);
+        }
+        finally
+        {
+            delivery.Release();
+        }
+        delivery.TimedOut.Should().BeFalse();
+    }
+
+    [Test]
+    [Arguments(false, false, false)]
+    [Arguments(false, true, false)]
+    [Arguments(true, false, false)]
+    [Arguments(true, true, false)]
+    [Arguments(false, true, true)]
+    [Arguments(true, false, true)]
     public async Task TaskViewsAndRefreshJoinBeforeTheLoaderReturnsATask(
         bool suspend,
         bool viewFirst,
+        bool notify,
         CancellationToken cancellationToken
     )
     {
@@ -453,20 +485,22 @@ public sealed class AsyncLoadOwnershipTests
         );
         int calls = 0;
         CancellationToken loaderToken = default;
-        await using var cache = CacheBuilder
+        var builder = CacheBuilder
             .Create<string, int>(8)
             .Comparer(StringComparer.OrdinalIgnoreCase)
             .MaxConcurrentLoads(1)
-            .RecordStatistics()
-            .BuildAsyncLoading(
-                (_, token) =>
-                {
-                    Interlocked.Increment(ref calls);
-                    loaderToken = token;
-                    prefix.Invoke();
-                    return suspend ? backend.Task : Task.FromResult(101);
-                }
-            );
+            .RecordStatistics();
+        if (notify)
+            builder.RemovalListener(static _ => { });
+        await using var cache = builder.BuildAsyncLoading(
+            (_, token) =>
+            {
+                Interlocked.Increment(ref calls);
+                loaderToken = token;
+                prefix.Invoke();
+                return suspend ? backend.Task : Task.FromResult(101);
+            }
+        );
         var installer = Task.Run(
             () => cache.GetAsync("key", CancellationToken.None),
             CancellationToken.None
