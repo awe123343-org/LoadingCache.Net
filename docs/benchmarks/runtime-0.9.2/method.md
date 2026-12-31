@@ -1,0 +1,140 @@
+# Reproducing the runtime comparison
+
+Use Release builds and an idle host. Run one process at a time, rotate the
+order of the engines, and reverse the workload order on alternate passes.
+Take the median of the retained rounds within each process, then the median
+of the process medians. The reports keep the individual process medians.
+Fractions of requests served and bytes retained have separate denominators.
+
+## Standalone drivers
+
+Set `previous` and `current` to absolute paths to the 0.9.1 and candidate
+`LoadingCache.dll`. Compile once against the older public surface in a
+fresh directory under `artifacts`. Use the same binaries for both arms.
+From the repository root, with JDK 25 on the path, run the following in Bash.
+
+```bash
+d=docs/benchmarks/runtime-0.9.2
+w=docs/benchmarks/weighted-0.9
+r=docs/benchmarks/reuse-0.9.1
+mkdir -p artifacts
+o=$(mktemp -d "$PWD/artifacts/runtime-probes.XXXXXXXX")
+cp "$previous" "$o/LoadingCache.dll"
+for source in "$d"/*.cs "$w"/{ResidentExpiry,WriterControl}.cs "$r/PublicShift.cs"
+do
+  probe=$(basename "$source" .cs)
+  mkdir -p "$o/$probe"
+  cp "$source" "$o/$probe/Program.cs"
+  printf '%s\n' '<Project Sdk="Microsoft.NET.Sdk">
+    <PropertyGroup>
+      <OutputType>Exe</OutputType><TargetFrameworks>net8.0;net10.0</TargetFrameworks>
+      <TargetFramework /><IsPackable>false</IsPackable>
+    </PropertyGroup>
+    <ItemGroup><Reference Include="LoadingCache"><HintPath>../LoadingCache.dll</HintPath></Reference></ItemGroup>
+  </Project>' > "$o/$probe/$probe.csproj"
+  dotnet build "$o/$probe" -c Release
+done
+./gradlew :jvm-benchmarks:installDist
+jar=benchmarks/jvm/build/install/jvm-benchmarks/lib/caffeine-3.3.1.jar
+javac -cp "$jar" -d "$o" "$d"/*.java "$w/ResidentExpiry.java" "$r/PublicShift.java"
+export DOTNET_gcServer=1
+run_probe() {
+  local program=$1 assembly=$2
+  local dir="$o/$1/bin/Release/net10.0"
+  shift 2
+  cp "$assembly" "$dir/LoadingCache.dll"
+  dotnet "$dir/$program.dll" "$@"
+}
+
+run_probe LoadPhases "$previous" instant 12 262144 8192 weighted ttl
+run_probe LoadPhases "$current" instant 12 262144 8192 weighted ttl
+java -cp "$o:$jar" LoadPhases instant 20 262144 8192 weighted ttl
+run_probe WriterControl "$previous" 10 weight-ttl "$o/old"
+run_probe WriterControl "$current" 10 weight-ttl "$o/new"
+java -cp "$o:$jar" WriterControl 10 weight-ttl "$o/jvm" default
+```
+
+Default Caffeine uses its own executor configuration. `direct` runs tasks
+on the submitting thread and is a separate control. Use the JVM defaults
+except for `LiveBytes`. Run secondary controls on .NET 8 Server GC and
+.NET 10 Workstation GC (`DOTNET_gcServer=0`) in separate processes.
+
+## Accounting
+
+- [Scaling and feature cases](../weighted-0.9/method.md#scaling-and-feature-cases)
+  use the repository tools. Set capacity to 65,536 for streams, 1,048,576
+  additions, 8 warmups on .NET or 20 on Java, then 9 samples. Include
+  cleanup and eviction callbacks. A mixed operation is one addition or one
+  lookup, with seven lookups per addition. For scenarios use capacity
+  1,024, seed 419, fan-in 4, statistics on, 20 warmups and 15 samples.
+  The unit is a **cycle**. Run 1,000,000 cycles for size and weight churn,
+  weight replacement, mixed, TTL, TTI, eviction listener and lookup cases,
+  20,000 for expiry cleanup, 4,096 for runtime maximum and 100,000 otherwise.
+- [LoadPhases](LoadPhases.cs) takes mode, rounds, key count, capacity and
+  optional flags. Keep the last seven rounds. `ready` returns a prebuilt
+  task, `instant` creates one inside the loader, `pending` resolves a gate
+  after registration and `fan` registers eight callers before resolution.
+  Count time and allocation **per key**, including all joins and final
+  delivery. Hit cases count lookups. `instantC`, `request` and `fanC` use
+  a cancellable token without cancelling it. [Java](LoadPhases.java)
+  copies pending futures for `request` and `fanC`. It has no matching token.
+  Use 10 .NET or 15 Java rounds of 131,072 for the listener, ambient,
+  pool and larger capacity controls. Cap pool trials at 32,768 keys.
+- [WriterControl](../weighted-0.9/WriterControl.cs) measures individual
+  fresh loads during continuous replacement. Keep rounds 6 through 13
+  of each 14-round process. Pool the slowest 8,192 ticks per round, in
+  native byte order, using the tick frequency on stderr. Compute each
+  percentile against **all** 524,288 loads per retained round. Require the
+  selected rank to be at least the largest per-round tail cutoff and all
+  cutoffs below 1 ms. Reconcile the pooled counts above 1 ms with the
+  complete counts. Average CPU time and allocations over all retained loads.
+- [GrowthStress](GrowthStress.cs) fills an empty weighted cache and checks
+  one existing mapping per 32 inserts. [HerdBurst](HerdBurst.cs) measures
+  joining pending keys with loader completion outside the timed interval.
+  [ResetFill](ResetFill.cs) times `Clear` per entry. Keep six rounds.
+  [FanBurst](FanBurst.cs) measures groups of concurrent keys with multiple
+  callers each, keeping eight rounds. These report medians of window
+  percentiles. [RequestFanout](RequestFanout.cs) starts an unrelated
+  writer at the first continuation post and separates its wake-up, write
+  and the overall delivery. Keep the last 30 of 40 trials per process.
+- [ResidentExpiry](../weighted-0.9/ResidentExpiry.cs) sweeps 65,536 live
+  entries in 17 .NET or 29 JVM rounds. Keep 11. [Renewals](Renewals.cs)
+  uses `65536 1048576 12 plain,ttl,tti,combined write,both,read` on
+  .NET and 18 rounds on Java. Keep eight.
+- [LiveBytes](LiveBytes.cs) measures heap deltas after full collections,
+  with keys, payloads and gates created before the baseline. Pass
+  `65536 5 plain weight-ttl var completed pending wait wait8` for example.
+  `wait8` adds seven callers sharing one token to a non-cancellable first
+  request. Run `262144 6 reduce plain ttl weight-ttl var sparse-ttl` for
+  a 32-fold reduction in the limit. Sparse mode invalidates down to the
+  target first. Discard two rounds. For Java use
+  `-XX:+UseG1GC -XX:G1HeapRegionSize=4m -Xms384m -Xmx2g` to stabilise
+  heap deltas. Live heap, allocated bytes and OS resident memory measure
+  different things. Small deltas can include unrelated runtime activity.
+
+## Workload checks
+
+Use [WeightedReplay](../weighted-0.9/WeightedReplay.cs) with the
+[large inputs](../weighted-0.9/method.md#isolated-probes), 17 rounds
+on .NET and 29 on Java, keeping nine. For resident hits use the
+[0.9.1 setup](../reuse-0.9.1/README.md) with four warmups and five
+160 ms samples.
+
+For admission, run [PublicShift](../reuse-0.9.1/PublicShift.cs) in `cost`
+mode. Use sizes 1,024, 8,192 and 32,768 and seeds `913 2381 15077 23993
+30851 48121 70373`. Export the same inputs for Java. For example
+
+```bash
+seeds=(913 2381 15077 23993 30851 48121 70373)
+run_probe PublicShift "$current" cost 8192 "${seeds[@]}"
+run_probe PublicShift "$current" cost export "$o/inputs" 8192 "${seeds[@]}"
+java -cp "$o:$jar" PublicShift "$o/inputs" default
+```
+
+Report the mean request hit percentage and the mean fraction of requested
+weight served from cache over seeds, with paired differences in percentage
+points. Check loaded minus evicted weight against the final cache contents.
+Sample outstanding weight every 1,024 requests after the cold block. This
+includes pending eviction accounting, so report it separately from settled
+weight. The [resident HTTP budget](../../v1-service-profile.md) and
+[origin-backed traffic](traffic.md) have independent controls.
