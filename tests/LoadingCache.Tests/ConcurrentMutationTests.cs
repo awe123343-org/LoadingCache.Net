@@ -7,6 +7,48 @@ public sealed class ConcurrentMutationTests
     private static readonly TimeSpan Watchdog = TimeSpan.FromSeconds(10);
 
     [Test]
+    public async Task ABufferedStripeLeavesTheServerPoolBehind()
+    {
+        const int capacity = 4096;
+        int generation = -1;
+        int journalled = 0;
+        var gates = new Gates();
+        using var cache = new CacheEngine<int, int>(
+            new CacheEngineOptions<int, int>
+            {
+                MaximumSize = capacity,
+                TestHooks = new()
+                {
+                    WritePacingClock = gates.Clock,
+                    BeforePolicyMaintenance = () =>
+                        Interlocked.Exchange(ref gates.Maintenance, null)?.Invoke(),
+                    BeforeEntryPublicationCommit = item =>
+                        generation = ((PolicyEntry)item).Generation,
+                    AfterPolicyChangeRecorded = () => journalled++,
+                },
+            }
+        );
+        for (int i = 0; i < capacity * 5; i++)
+            cache.Put(i, i);
+        generation.Should().BePositive();
+        journalled.Should().Be(0);
+
+        await WhilePolicyBusy(cache, gates, () =>
+        {
+            // Same stripe. The first write switches it to the journal.
+            cache.Put(capacity * 5, 1);
+            cache.Put(capacity * 6, 2);
+        });
+        journalled.Should().Be(2);
+        if (System.Runtime.GCSettings.IsServerGC)
+            generation.Should().Be(0);
+        else
+            generation.Should().BePositive();
+        cache.CleanUp();
+        cache.AssertInvariants();
+    }
+
+    [Test]
     [Arguments(64)]
     [Arguments(65_536)]
     public async Task ConcurrentFirstUsePreservesCountsAndJournalCapacity(int maximum)

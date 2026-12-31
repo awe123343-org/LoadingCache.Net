@@ -351,9 +351,9 @@ internal sealed partial class CacheEngine<TKey, TValue> : IDisposable
                 && options.RemovalListener is null
                 && ReferenceEquals(_timeProvider, TimeProvider.System)
             );
-        // Workstation collects the surviving window frequently during churn.
-        // Server GC amortizes allocation across heaps and measured faster with
-        // fresh identities. Keep the process's own collector and settings.
+        // Server GC can afford fresh entries under concurrent pressure.
+        // Use a small pool only on stripes still applying writes inline
+        // after a whole eviction interval without a window hit.
         bool fixedExpiry = _useFixedResidentReads && !_hasAutomaticRefresh;
         if (
             independent
@@ -364,7 +364,11 @@ internal sealed partial class CacheEngine<TKey, TValue> : IDisposable
         {
             // The journal floor covers concurrent publishers even on a tiny
             // cache. Spare storage needs no floor. Budget at most N/8 in all.
-            int budget = System.Runtime.GCSettings.IsServerGC ? 0 : maximum / (8 * stripes);
+            int budget = maximum / (8 * stripes);
+            _reuseColdEntriesOnly =
+                _testHooks?.SpareCapacity is null && System.Runtime.GCSettings.IsServerGC;
+            if (_reuseColdEntriesOnly)
+                budget = Math.Min(8, budget);
             _spareCapacity = Math.Min(_stripeCapacity, _testHooks?.SpareCapacity ?? budget);
         }
         _entries = new EntryStore(_weakKeys, Comparer, stripes, _spareCapacity != 0);

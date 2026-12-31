@@ -336,7 +336,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
         // kept retirement from parking it. The key is still ours and
         // the eviction payload has already been copied.
         if (entry.Retired && _spareCapacity != 0 && entry.IsEvicted)
-            entry.ReturnToStripe(ForHash(entry.Hash), _spareCapacity);
+            RecycleEntryLocked(entry, ForHash(entry.Hash));
     }
 
     private void InstallMappingLocked(Entry? existing, Entry replacement)
@@ -731,7 +731,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
                 if (_observesRemovals)
                     QueueRemovalNotificationLocked(entry, cause, eviction: true, out _);
                 if (_spareCapacity != 0)
-                    entry.ReturnToStripe(stripe, _spareCapacity);
+                    RecycleEntryLocked(entry, stripe);
             }
         }
         if (retired != 0)

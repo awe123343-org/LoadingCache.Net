@@ -189,6 +189,16 @@ Untimed, strong, unowned entries support an atomic read for references, CLR prim
 
 [ADR 0021](adr/0021-admission-and-entry-lifetime.md) permits storage reuse after a striped eviction for selected size- and weight-bounded mappings. An atomic untimed reader samples the generation before comparing keys, copies the value and validates the generation. A reader of a reusable fixed-expiry entry retains its identity before even checking the deadline. A reader retaining the mapping itself fixes its identity permanently or retries. Only one of retention and reservation for reuse can win. A delayed recent hit must match the same generation in the observation CAS. A ring offer retains the identity first. The stripe clears payloads before storing a spare. A negative generation stays invisible until the next directory insertion publishes a new positive generation. A detached bucket can therefore never expose a partially initialized mapping.
 
+On Server GC an eligible stripe can reuse entries only while it still
+commits policy changes inline. Wait for one complete eviction interval
+with no observed window hits. This hint controls allocation alone. An
+older observation cannot bypass the generation or ownership checks.
+Keep up to eight spares per stripe within the existing aggregate budget
+of one eighth of the configured capacity. The first buffered change
+drops the stripe's spares and permanently disables recycling on that
+stripe. Workstation GC keeps its original budget and can also reuse
+entries after journal replay.
+
 Fixed expiry on strong unowned entries supports lock-free hits for write deadlines and, on 64-bit processes, access deadlines. A reader must validate one publication after acquiring both its value and its deadlines.
 
 - Refresh-capable caches use `TimedEntry.PublishedWrite`. Initial atomic values use a null marker. Larger structs start with an immutable snapshot. Renewal, refresh and rollback first install an `Updating` snapshot with a full fence. Each completed update publishes a fresh snapshot, even on rollback. Readers compare the reference again and check retirement.

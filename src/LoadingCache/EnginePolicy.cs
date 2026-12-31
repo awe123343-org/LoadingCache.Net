@@ -40,6 +40,11 @@ internal sealed partial class CacheEngine<TKey, TValue>
                 return;
             }
             stripe.Changes = new Entry?[_stripeCapacity];
+            if (_reuseColdEntriesOnly)
+            {
+                stripe.Spare = null;
+                stripe.SpareCount = 0;
+            }
         }
         stripe.Record(token);
         _testHooks?.AfterPolicyChangeRecorded?.Invoke();

@@ -94,12 +94,22 @@ internal sealed partial class CacheEngine<TKey, TValue>
     // caller can still hand off its identity before a waiter joins.
     private readonly int _spareCapacity;
 
+    private readonly bool _reuseColdEntriesOnly;
+
+    private void RecycleEntryLocked(Entry entry, KeyStripe stripe)
+    {
+        if (!_reuseColdEntriesOnly || !stripe.Buffered)
+            entry.ReturnToStripe(stripe, _spareCapacity);
+    }
+
     private Entry RentEntry(TKey key, uint hash)
     {
         if (_spareCapacity == 0)
             return CreateEntry(key);
 
         KeyStripe stripe = ForHash(hash);
+        if (_reuseColdEntriesOnly && (stripe.Buffered || !_policy.ColdWindow))
+            return CreateEntry(key);
         if (stripe.Spare is not { } entry)
         {
             var fresh = CreateEntry(key);

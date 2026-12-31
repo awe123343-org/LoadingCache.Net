@@ -137,6 +137,11 @@ internal sealed class WindowTinyLfuPolicy<T>
 
     internal bool SampleRepeats { get; private set; }
 
+    // Allocation hint only. A complete eviction interval with no window
+    // hits suggests that fresh mappings may turn over without being read.
+    private volatile bool _coldWindow;
+    internal bool ColdWindow => _coldWindow;
+
     internal int Frequency(uint hash) => _sketch.Frequency(hash);
 
     internal IReadOnlyList<PolicyNode<T>> Snapshot(bool hottest, int limit)
@@ -989,6 +994,7 @@ internal sealed class WindowTinyLfuPolicy<T>
         int protectedCount = _protected.PositiveCount;
         int positive = _window.PositiveCount + _probation.PositiveCount + protectedCount;
         int interval = Math.Clamp(positive / 4, 64, 16_384);
+        _coldWindow = _evictionsUntilProbe == 0 && !_windowReused;
         bool reuse = _evictionsUntilProbe == 0 && _adaptive && positive > 512 && _windowReused;
         // One large admission can displace an entire window of small
         // entries. Keep their frequency evidence through the next interval.
@@ -1005,6 +1011,7 @@ internal sealed class WindowTinyLfuPolicy<T>
     private void ResetPressure()
     {
         _evictionsUntilProbe = 0;
+        _coldWindow = false;
         _largestAdmission = 0;
         SampleRepeats = false;
         _replaceProtected = false;

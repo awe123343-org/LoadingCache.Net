@@ -368,6 +368,7 @@ internal sealed class WindowTinyLfuEnginePolicy : IDisposable
     }
 
     internal long WindowMaximum => _policy.WindowMaximum;
+    internal bool ColdWindow => _policy.ColdWindow;
 
     internal void BeginPublication(PolicyEntry token)
     {

@@ -12,6 +12,51 @@ public sealed class EntryDirectoryTests
     [Test]
     [Arguments(false)]
     [Arguments(true)]
+    public void AColdStreamReusesOnlyRetiredMappingsAndClearResetsItsEvidence(bool timed)
+    {
+        const int capacity = 4096;
+        bool reused = false;
+        int generation = 0;
+        using var engine = new CacheEngine<int, int>(
+            new CacheEngineOptions<int, int>
+            {
+                MaximumSize = capacity,
+                ExpireAfterWrite = timed ? TimeSpan.FromHours(1) : null,
+                TestHooks = new()
+                {
+                    BeforeEntryPublicationCommit = item =>
+                    {
+                        generation = ((PolicyEntry)item).Generation;
+                        reused |= generation > 1;
+                    },
+                },
+            }
+        );
+        engine.Put(0, 0);
+        int first = System.Runtime.GCSettings.IsServerGC ? 0 : 1;
+        generation.Should().Be(first);
+
+        for (int i = 1; i < capacity * 5; i++)
+            engine.Put(i, i);
+        reused.Should().BeTrue();
+        engine.CleanUp();
+        engine.EstimatedCount.Should().Be(capacity);
+        engine.AssertInvariants();
+        for (int i = 0; i < capacity * 5; i++)
+            if (engine.TryGet(i, out var value))
+                value.Should().Be(i);
+
+        engine.Clear();
+        engine.Put(0, -1);
+        generation.Should().Be(first);
+        engine.TryGet(0, out var fresh).Should().BeTrue();
+        fresh.Should().Be(-1);
+        engine.AssertInvariants();
+    }
+
+    [Test]
+    [Arguments(false)]
+    [Arguments(true)]
     public async Task ADetachedPlaceholderCannotAttractNewWaiters(
         bool clear,
         CancellationToken cancellationToken

@@ -42,9 +42,10 @@ start with a generation. This applies to an uncontested new put or a
 private synchronous load. A generation never wraps. A timer, weak
 reference, ownership callback, coordinated FIFO,
 bulk group or initially shared flight never enters this protocol.
-The application selects its own GC. On Server GC the same engine uses
-permanent identities because the extra coordination cost more than the
-measured collections.
+The application selects its own GC. In 0.9.1 Server GC used permanent
+identities because recycling under contention cost more than it saved in
+collections. In 0.9.2 a [cold stream](../concurrency.md#atomic-resident-and-fixed-write-reads)
+can reuse storage until the stripe switches to a journal.
 
 ### Repeated reads of established keys
 
