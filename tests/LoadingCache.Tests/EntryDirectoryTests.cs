@@ -272,6 +272,88 @@ public sealed class EntryDirectoryTests
     }
 
     [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task ShrinkingTheMaximumPreservesReadersReservationsAndDeadlines(
+        bool timed,
+        CancellationToken cancellationToken
+    )
+    {
+        var clock = new FakeTimeProvider();
+        var comparer = new SplitComparer();
+        int transfers = 0;
+        using var engine = new CacheEngine<int, int>(
+            new CacheEngineOptions<int, int>
+            {
+                MaximumSize = 32768,
+                Comparer = comparer,
+                TimeProvider = clock,
+                ExpireAfterAccess = timed ? TimeSpan.FromSeconds(70) : null,
+                ExpireAfterWrite = timed ? TimeSpan.FromSeconds(100) : null,
+                TestHooks = new LoadingCacheTestHooks { BeforeDirectorySwap = () => transfers++ },
+            }
+        );
+        for (int i = 1; i <= 16384; i++)
+            engine.Put(i, i);
+        engine.Put(-1, 10);
+        engine.CleanUp();
+        for (int i = 81; i <= 16384; i++)
+            engine.Invalidate(i);
+        clock.Advance(TimeSpan.FromSeconds(40));
+        engine.Put(-2, 20);
+        engine.CleanUp();
+
+        // Keep the head of a collision chain in flight while a reader is
+        // searching the old chain for a value further down.
+        var source = new TaskCompletionSource<int>(
+            TaskCreationOptions.RunContinuationsAsynchronously
+        );
+        Task<int> pending = engine.GetAsync(-3, (_, _) => source.Task, cancellationToken).AsTask();
+        await using var held = new BlockingTestHook(Watchdog);
+        comparer.BeforeComparison = held.Invoke;
+        Task<int> reader = Task.Run(
+            () => engine.TryGet(-1, out int value) ? value : -1,
+            CancellationToken.None
+        );
+        try
+        {
+            await held.Entered.WaitAsync(Watchdog, cancellationToken);
+            int before = transfers;
+            engine.Policy.Eviction!.SetMaximum(128);
+            transfers.Should().BeGreaterThan(before);
+            engine.ReservedLoadCount.Should().Be(1);
+        }
+        finally
+        {
+            held.Release();
+            source.TrySetResult(30);
+        }
+        (await reader.WaitAsync(Watchdog, cancellationToken)).Should().Be(10);
+        (await pending.WaitAsync(Watchdog, cancellationToken)).Should().Be(30);
+        held.TimedOut.Should().BeFalse();
+        engine.CleanUp();
+        engine.EstimatedCount.Should().Be(83);
+        engine.AssertInvariants();
+
+        // The read at 40 renewed idle time, but cannot extend the write deadline.
+        clock.Advance(TimeSpan.FromSeconds(30));
+        engine.CleanUp();
+        engine.EstimatedCount.Should().Be(timed ? 3 : 83);
+        clock.Advance(TimeSpan.FromSeconds(30));
+        engine.CleanUp();
+        engine.EstimatedCount.Should().Be(timed ? 2 : 83);
+        engine.TryGet(-1, out _).Should().Be(!timed);
+        engine.TryGet(-3, out int loaded).Should().BeTrue();
+        loaded.Should().Be(30);
+
+        engine.Policy.Eviction!.SetMaximum(4096);
+        for (int i = 1000; i < 3000; i++)
+            engine.Put(i, i);
+        engine.CleanUp();
+        engine.AssertInvariants();
+    }
+
+    [Test]
     public async Task ReaderCanFollowASplitBinWhileTheGrowerIsPaused(
         CancellationToken cancellationToken
     )
@@ -832,5 +914,18 @@ public sealed class EntryDirectoryTests
         }
 
         public int GetHashCode(int obj) => hash;
+    }
+
+    private sealed class SplitComparer : IEqualityComparer<int>
+    {
+        internal Action? BeforeComparison;
+
+        public bool Equals(int x, int y)
+        {
+            Interlocked.Exchange(ref BeforeComparison, null)?.Invoke();
+            return x == y;
+        }
+
+        public int GetHashCode(int key) => key < 0 ? 0 : key;
     }
 }

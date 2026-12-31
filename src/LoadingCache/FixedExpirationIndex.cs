@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Numerics;
 using System.Runtime.CompilerServices;
 
 namespace LoadingCache;
@@ -228,26 +229,51 @@ internal sealed partial class CacheEngine<TKey, TValue>
             return oldest;
         }
 
+        // Only an explicit reduction in maximum triggers compaction.
+        // Account for a refill even if the index currently has fewer items.
+        internal void Trim(int estimate)
+        {
+            int count = Math.Max(estimate, Count);
+            if (_items.Length < 8192 || count > _items.Length / 4)
+                return;
+            int capacity = (int)BitOperations.RoundUpToPowerOf2((uint)Math.Max(Width, count));
+            Resize(capacity);
+        }
+
         private void Grow()
         {
             int capacity = _items.Length == 0 ? Width : checked(2 * _items.Length);
-            var writes = GrowTree(_writes, capacity);
-            var accesses = GrowTree(_accesses, capacity);
+            Resize(capacity);
+        }
+
+        private void Resize(int capacity)
+        {
+            var writes = ResizeTree(_writes, capacity);
+            var accesses = ResizeTree(_accesses, capacity);
             Array.Resize(ref _items, capacity);
             _writes = writes;
             _accesses = accesses;
         }
 
-        private static long?[]? GrowTree(long?[]? old, int capacity)
+        private static long?[]? ResizeTree(long?[]? old, int capacity)
         {
             if (old is null)
                 return null;
-            // The existing tree becomes the left subtree of a new root.
+            // Occupied blocks form a prefix. On a shrink the new tree is
+            // the old left subtree. Growth places it beneath a new root.
             var tree = new long?[2 * (capacity / Width)];
-            for (int level = 1; level < old.Length; level *= 2)
-                Array.Copy(old, level, tree, 2 * level, level);
-            if (old.Length != 0)
-                tree[1] = old[1];
+            if (old.Length == 0)
+                return tree;
+            int limit = Math.Min(old.Length, tree.Length);
+            for (int level = 1; level < limit; level *= 2)
+                Array.Copy(
+                    old,
+                    (old.Length / limit) * level,
+                    tree,
+                    (tree.Length / limit) * level,
+                    level
+                );
+            tree[1] = old[1];
             return tree;
         }
 

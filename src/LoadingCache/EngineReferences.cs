@@ -67,9 +67,9 @@ internal sealed partial class CacheEngine<TKey, TValue>
             // a sustained fill, while keeping sparse directories proportional
             // to actual occupancy. A poor estimate never limits admission.
             if (count >= 1024 && count < expectedCount && expectedCount <= 3L * count)
-                Grow(expectedCount, beforeSwap, nearCapacity: true);
+                Resize(expectedCount, beforeSwap, nearCapacity: true);
             else
-                Grow(count, beforeSwap);
+                Resize(count, beforeSwap);
         }
 
         // Spend only currently unused space. A skewed stripe can ask
@@ -349,10 +349,22 @@ internal sealed partial class CacheEngine<TKey, TValue>
         {
             if (count <= _buckets.Length - (_buckets.Length >> 2) - Count)
                 return;
-            Grow((long)Count + count);
+            Resize((long)Count + count);
         }
 
-        private void Grow(long requested, Action? beforeSwap = null, bool nearCapacity = false)
+        // Leave substantial headroom before stopping writers to rehash.
+        internal bool CanTrim(int estimate) =>
+            _buckets.Length >= 16384 && estimate <= _buckets.Length / 8;
+
+        internal void Trim(int estimate, Action? beforeSwap)
+        {
+            // Weight mixes can change and pending loads also need slots.
+            int count = Math.Max(Count, estimate);
+            if (CanTrim(count))
+                Resize(Math.Max(1, count), beforeSwap, nearCapacity: true);
+        }
+
+        private void Resize(long requested, Action? beforeSwap = null, bool nearCapacity = false)
         {
             // Keep a prime number of buckets per writer. The largest
             // usable count is capacity - floor(capacity / 4).
@@ -360,7 +372,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
             long minimum = (requested - 1) * 4 / (3 * stripes) + 1;
             long perStripe = HashTableSizes.AtLeast(minimum, nearCapacity);
             int size = (int)Math.Min(Array.MaxLength & -stripes, perStripe * stripes);
-            if (size <= _buckets.Length)
+            if (size == _buckets.Length)
             {
                 foreach (var writer in _writers)
                     writer.Budget = int.MaxValue;

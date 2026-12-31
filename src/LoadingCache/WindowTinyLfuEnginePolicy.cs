@@ -127,7 +127,7 @@ internal sealed class WindowTinyLfuEnginePolicy : IDisposable
 
     public long Maximum { get; private set; }
 
-    // Called only while checking directory capacity under the policy gate.
+    // Estimate index capacity under the policy gate.
     // A weight bound may fill long before the resident count limit.
     internal int EstimateFullCount()
     {
