@@ -525,9 +525,10 @@ internal sealed partial class CacheEngine<TKey, TValue>
         // A bulk owner can still be visible during its ready handoff.
         // Its result belongs to the leader, not an arbitrary sibling.
         private Task<TValue>? TaskViewLocked() =>
-            _load is AsyncFlight { IsRefresh: false } view and not BulkAsyncFlight
+            _load is EvictionScope delivery ? delivery.GetTaskLocked(this)
+            : _load is AsyncFlight { IsRefresh: false } view and not BulkAsyncFlight
                 ? view.SharedTask
-                : SharedTask;
+            : SharedTask;
 
         private static readonly object AsyncPrefix = new();
 
@@ -535,6 +536,20 @@ internal sealed partial class CacheEngine<TKey, TValue>
             _load = asynchronous ? AsyncPrefix : this;
 
         internal bool IsAsyncPrefix => ReferenceEquals(_load, AsyncPrefix);
+
+        internal bool HasPrivateDelivery => Volatile.Read(ref _load) is EvictionScope;
+
+        internal void CaptureDelivery(EvictionScope scope)
+        {
+            KeepIdentityLocked();
+            Volatile.Write(ref _load, scope);
+        }
+
+        // Only clear our own marker. A replacement can change _load
+        // under the entry monitor without taking the key. The scope is
+        // recycled only after the publisher has detached it.
+        internal void EndPrivateDelivery(EvictionScope scope) =>
+            Interlocked.CompareExchange(ref _load, scope.Observer?.ExistingTask, scope);
 
         internal bool IsPrivateLoadRunning => ReferenceEquals(_load, this) || IsAsyncPrefix;
 
@@ -586,7 +601,8 @@ internal sealed partial class CacheEngine<TKey, TValue>
             // A bulk fill can publish without taking the entry monitor.
             // Preserve a task a reader just installed for this key. The
             // outgoing flight can belong to a whole group of other keys.
-            Interlocked.CompareExchange(ref _load, null, pending);
+            if (pending is not EvictionScope)
+                Interlocked.CompareExchange(ref _load, null, pending);
         }
 
         internal Flight? RefreshFlight

@@ -413,12 +413,32 @@ internal sealed partial class CacheEngine<TKey, TValue>
 
         internal EvictionScope? Parent { get; set; }
 
+        // A task view or refresh can arrive between the ready store
+        // and the last synchronous callback. Only that observer needs
+        // a promise. It transfers the pending reservation under the key.
+        internal AsyncFlight? Observer { get; private set; }
+
+        internal Task<TValue> GetTaskLocked(Entry entry)
+        {
+            System.Diagnostics.Debug.Assert(Monitor.IsEntered(Owner!.KeyOwner(entry.Hash)));
+            if (Observer is null)
+            {
+                Observer = new AsyncFlight(entry.StrongKey, entry.Epoch, null)
+                {
+                    TerminalClaimed = 1,
+                };
+                Owner!.RegisterPrivateObserverLocked(entry, Observer);
+            }
+            return Observer.SharedTask;
+        }
+
         // A callback can run other operations of this cache, which then use
         // scopes of their own. This one must not keep the cache alive.
         internal void Release()
         {
             Owner = null;
             Parent = null;
+            Observer = null;
             _spareEvictionScope = this;
         }
 
@@ -481,6 +501,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
         EvictionScope? scope
     ) : IDisposable
     {
+        internal EvictionScope? PendingDelivery => scope;
         internal bool HasPending => scope is not null && scope.HasPending;
 
         internal void Dispatch(bool force = false)

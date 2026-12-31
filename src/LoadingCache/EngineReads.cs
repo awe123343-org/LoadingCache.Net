@@ -344,6 +344,13 @@ internal sealed partial class CacheEngine<TKey, TValue>
                 }
                 entry = currentEntry;
             }
+            else if (materializeSharedTask && entry.HasPrivateDelivery)
+            {
+                // The task observer can transfer a private reservation. Take
+                // the key before the entry, as for a refresh installation.
+                coordination = KeyOwner(entry.Hash);
+                Monitor.Enter(coordination, ref coordinationTaken);
+            }
             lock (entry.Sync)
             {
                 // Sample the monotonic clock while holding the entry snapshot lock.

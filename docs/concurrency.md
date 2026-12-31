@@ -249,8 +249,9 @@ synchronous part of an async load private. A cache that also supports
 bulk loading can do this for a single key. A load timeout or an eviction
 waiting to be delivered before the loader starts requires a shared flight.
 An asynchronous removal notification only enters the bounded inbox.
-An async loader with a synchronous eviction listener needs a shared
-flight even if its backend returns a completed task.
+For async caches with synchronous eviction delivery, the coordinated
+path reserves a shared flight up front. Independent writers can defer
+that allocation until a task observer or refresh joins.
 The key owner protects these transitions.
 
 1. Install the exact placeholder, claim the start and charge the
@@ -264,8 +265,8 @@ The key owner protects these transitions.
    pending, initialise the value, release the ready flag, finish the
    policy write and release the pending flag. Entry-only replacements
    cannot pass the pending check before this commit. A striped installer
-   without waiters can finish once the journal and any confirmed alarm
-   cover the publication. If the alarm needs submission, keep the permit
+   without waiters or pending delivery can finish once the journal and any
+   confirmed alarm cover the publication. If the alarm needs submission, keep the permit
    and pin the live identity until the call returns outside the locks.
    Failure reclaims only the same entry, epoch and publication revision.
    Use the original hash to release the permit even if admission rejected
@@ -282,7 +283,7 @@ registering the backend observer. The observer holds a weak engine
 reference. It clears the flight and task before offering itself back to
 the stripe. An inline completion can use a single `ValueTask`. The async
 invocation boundary restores the caller's execution context even if a
-weigher, expiry callback or clock mutates it.
+weigher, expiry callback, clock or synchronous eviction listener mutates it.
 
 A reader that acquired a shared pending flight can join without taking
 the stripe after checking the start claim, backend ownership, retirement,
@@ -343,13 +344,18 @@ requests maintenance, arms the deferred-write timer or uses the
 reliable fallback outside both locks. A strong async task view can
 still join the flight and shutdown can find it during this handoff.
 
-After ready publication a cold async source can temporarily occupy the
-task slot. It no longer owns a pending mapping. A value reader sees the
-resident value immediately. The first task reader or refresh that
-needs the old task materializes the promise under entry ownership.
-After committing, the publisher replaces its own source with that task
-or clears the slot if nobody observed it. A replacement or refresh can
-take the slot first. A bulk owner cannot serve as a sibling's task.
+After ready publication a value reader sees the resident value immediately.
+A task view still waits for synchronous eviction callbacks. A shared
+publisher leaves its source in the task slot. A private publisher stores
+its eviction scope there before releasing the ready flag and holds the
+permit until delivery. Its first task reader or refresh takes the key and
+entry locks and transfers that reservation to a shared promise.
+
+After the callbacks return, the publisher replaces its own marker with
+the observed task or clears it if there was no observer. A replacement
+or refresh can take the slot first. The publisher detaches the marker
+before reusing the scope and delivers the promise outside both locks.
+A bulk owner cannot serve as a sibling's task.
 
 Timer-disposal errors are observed secondary faults, counted through `MaintenanceFaults` when enabled without changing selected outcomes or valid publication. Capture loader token before arming: a custom timer may fire synchronously. Detach active timers during shutdown and dispose outside the gate. No promise registry may disappear before a potentially blocking custom timer cleanup, and disposal never waits for arbitrary backend/token/listener work.
 

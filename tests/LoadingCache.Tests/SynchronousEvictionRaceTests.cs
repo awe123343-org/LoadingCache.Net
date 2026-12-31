@@ -213,6 +213,87 @@ public sealed class SynchronousEvictionRaceTests
     }
 
     [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task InlineEvictionDoesNotLeakContextChangesToTheCaller(bool suppressed)
+    {
+        var context = new AsyncLocal<int> { Value = 41 };
+        bool? publicationFlow = null;
+        await using var cache = CacheBuilder
+            .Create<int, int>(1)
+            .EvictionListener(_ =>
+            {
+                publicationFlow = ExecutionContext.IsFlowSuppressed();
+                context.Value = 200;
+            })
+            .BuildAsyncLoading(static (key, _) => Task.FromResult(key));
+        cache.Put(1, 1);
+        cache.CleanUp();
+
+        Task<int> pending;
+        using (suppressed ? ExecutionContext.SuppressFlow() : default(IDisposable))
+        {
+            pending = cache.GetAsync(2).AsTask();
+            context.Value.Should().Be(41);
+            ExecutionContext.IsFlowSuppressed().Should().Be(suppressed);
+        }
+        (await pending.WaitAsync(Timeout)).Should().Be(2);
+        publicationFlow.Should().BeTrue();
+    }
+
+    [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task ClearDuringInlineEvictionDoesNotReleaseThePublishingPermit(
+        bool observe,
+        CancellationToken token
+    )
+    {
+        await using var callback = new BlockingTestHook(Timeout);
+        await using var cache = CacheBuilder
+            .Create<int, int>(1)
+            .MaxConcurrentLoads(1)
+            .EvictionListener(notification =>
+            {
+                if (notification.Key == 1)
+                    callback.Invoke();
+            })
+            .BuildAsyncLoading(static (key, _) => Task.FromResult(key * 10));
+        cache.Put(1, 10);
+        cache.CleanUp();
+        var owner = Task.Run(() => cache.GetAsync(2).AsTask(), CancellationToken.None);
+        Task<int>? old = null;
+        try
+        {
+            await callback.Entered.WaitAsync(Timeout, token);
+            if (observe)
+            {
+                cache.TryGetTask(2, out old).Should().BeTrue();
+                old!.IsCompleted.Should().BeFalse();
+            }
+            cache.Clear();
+            cache.ReservedLoadCount.Should().Be(1);
+            await FluentActions
+                .Awaiting(() => cache.GetAsync(3, token).AsTask())
+                .Should()
+                .ThrowAsync<CacheLoadRejectedException>();
+            cache.Put(2, 200);
+            cache.TryGetTask(2, out var current).Should().BeTrue();
+            (await current!.WaitAsync(Timeout, token)).Should().Be(200);
+        }
+        finally
+        {
+            callback.Release();
+        }
+        (await owner.WaitAsync(Timeout, token)).Should().Be(20);
+        if (old is not null)
+            (await old.WaitAsync(Timeout, token)).Should().Be(20);
+        cache.ReservedLoadCount.Should().Be(0);
+        (await cache.GetAsync(2, token)).Should().Be(200);
+        callback.TimedOut.Should().BeFalse();
+    }
+
+    [Test]
     public async Task BulkPromisesWaitForRequestedAndPrefetchedEvictionCallbacks()
     {
         await using var callback = new BlockingTestHook(Timeout);

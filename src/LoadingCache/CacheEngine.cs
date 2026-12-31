@@ -311,12 +311,13 @@ internal sealed partial class CacheEngine<TKey, TValue> : IDisposable
             && _loadTimeoutTicks < 0
             && _testHooks?.AfterFlightInstalled is null;
         bool independent = privateLoad && !options.SupportsBulkLoading && canStripe;
-        // A removal notification only enters the inbox. Synchronous
-        // eviction delivery and alarm handoff can delay the task view.
+        // A striped load can lend its eviction scope to the ready entry
+        // until callbacks return. Timer handoff and coordinated eviction
+        // still need a shared flight from the start.
         _deferAsyncFlight =
             _deferSyncFlight
             && !options.EnableExpirationScheduler
-            && options.EvictionListener is null;
+            && (options.EvictionListener is null || independent);
         int stripes = independent ? KeyStripeCount(journalCapacity, processorStripes) : 1;
         _stripeCapacity = independent ? journalCapacity / stripes : 0;
         _singleLoadLimit = independent

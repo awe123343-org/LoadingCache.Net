@@ -34,6 +34,13 @@ internal sealed partial class CacheEngine<TKey, TValue>
         Flight shared = entry.IsAsyncPrefix
             ? new AsyncFlight(entry.StrongKey, entry.Epoch, null)
             : new SyncFlight(entry.StrongKey, entry.Epoch, null);
+        RegisterPrivateObserverLocked(entry, shared);
+        entry.Flight = shared;
+        return shared;
+    }
+
+    private void RegisterPrivateObserverLocked(Entry entry, Flight shared)
+    {
         shared.Executing = true;
         shared.Started = 1;
         shared.StartRequested = 1;
@@ -45,8 +52,6 @@ internal sealed partial class CacheEngine<TKey, TValue>
         // before a reader can attach a continuation to it.
         if (_disposed != 0)
             shared.SetDisposed();
-        entry.Flight = shared;
-        return shared;
     }
 
     private long StartPrivateTimer()
@@ -138,6 +143,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
             if (
                 _weigher is null
                 && _expiry is null
+                && _evictionListener is null
                 && ReferenceEquals(_timeProvider, TimeProvider.System)
             )
             {
@@ -229,6 +235,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
             completePolicyWrites: false
         );
         uint hash = entry.Hash;
+        EvictionScope? delivery = null;
         long rollbackRevision = 0;
         using (EnterPublication(hash, out force))
         {
@@ -256,17 +263,26 @@ internal sealed partial class CacheEngine<TKey, TValue>
                     entry.PublicationPending = true;
                     entry.SetPublication(value, false, weight, timestamp, duration);
                     revision = entry.PublicationRevision;
+                    if (evictionScope.PendingDelivery is { } scope && entry.IsAsyncPrefix)
+                    {
+                        delivery = scope;
+                        entry.CaptureDelivery(scope);
+                    }
                     PublishReadyLocked(entry, value, timestamp);
                 }
                 catch
                 {
+                    if (delivery is not null)
+                        entry.EndPrivateDelivery(delivery);
                     RecordPrivateResult(start, CacheCounterKind.LoadFailures);
                     ReleasePrivateLocked(hash);
                     RemoveCurrentEntryLocked(entry);
                     throw;
                 }
 
-                if (HasKeyStripes || !_policy.HasPendingWrites)
+                if (delivery is not null)
+                    RecordPrivateResult(start, CacheCounterKind.LoadSuccesses);
+                else if (HasKeyStripes || !_policy.HasPendingWrites)
                 {
                     // Confirm only after publishing the journal record
                     // and lowering any earlier alarm bound.
@@ -296,13 +312,15 @@ internal sealed partial class CacheEngine<TKey, TValue>
             return shared;
         }
 
-        // No further join is possible. Hold the permit through the timer
-        // or FIFO handoff. A rejected admission may already have returned
-        // the entry to its stripe, so use the original hash for release.
+        // Keep the permit through delivery. A listener can access
+        // the task view or replace the ready value before returning.
+        // A rejected mapping without a view may already be recycled.
         bool disposed;
         try
         {
-            if (_fixedAlarm is { } pending)
+            if (delivery is not null)
+                evictionScope.Dispatch();
+            else if (_fixedAlarm is { } pending)
             {
                 RequestFixedTimer(pending, committingFlight: true);
                 rollbackRevision = 0;
@@ -315,9 +333,15 @@ internal sealed partial class CacheEngine<TKey, TValue>
             bool close;
             using (EnterKey(hash, rollbackRevision == 0 ? 0 : 1))
             {
-                if (_fixedAlarm is null)
+                if (delivery is not null)
+                {
+                    entry.EndPrivateDelivery(delivery);
+                    shared = delivery.Observer;
+                }
+                else if (_fixedAlarm is null)
                     RecordPrivateResult(start, CacheCounterKind.LoadSuccesses);
-                ReleasePrivateLocked(hash);
+                if (shared is null)
+                    ReleasePrivateLocked(hash);
                 if (rollbackRevision != 0)
                 {
                     lock (entry.Sync)
@@ -328,6 +352,11 @@ internal sealed partial class CacheEngine<TKey, TValue>
             }
             if (close)
                 _shutdownCts.Dispose();
+        }
+        if (shared is not null)
+        {
+            CompletePromise(shared, value);
+            return shared;
         }
         ObjectDisposedException.ThrowIf(disposed, nameof(LoadingCache));
         return null;
