@@ -41,11 +41,11 @@ statistics, metrics and finite load limits. An internal test configuration
 with an irregular or very small write buffer keeps its requested bound
 through the coordinated path.
 
-- Spread the hash once per probe. The low four bits select a stable
-  stripe. The directory length is divisible by 16, so one stripe owns
-  each chain across growth. Growth uses prime bucket counts per stripe
-  where possible. The only values in a bucket are an entry, a collision
-  chain and the empty marker. Readers can finish using an older array.
+- The low bits of the spread hash select a stable stripe. Every
+  directory length is a multiple of the stripe count, so each chain
+  keeps its owner across growth. Use a prime number of buckets per
+  stripe where possible. [ADR 0022](0022-directory-and-read-replay.md)
+  describes how readers follow a moving chain during a resize.
 - A stripe owns key membership, installation, retirement, the registry
   and missing-transform observations. An existing value can still be
   replaced under its entry monitor alone. The registry outlives the map.
@@ -70,7 +70,11 @@ through the coordinated path.
 
 For an initial maximum `N`, let `B` be the largest power of two at most
 `N / 32`, clamped to 256 through 2,048. The lower bound also applies to
-very small caches. Each of 16 stripes can allocate `B / 16` references.
+very small caches. The original design used 16 stripes. With the
+wider directory in ADR 0022, the number of stripes `S` can double
+to 32 or 64 when the processor count permits and each stripe can
+still hold at least 32 changes. Each journal allocates `B / S`
+references on first use.
 Neither the journal bound nor hashing ownership changes with `SetMaximum`.
 The maximum applies across the entire cache. Under ongoing mutation a
 size view may include admissions still waiting for policy processing.
