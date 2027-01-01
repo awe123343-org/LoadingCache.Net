@@ -15,6 +15,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
     private const int MaxConcurrentWriteCapacity = 2048;
     private const int FullJournalThreshold = 32;
     private const int MaxAssistedBatches = 32;
+    private static readonly TimeSpan RefillBudget = TimeSpan.FromMicroseconds(250);
 
     // More independent key owners reduce contention during replay. Divide
     // the existing journal budget, keeping at least 32 changes per stripe
@@ -44,6 +45,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
     private int _coldExclusiveDepth;
     private readonly int _stripeCapacity;
     private volatile bool _assisting;
+    private int _capacityWaiters;
 
     // Written and read by the policy owner only.
     private bool _batchVictims;
@@ -325,8 +327,18 @@ internal sealed partial class CacheEngine<TKey, TValue>
                 return false;
         }
 
-        Monitor.Enter(_gate);
-        return true;
+        // Only writers about to block for space ask the current owner
+        // to keep helping. A grant is still checked under the key.
+        Interlocked.Increment(ref _capacityWaiters);
+        try
+        {
+            Monitor.Enter(_gate);
+            return true;
+        }
+        finally
+        {
+            Interlocked.Decrement(ref _capacityWaiters);
+        }
     }
 
     private Mutation EnterFlight(Flight flight, int required = 0) =>
@@ -414,22 +426,31 @@ internal sealed partial class CacheEngine<TKey, TValue>
             try
             {
                 _assisting = true;
-                // A refill of this stripe during replay is evidence that
-                // another writer needs the same work. Amortize the handoff
-                // without monopolizing the gate. Each pass grants new capacity.
-                // A listener can shorten the turn to deliver captured victims.
-                int passes = _stripeCapacity >= FullJournalThreshold ? MaxAssistedBatches : 1;
-                do
+                // A refill tells us about new work on this stripe. Time
+                // only the extra work after the initial batch. Return
+                // space and finish each batch before deciding to continue.
+                var clock = _testHooks?.WritePacingClock ?? TimeProvider.System;
+                long started = 0;
+                for (int pass = 1; pass <= MaxAssistedBatches; pass++)
                 {
                     if (_disposed != 0 || !DrainChanges() || stripe.Pending <= 0)
                         break;
                     _policy.ObserveConcurrentWrites();
-                    if (
-                        _evictionListener is not null
-                        && _currentEvictionScope?.CanContinue(this) != true
+                    if (_stripeCapacity < FullJournalThreshold)
+                        break;
+                    if (_evictionListener is not null)
+                    {
+                        if (_currentEvictionScope?.CanContinue(this) != true)
+                            break;
+                    }
+                    else if (pass == 1)
+                        started = clock.GetTimestamp();
+                    else if (
+                        Volatile.Read(ref _capacityWaiters) == 0
+                        && clock.GetElapsedTime(started) >= RefillBudget
                     )
                         break;
-                } while (--passes != 0);
+                }
             }
             finally
             {

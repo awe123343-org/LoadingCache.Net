@@ -484,10 +484,20 @@ victims still occupy directory slots. An interrupted pass releases
 only the applied prefix. Clear resets every cursor to the same tail.
 
 After a voluntary drain, a refill on the initiating stripe lets the
-current writer serve another batch under the same policy lock. The
-writer stops after 32 batches or at the first pass without a refill.
-Small journals keep a single pass. A synchronous listener normally does
-too. For size eviction on a buffered stripe that has stopped recycling,
+current writer serve another batch under the same policy lock. Small
+journals keep one pass. Larger journals stop after 32 batches or at
+the first pass without a refill. Each pass returns capacity.
+
+Without a synchronous listener, the first refill starts a 250 µs
+budget on the maintenance clock. Once it elapses the writer finishes
+the current pass and returns unless a producer is waiting for space.
+The count covers the blocking acquisition after any timed recheck.
+It is a scheduling hint. Only the key owner can use a grant.
+This budget limits optional work between batches. It does not bound
+call latency or affect expiration, cleanup or the write backstop.
+
+A synchronous listener normally limits replay to one pass.
+For size eviction on a buffered stripe that has stopped recycling,
 the writer can retain the detached entries until delivery. It stops
 helping after collecting twice the journal budget or on the first copied
 notification. The current pass always finishes. This applies only to

@@ -133,6 +133,66 @@ public sealed class ConcurrentMutationTests
     }
 
     [Test]
+    public async Task ALongRefillLeavesTheNextPublicationForMaintenance()
+    {
+        var gates = new Gates();
+        await using var first = new BlockingTestHook(Watchdog);
+        await using var second = new BlockingTestHook(Watchdog);
+        const int batch = 8;
+        int replayed = -1;
+        using var cache = Create(gates, maximum: 16_384, onReplay: () =>
+        {
+            if (replayed < 0)
+                return;
+            int index = replayed++;
+            if (index == 0)
+                first.Invoke();
+            else if (index == batch)
+                second.Invoke();
+        });
+
+        // Reuse one key to avoid growing the directory. The eighth
+        // change in the 32-slot journal claims the policy gate.
+        await WhilePolicyBusy(cache, gates, () => cache.Put(2, 0));
+        cache.CleanUp();
+        replayed = 0;
+        var writer = Start(() =>
+        {
+            for (int i = 0; i < batch / 2; i++)
+            {
+                cache.Invalidate(2).Should().BeTrue();
+                cache.Put(2, i);
+            }
+        });
+        try
+        {
+            await first.Entered.WaitAsync(Watchdog);
+            await Start(() => cache.Invalidate(2).Should().BeTrue()).WaitAsync(Watchdog);
+            first.Release();
+            await second.Entered.WaitAsync(Watchdog);
+            await Start(() => cache.Put(2, 2)).WaitAsync(Watchdog);
+            // Only the maintenance clock advances. Stay inside the
+            // backstop interval so it cannot consume the next batch.
+            gates.Clock.Advance(TimeSpan.FromMicroseconds(250));
+        }
+        finally
+        {
+            first.Release();
+            second.Release();
+            await writer.WaitAsync(Watchdog);
+        }
+
+        first.TimedOut.Should().BeFalse();
+        second.TimedOut.Should().BeFalse();
+        cache.GetPolicyWriteBufferStatistics().Queued.Should().Be(1);
+        cache.TryGet(2, out int value).Should().BeTrue();
+        value.Should().Be(2);
+        gates.Clock.Advance(TimeSpan.FromMilliseconds(1));
+        cache.GetPolicyWriteBufferStatistics().Queued.Should().Be(0);
+        Check(cache);
+    }
+
+    [Test]
     public async Task ListenerDeliveryBoundsVoluntaryReplayEvenIfEveryBatchRefills()
     {
         const int capacity = 16_384;

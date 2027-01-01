@@ -96,7 +96,10 @@ A producer with a quarter ring waiting tries to help after unlocking.
 When the same stripe refills during replay, a helper with a larger
 journal and no synchronous listener can retain the lock for up to
 32 passes in total. This reduces handoffs among concurrent writers.
-It can also lengthen an individual wait for the policy lock.
+After 250 µs spent replaying refills, the helper continues only if
+a producer is waiting for the gate because its journal filled.
+Otherwise a long turn can delay many requests queued on the same
+caller even when other producers still have room.
 A producer without enough space releases the key and checks for a new
 grant before waiting for policy. A shared load completion checks once
 more after a 1 ms timed wait so all its callers can benefit from space
