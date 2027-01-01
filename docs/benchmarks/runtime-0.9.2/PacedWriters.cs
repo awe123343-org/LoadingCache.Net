@@ -12,14 +12,17 @@ const int Width = 64;
 const int PerWorker = 32_768;
 const int Length = PerWorker * Workers;
 const int Rounds = 12;
+const int Warmups = 4;
 if (
-    args.Length != 2
+    args.Length is < 2 or > 3
     || !int.TryParse(args[0], CultureInfo.InvariantCulture, out int rate)
     || rate < 1
     || args[1] is not ("load" or "put" or "idle")
     || !GCSettings.IsServerGC
 )
-    throw new ArgumentException("Use Server GC. Supply requests per second and load, put or idle.");
+    throw new ArgumentException(
+        "Use Server GC. Supply requests per second, load, put or idle, and an optional tail file."
+    );
 string mode = args[1];
 Console.Error.WriteLine(System.Runtime.InteropServices.RuntimeInformation.FrameworkDescription);
 using var cache = CacheBuilder
@@ -37,6 +40,15 @@ var calls = new long[Length];
 var total = new long[Length];
 var queued = new long[Length];
 var offsets = new long[Length / Width];
+
+// In the worst case one window contains every sample above the
+// pooled p99.9 of four processes. Retain that many plus the boundary.
+static int Keep(int n) => (n * (Rounds - Warmups) * 4 + 999) / 1000 + 1;
+long[] tails =
+    args.Length == 3
+        ? new long[(Rounds - Warmups) * (Keep(offsets.Length) + 3 * Keep(Length))]
+        : [];
+int saved = 0;
 for (int j = 0; j < offsets.Length; j++)
     offsets[j] = (long)j * Width * Stopwatch.Frequency / rate;
 
@@ -44,6 +56,12 @@ double Us(long dt) => dt * (1e6 / Stopwatch.Frequency);
 void Report(int round, string part, long[] samples, long pressure, double pause, double elapsed)
 {
     Array.Sort(samples);
+    if (tails.Length != 0 && round >= Warmups)
+    {
+        int count = Keep(samples.Length);
+        samples.AsSpan(^count..).CopyTo(tails.AsSpan(saved));
+        saved += count;
+    }
     double Quantile(double f) => Us(samples[(int)(f * (samples.Length - 1))]);
     long large = 0,
         severe = 0;
@@ -147,6 +165,16 @@ for (int round = 0; round < Rounds; round++)
     Report(round, "call", calls, pressure, pause, elapsed);
     Report(round, "queue", queued, pressure, pause, elapsed);
     Report(round, "total", total, pressure, pause, elapsed);
+}
+
+if (tails.Length != 0)
+{
+    if (saved != tails.Length)
+        throw new InvalidOperationException("Incomplete tail.");
+    using var file = new BinaryWriter(File.Open(args[2], FileMode.CreateNew));
+    file.Write(Stopwatch.Frequency);
+    foreach (long sample in tails)
+        file.Write(sample);
 }
 
 sealed class Key;

@@ -1,5 +1,10 @@
 import com.github.benmanes.caffeine.cache.Caffeine;
 import com.github.benmanes.caffeine.cache.LoadingCache;
+import java.io.BufferedOutputStream;
+import java.io.DataOutputStream;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.time.Duration;
 import java.util.Arrays;
 import java.util.Locale;
@@ -13,20 +18,28 @@ public final class PacedWriters {
     static final int WORKERS = 10;
     static final int WIDTH = 64;
     static final int ROUNDS = 12;
+    static final int WARMUPS = 4;
     static final int CAPACITY = 65_536;
     static final int PER_WORKER = 32_768;
     static final class Key {}
 
+    // One window can contain the entire tail of four pooled processes.
+    static int keep(int n) {
+        return (n * (ROUNDS - WARMUPS) * 4 + 999) / 1000 + 1;
+    }
+
     public static void main(String[] args) throws Exception {
         Locale.setDefault(Locale.ROOT);
-        if (args.length != 2 || !java.util.Set.of("load", "put", "idle").contains(args[1]))
-            throw new IllegalArgumentException("Supply requests per second and load, put or idle.");
+        if (args.length < 2 || args.length > 3 || !java.util.Set.of("load", "put", "idle").contains(args[1]))
+            throw new IllegalArgumentException("Supply requests per second, load, put or idle, and an optional tail file.");
         int rate = Integer.parseInt(args[0]);
         if (rate < 1) throw new IllegalArgumentException("Expected a positive rate.");
         String mode = args[1];
         int length = PER_WORKER * WORKERS;
         long[] calls = new long[length], queued = new long[length], total = new long[length];
         long[] offsets = new long[length / WIDTH];
+        int perRound = keep(offsets.length) + 3 * keep(length);
+        long[] tails = args.length == 3 ? new long[(ROUNDS - WARMUPS) * perRound] : null;
         for (int j = 0; j < offsets.length; j++)
             offsets[j] = (long) j * WIDTH * 1_000_000_000L / rate;
 
@@ -106,7 +119,30 @@ public final class PacedWriters {
             report(round, mode, rate, "call", elapsed, calls);
             report(round, mode, rate, "queue", elapsed, queued);
             report(round, mode, rate, "total", elapsed, total);
+            if (tails != null && round >= WARMUPS) {
+                // report has already sorted all four arrays.
+                int pos = (round - WARMUPS) * perRound;
+                pos = save(tails, pos, dispatch);
+                pos = save(tails, pos, calls);
+                pos = save(tails, pos, queued);
+                pos = save(tails, pos, total);
+                if (pos != (round - WARMUPS + 1) * perRound)
+                    throw new IllegalStateException("Incomplete tail.");
+            }
         }
+        if (tails != null) {
+            try (var out = new DataOutputStream(new BufferedOutputStream(
+                    Files.newOutputStream(Path.of(args[2]), StandardOpenOption.CREATE_NEW)))) {
+                out.writeLong(Long.reverseBytes(1_000_000_000L));
+                for (long tick : tails) out.writeLong(Long.reverseBytes(tick));
+            }
+        }
+    }
+
+    static int save(long[] tails, int offset, long[] data) {
+        int count = keep(data.length);
+        System.arraycopy(data, data.length - count, tails, offset, count);
+        return offset + count;
     }
 
     static void report(int round, String mode, int rate, String part, double elapsed, long[] data) {
