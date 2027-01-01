@@ -558,3 +558,16 @@ For the 13-input sensitivity check use sustained mode at 32,768 with
 same deterministic policy seeds as above and request seeds
 880561 + 1039i for i = 0 through 12. In the extra cleanup run,
 drain after every 64th request and require zero dropped read events.
+
+### Weight accounting for 0.9.2
+
+Use `cost` in place of `sustained` above and a fresh export directory.
+Java detects the mode from the export. Both drivers add the continuous
+112.5% cycle and record requested, loaded and evicted weight. They check
+that loaded minus evicted equals settled resident weight. Report the
+fraction of requested weight served by hits alongside the hit rate.
+
+Every 1,024 requests after the cold block, sample loaded weight minus
+recorded evictions. Divide `weightSum` by `samples` for the mean.
+`weightPeak` is the largest sample. Pending eviction accounting can
+inflate either estimate. These runs measure quality only.

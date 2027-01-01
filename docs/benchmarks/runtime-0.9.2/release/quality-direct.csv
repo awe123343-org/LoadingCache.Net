@@ -1,0 +1,17 @@
+capacity,weight,trace,seeds,hitDirect,weightHitDirect,meanOccupancyPctDirect,peakOccupancyPctDirect
+1024,mixed,core,28,72.649,69.992,99.913,100.0
+1024,mixed,cyclic,28,76.962,74.072,99.938,100.0
+1024,mixed,loopScan,28,55.658,52.908,99.907,100.0
+1024,mixed,return,28,68.585,65.669,99.921,100.0
+1024,mixed,rotating,28,41.141,37.541,99.911,100.0
+1024,mixed,steady,28,74.134,71.375,99.947,100.0
+1024,mixed,twoPass,28,64.365,61.376,99.924,100.0
+1024,mixed,walk,28,23.263,19.381,99.922,100.0
+1024,wide,core,28,74.183,73.645,98.285,100.0
+1024,wide,cyclic,28,78.448,30.287,95.855,100.0
+1024,wide,loopScan,28,52.437,50.89,98.771,100.0
+1024,wide,return,28,69.804,62.245,98.19,100.0
+1024,wide,rotating,28,51.734,41.426,98.184,100.0
+1024,wide,steady,28,73.521,66.531,98.212,100.0
+1024,wide,twoPass,28,62.91,56.716,98.54,100.0
+1024,wide,walk,28,34.73,24.083,98.99,100.0

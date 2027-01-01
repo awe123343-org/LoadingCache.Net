@@ -4,7 +4,8 @@ namespace LoadingCache;
 
 // The exact engine mapping owns its first node. Only re-admission after
 // detachment needs a fresh node while an earlier victim is still in flight.
-internal class PolicyEntry(uint hash = 0) : PolicyNode<PolicyEntry>(1, hash)
+internal class PolicyEntry(uint hash = 0, PolicyOwner? owner = null)
+    : PolicyNode<PolicyEntry>(1, hash, owner)
 {
     internal sealed override PolicyEntry Value => this;
 
@@ -26,14 +27,15 @@ internal class PolicyEntry(uint hash = 0) : PolicyNode<PolicyEntry>(1, hash)
     // A reusable identity has a positive generation while visible and a
     // negative one while parked. Both encode below the FIFO range.
     // Only a permanent identity can be in a protected observation slot.
-    // A protected slot spans four generation ids. The two extra count
-    // bits absorb repeated hits between batches. Even the last recyclable
-    // generation is strictly below the first protected id.
+    // Each protected slot has two stamps, one for a new observation
+    // and one for capping a renewed hot mapping. Both keep the low
+    // six bits for real hits. Recycled generations end below both ranges.
     internal const int ProtectedCapacity = 8192;
     internal const int RecentBits = 4;
     private const int ProtectedBits = 6;
     internal const int ProtectedHitMask = (1 << ProtectedBits) - 1;
-    private const int ProtectedBase = (int.MaxValue >> ProtectedBits) + 1 - ProtectedCapacity;
+    private const int ExactBase = (int.MaxValue >> ProtectedBits) + 1 - ProtectedCapacity;
+    private const int ProtectedBase = ExactBase - ProtectedCapacity;
     private const int FirstProtected = ProtectedBase << ProtectedBits;
     internal const int MaxGeneration = (FirstProtected >> RecentBits) - 1;
     private const int GenerationBase = -MaxGeneration - 1;
@@ -83,14 +85,19 @@ internal class PolicyEntry(uint hash = 0) : PolicyNode<PolicyEntry>(1, hash)
     internal void BeginObserving() =>
         Volatile.Write(ref Observed, ~(Math.Abs(Generation) << RecentBits));
 
-    internal void ObserveProtected(int slot)
+    internal void ObserveProtected(int slot, bool cap = false)
     {
         System.Diagnostics.Debug.Assert(Generation == 0 && (uint)slot < ProtectedCapacity);
-        Volatile.Write(ref Observed, ~((ProtectedBase + slot) << ProtectedBits));
+        int first = cap ? ProtectedBase : ExactBase;
+        Volatile.Write(ref Observed, ~((first + slot) << ProtectedBits));
     }
 
     // Negative for all locality stamps and recent admissions.
-    internal static int ProtectedSlot(int observed) => (~observed >> ProtectedBits) - ProtectedBase;
+    internal static int ProtectedSlot(int observed) =>
+        observed <= ~FirstProtected ? (~observed >> ProtectedBits) & (ProtectedCapacity - 1) : -1;
+
+    internal static bool IsCapped(int observed) =>
+        (uint)((~observed >> ProtectedBits) - ProtectedBase) < ProtectedCapacity;
 
     internal static int HitMask(int observed) =>
         observed <= ~FirstProtected ? ProtectedHitMask : (1 << RecentBits) - 1;

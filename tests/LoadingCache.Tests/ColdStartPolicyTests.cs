@@ -169,7 +169,8 @@ public sealed class ColdStartPolicyTests
             beforeMaintenance: null,
             beforeMaintenanceSignalClear: null,
             readStripeCount: 1,
-            readStripeCapacity: 8
+            readStripeCapacity: 8,
+            counters: new()
         );
         PolicyEntry old = CreateToken(1);
         PolicyEntry first = CreateToken(2);
@@ -216,6 +217,7 @@ public sealed class ColdStartPolicyTests
             beforeMaintenanceSignalClear: null,
             readStripeCount: 1,
             readStripeCapacity: 4,
+            counters: new(),
             enableColdStart: true
         );
     }

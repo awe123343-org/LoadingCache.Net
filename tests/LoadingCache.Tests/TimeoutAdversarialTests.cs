@@ -40,6 +40,7 @@ public sealed class TimeoutAdversarialTests
                 .SpinUntil(() => readStatistics().InFlightLoads == 0, Watchdog)
                 .Should()
                 .BeTrue();
+            cache.ReservedLoadCount.Should().Be(1);
             Task<string> second = cache.GetAsync(2).AsTask();
             await WaitForCompletion(second);
             await FluentActions
@@ -128,6 +129,115 @@ public sealed class TimeoutAdversarialTests
         await WaitForCompletion(retry);
         (await retry).Should().Be("retry");
         Volatile.Read(ref loads.Value).Should().Be(2);
+    }
+
+    [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task RefreshFailureSurvivesASecondaryClockFault(bool timeout)
+    {
+        var clock = new ThrowNextTimestampTimeProvider();
+        var backend = Signal<string>();
+        var cancellation = Signal();
+        await using var cache = CacheBuilder
+            .Create<int, string>(4)
+            .MaxConcurrentLoads(1)
+            .LoadTimeout(TimeSpan.FromSeconds(1))
+            .ExpireAfterWrite(TimeSpan.FromSeconds(2))
+            .RefreshAfterWrite(TimeSpan.FromMinutes(1))
+            .TimeProvider(clock)
+            .BuildAsyncLoading(Load);
+        cache.Put(1, "old");
+        try
+        {
+            Task<string> refresh = cache.RefreshAsync(1).AsTask();
+            if (timeout)
+            {
+                // Let the timer establish that the flight has timed out.
+                clock.ThrowNextTimestamp(after: 1);
+                clock.Advance(TimeSpan.FromSeconds(1));
+                await cancellation.Task.WaitAsync(Watchdog);
+                cache.Statistics.InFlightLoads.Should().Be(1);
+            }
+            await WaitForCompletion(refresh);
+            refresh
+                .Exception!.InnerException.Should()
+                .BeOfType(timeout ? typeof(TimeoutException) : typeof(IOException));
+            cache.TryGet(1, out var previous).Should().BeTrue();
+            previous.Should().Be("old");
+        }
+        finally
+        {
+            backend.TrySetResult("late");
+        }
+        using var watchdog = new CancellationTokenSource(Watchdog);
+        // The loader can finish before its timeout callbacks release the reservation.
+        while (cache.ReservedLoadCount != 0)
+        {
+            watchdog.Token.ThrowIfCancellationRequested();
+            await Task.Yield();
+        }
+        cache.Statistics.InFlightLoads.Should().Be(0);
+        clock.Advance(TimeSpan.FromSeconds(timeout ? 1 : 2));
+        cache.TryGet(1, out _).Should().BeFalse();
+        (await cache.GetAsync(2)).Should().Be("retry");
+
+        Task<string> Load(int key, CancellationToken token)
+        {
+            if (key == 2)
+                return Task.FromResult("retry");
+            if (!timeout)
+            {
+                clock.ThrowNextTimestamp();
+                throw new IOException();
+            }
+            token.Register(() => cancellation.TrySetResult(true));
+            return backend.Task;
+        }
+    }
+
+    [Test]
+    public async Task ClockFailureBeforeRefreshPublicationRestoresTheRescuedValue()
+    {
+        var clock = new ThrowNextTimestampTimeProvider();
+        await using var engine = new CacheEngine<int, string>(
+            new CacheEngineOptions<int, string>
+            {
+                MaximumSize = 4,
+                ExpireAfterWrite = TimeSpan.FromSeconds(1),
+                TimeProvider = clock,
+            }
+        );
+        engine.Put(1, "old");
+        var backend = Signal<string>();
+        Task<string> refresh = engine
+            .RefreshAsync(1, (_, _) => Task.FromResult("unexpected"), (_, _, _) => backend.Task)
+            .AsTask();
+        try
+        {
+            clock.Advance(TimeSpan.FromSeconds(1));
+            engine.CleanUp();
+            engine.EstimatedCount.Should().Be(0);
+            engine.Policy.ExpireAfterWrite!.SetDuration(TimeSpan.FromSeconds(2));
+            clock.ThrowNextTimestamp();
+            backend.SetResult("new");
+            await WaitForCompletion(refresh);
+            await FluentActions
+                .Awaiting(() => refresh)
+                .Should()
+                .ThrowExactlyAsync<ControlledTimestampException>();
+            engine.EstimatedCount.Should().Be(1);
+            engine.TryGet(1, out var previous).Should().BeTrue();
+            previous.Should().Be("old");
+            clock.Advance(TimeSpan.FromSeconds(1));
+            engine.CleanUp();
+            engine.EstimatedCount.Should().Be(0);
+            engine.AssertInvariants();
+        }
+        finally
+        {
+            backend.TrySetResult("late");
+        }
     }
 
     [Test]
@@ -232,19 +342,30 @@ public sealed class TimeoutAdversarialTests
 
     private sealed class ThrowNextTimestampTimeProvider : TimeProvider
     {
+        private readonly FakeTimeProvider _inner = new(DateTimeOffset.UnixEpoch);
         private int _throwNext;
-        public override long TimestampFrequency => TimeSpan.TicksPerSecond;
+        public override long TimestampFrequency => _inner.TimestampFrequency;
 
         public override long GetTimestamp()
         {
-            return Interlocked.Exchange(ref _throwNext, 0) == 0
-                ? 0
-                : throw new ControlledTimestampException();
+            if (Volatile.Read(ref _throwNext) > 0 && Interlocked.Decrement(ref _throwNext) == 0)
+                throw new ControlledTimestampException();
+            return _inner.GetTimestamp();
         }
 
-        public override DateTimeOffset GetUtcNow() => DateTimeOffset.UnixEpoch;
+        public override DateTimeOffset GetUtcNow() => _inner.GetUtcNow();
 
-        internal void ThrowNextTimestamp() => Volatile.Write(ref _throwNext, 1);
+        public override ITimer CreateTimer(
+            TimerCallback callback,
+            object? state,
+            TimeSpan dueTime,
+            TimeSpan period
+        ) => _inner.CreateTimer(callback, state, dueTime, period);
+
+        internal void Advance(TimeSpan amount) => _inner.Advance(amount);
+
+        internal void ThrowNextTimestamp(int after = 0) =>
+            Volatile.Write(ref _throwNext, after + 1);
     }
 
     private sealed class TrackingTimeProvider : TimeProvider

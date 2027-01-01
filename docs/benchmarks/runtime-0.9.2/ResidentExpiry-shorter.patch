@@ -1,0 +1,18 @@
+--- ResidentExpiry.cs
++++ ResidentExpiry.cs
+@@ -34,2 +34,2 @@
+-var shortTime = TimeSpan.FromSeconds(10);
+-var longTime = TimeSpan.FromSeconds(20);
++var shortTime = TimeSpan.FromSeconds(128);
++
+@@ -61 +61 @@
+-        expiry.Next = mode is 1 or 3 or 4 or 6 && pass % 2 == 0 ? longTime : shortTime;
++        expiry.Next = TimeSpan.FromSeconds(128 - 4 * (pass + 1));
+--- ResidentExpiry.java
++++ ResidentExpiry.java
+@@ -15 +15 @@
+-        public long expireAfterCreate(Key key, Key value, long now) { return 10 * SECOND; }
++        public long expireAfterCreate(Key key, Key value, long now) { return 128 * SECOND; }
+@@ -62 +62 @@
+-                expiry.next = (mode == 1 || mode == 3 || mode == 4 || mode == 6) && pass % 2 == 0 ? 20 * SECOND : 10 * SECOND;
++                expiry.next = (128 - 4 * (pass + 1)) * SECOND;

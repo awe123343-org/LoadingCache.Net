@@ -1,0 +1,56 @@
+--- Program.cs
++++ Program.cs
+@@ -31,0 +32,5 @@
++var startKey = new long[n];
++var setup = new long[n];
++var batch = new long[n / width];
++if (args[7] == "shuffle")
++    new Random(1087).Shuffle(keys);
+@@ -75 +79,0 @@
+-            for (int j = 0; j < fan; j++)
+@@ -77,2 +81,10 @@
+-                var work = cache.GetAsync(keys[i + a], tokens[token + (different ? j : 0)].Token);
+-                waits[a * fan + j] = work.AsTask();
++                startKey[i + a] = Stopwatch.GetTimestamp();
++                for (int j = 0; j < fan; j++)
++                {
++                    var work = cache.GetAsync(
++                        keys[i + a],
++                        tokens[token + (different ? j : 0)].Token
++                    );
++                    waits[a * fan + j] = work.AsTask();
++                }
++                setup[i + a] = Stopwatch.GetTimestamp() - startKey[i + a];
+@@ -83 +95 @@
+-                gates[i + a].SetResult(keys[i + a]);
++                gates[keys[i + a].Id].SetResult(keys[i + a]);
+@@ -95 +107,3 @@
+-                elapsed[i + a] = Stopwatch.GetTimestamp() - elapsed[i + a];
++                long now = Stopwatch.GetTimestamp();
++                elapsed[i + a] = now - elapsed[i + a];
++                startKey[i + a] = now - startKey[i + a];
+@@ -96,0 +111 @@
++            batch[i / width] = startKey[i];
+@@ -131,0 +147,22 @@
++    double[] Detail(long[] ts)
++    {
++        Array.Sort(ts);
++        double Get(double q) =>
++            ts[(int)Math.Ceiling(q * ts.Length) - 1] * (1e6 / Stopwatch.Frequency);
++        return
++        [
++            Get(.5),
++            Get(.99),
++            Get(.999),
++            Get(.9999),
++            ts.Count(v => v * 1000 > Stopwatch.Frequency),
++        ];
++    }
++    Console.Error.WriteLine(
++        $"S,{r},"
++            + string.Join(
++                ",",
++                Detail(setup).Concat(Detail(elapsed)).Concat(Detail(startKey)).Concat(Detail(batch))
++            )
++            + $",{stats.WriteBufferPressure}"
++    );

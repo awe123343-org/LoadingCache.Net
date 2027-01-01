@@ -4,10 +4,14 @@ using LoadingCache;
 using LoadingCache.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection;
 
-#if NET10_0_OR_GREATER
+#if NET11_0
+const string targetFramework = "net11.0";
+#elif NET10_0
 const string targetFramework = "net10.0";
-#else
+#elif NET8_0
 const string targetFramework = "net8.0";
+#else
+#error Add the new consumer target framework to the smoke report.
 #endif
 
 bool expectNative = args.Contains("--expect-native", StringComparer.Ordinal);

@@ -28,6 +28,13 @@ clears the old link before any reuse. A reader that needs the suffix
 samples the counter and reloads the head. It retries a miss if the counter
 or directory changed. A hit still has to pass normal identity validation.
 
+When a put or load misses optimistically, the key owner searches
+again from the current bucket head before installing a mapping.
+A concurrent insertion can have prepended a comparer-equal key
+without changing the unlink counter. The stripe or coordinated gate
+excludes changes to the chain and reuse of a resident entry during
+this second search. Readers can still retain that same identity.
+
 Growth holds all writers. It exposes a second table and moves each chain
 tail first. Before shortening any link, the grower makes its old suffix
 reachable in the new table. A reader checks both tables before accepting
@@ -86,14 +93,14 @@ Weak-key entries store a weak handle and a stable identity hash in the same dire
 | Map mutation, epoch, flight installation and reservations | Key owner for membership and registration. Exclusive ownership for a new epoch. Detached work stays registered.                                             |
 | Entry value/task/revisions/retirement                     | Entry monitor for mutable snapshots. Stable replacements release it before recording an access. Initial publication uses release stores.                    |
 | Start and backend terminal claim                          | Key ownership protects private starts and promotion. Shared flights have a once-only start claim.                                                           |
-| Bulk promise completion                                   | Separate short group gate, never nested with engine gate; bounded internal TCS/monitor signalling only.                                                     |
+| Bulk promise completion                                   | The group lock chooses one result. Delivery runs outside both the engine and group locks.                                                                   |
 | Policy/deques/sketch/write buffer                         | Policy monitor for replay and victim selection. Stripe producers publish tails. Coordinated writers share the policy monitor.                               |
 | Wheel and normalised time                                 | Engine gate, at most 128 node visits per pass.                                                                                                              |
 | Expiration indexes                                        | Policy gate owns fixed clock slots and variable wheel links. Due work validates the exact mapping under the key and entry.                                  |
 | Expiration timer arm/dispose                              | Fixed edits use a copy of the roots. The alarm lock never spans timer I/O. Variable expiry takes the timer gate then the policy gate.                       |
 | Timer running/re-arm                                      | Interlocked/Volatile ownership flags, one cache timer.                                                                                                      |
 | Runtime TTL, TTI and refresh durations                    | Compare/exchange publishes one immutable set of durations and derived read bounds. A setter needs no cache or key lock.                                     |
-| Variable read expiry                                      | Callback outside locks, then engine → entry validation of identity/revision.                                                                                |
+| Variable read expiry                                      | Callback outside locks. Recheck revision and coverage before committing.                                                                                    |
 | Owned values                                              | Engine → entry → ownership gate. Never ownership → engine while nested.                                                                                     |
 | Notifications                                             | Producers take only the inbox under cache coordination. Batch exchange, snapshots, rejection and shutdown take delivery → inbox. Handlers run outside both. |
 | Loader chain                                              | AsyncLocal for every loader, restored in finally.                                                                                                           |
@@ -104,7 +111,11 @@ order. Release in reverse order. Eviction requires the policy monitor,
 the victim's stripe and then its entry. A writer that already owns one
 key can try policy once without waiting. Only the winner can lock another
 stripe. A losing writer publishes to its journal and releases the key
-before any blocking wait, growth or scheduling. Entry-only readers and
+before any blocking wait, growth or scheduling. A producer can notice a
+new journal grant while another thread still owns the policy gate. An
+unlocked sample of the two cursors can only trigger a retry. The producer
+must reacquire the stripe and verify capacity and disposal before use.
+Entry-only readers and
 stable replacement writers release their monitor before requesting
 coordination. Global operations include growth, dictionary snapshots,
 memory pressure inspection and trim, exact reservation queries, clear
@@ -145,21 +156,41 @@ changed bounds or limits. Duplicate requests share a successful arm
 and get one retry on failure. No timer call holds a key, the policy
 gate or the alarm lock. See [ADR 0023](adr/0023-fixed-expiration.md).
 
-Variable expiration keeps one identity timer node on each scheduled
-entry. Advance and due processing run under the policy gate. A detached
-node retires permanently and cannot clear a newer reference. Clear and
+A variable deadline owns an indexed wheel slot. Advance and due processing
+run under the policy gate. Moving the last scheduled item into a vacated
+slot updates its owner's index. A retired identity cannot cancel a later
+occupant. Clear and
 disposal tear down the directory, both fixed indexes, any wheel links
 and pending continuations. An expiration pass normally visits up to
 128 candidates. During a captured write batch, fixed expiry can visit
-up to 1,024. Only journals with captured work contribute to that
+up to 2,048. Only journals with captured work contribute to that
 budget. Teardown can visit every entry.
 
-The policy owner installs a variable wheel visit while holding the entry
-monitor that protects the sampled deadline. A striped writer can leave
-that visit alone when the new deadline is no earlier. An earlier visit
-always rechecks the current duration. An uncovered earlier deadline goes
-through the key owner and its reliable journal. The prompt variable
-scheduler remains coordinated.
+The policy owner installs each variable wheel visit under the entry
+monitor. A striped edit can reuse a visit that falls on or before the new
+deadline. A deadline before that visit needs the key owner and journal.
+After two edits, bringing a scheduled visit forward can reserve a check
+halfway to the new deadline. Further reductions can share that check.
+Lookup and policy queries always use the exact duration.
+
+An early visit rechecks the live entry under its monitor and schedules
+the exact remaining lifetime. Only a later edit can add another early
+check. Removal still revalidates under the key and entry locks. Prompt
+variable scheduling keeps exact visits and coordinated updates.
+
+For strong, striped variable expiry without automatic refresh, readers and
+unconditional writes can sample an atomic value and its deadline before
+calling user code. A writer under the entry monitor closes the positive
+deadline revision, releases each changed field, then releases the new
+revision. A reader acquires the revision, value, publication, timestamp and
+duration, samples time and verifies the revision again. Seeing a new field
+also exposes the closed or newer revision. Conflicts resolve the current
+mapping under key ownership. A same-weight explicit replacement can keep
+the live entry while moving its visit. A flight, a pending publication
+or a selected victim rules out that shortcut. Callbacks run outside
+both locks. Their results must still match the observed revision and a
+live entry at commit, even when two edits share a clock tick. Rollback
+also advances the revision.
 
 One terminal record supports synchronous monitor waits and a lazy shared Task created with `RunContinuationsAsynchronously`. Public ValueTasks are per-call containers. The synchronous path never blocks on an arbitrary user task. No lock contains await, `.Wait()` or `.Result`.
 
@@ -167,8 +198,9 @@ One terminal record supports synchronous monitor waits and a lazy shared Task cr
 
 Clock configuration selects the entry layout at construction. Fixed
 expiry needs the publication, access and index state. Variable expiry
-and automatic refresh also need a timer node slot, variable duration
-and backoff state. Timed weak entries use this extended layout too.
+adds duration and wheel state, sharing the fixed index slot and access
+timestamp fields. Automatic refresh adds failure backoff. Timed weak
+entries use this extended layout too.
 Explicit refresh alone cannot enable automatic backoff. A rollback
 restores the clocks present on that entry and advances its revision.
 
@@ -176,12 +208,22 @@ Untimed, strong, unowned entries support an atomic read for references, CLR prim
 
 [ADR 0021](adr/0021-admission-and-entry-lifetime.md) permits storage reuse after a striped eviction for selected size- and weight-bounded mappings. An atomic untimed reader samples the generation before comparing keys, copies the value and validates the generation. A reader of a reusable fixed-expiry entry retains its identity before even checking the deadline. A reader retaining the mapping itself fixes its identity permanently or retries. Only one of retention and reservation for reuse can win. A delayed recent hit must match the same generation in the observation CAS. A ring offer retains the identity first. The stripe clears payloads before storing a spare. A negative generation stays invisible until the next directory insertion publishes a new positive generation. A detached bucket can therefore never expose a partially initialized mapping.
 
+On Server GC an eligible stripe can reuse entries only while it still
+commits policy changes inline. Wait for one complete eviction interval
+with no observed window hits. This hint controls allocation alone. An
+older observation cannot bypass the generation or ownership checks.
+Keep up to eight spares per stripe within the existing aggregate budget
+of one eighth of the configured capacity. The first buffered change
+drops the stripe's spares and permanently disables recycling on that
+stripe. Workstation GC keeps its original budget and can also reuse
+entries after journal replay.
+
 Fixed expiry on strong unowned entries supports lock-free hits for write deadlines and, on 64-bit processes, access deadlines. A reader must validate one publication after acquiring both its value and its deadlines.
 
 - Refresh-capable caches use `TimedEntry.PublishedWrite`. Initial atomic values use a null marker. Larger structs start with an immutable snapshot. Renewal, refresh and rollback first install an `Updating` snapshot with a full fence. Each completed update publishes a fresh snapshot, even on rollback. Readers compare the reference again and check retirement.
 - Manual fixed expiry uses `DeadlineVersion`. Zero denotes an unpublished or retired entry. The initial positive version follows the ready release. For atomic values a writer closes the version with `Interlocked.Exchange`, writes the value and both timestamps, then releases the next positive publication revision. A renewal at the revision limit replaces the entry. Large structs use physical replacement. Readers require the same positive version before and after reading the fields.
 
-The reader observes the publication, durations and timestamps, then samples time and validates the publication. A fast reader checks the duration reference again before a TTI touch or a confirmed miss. Exact lookups and dictionary snapshots acquire the reference on both sides of the clock sample and retry on a change. A fixed expiration claim closes the positive deadline version before rechecking the limits and any concurrent touch. It resamples time if the duration changed. An extension that wins this check restores the version. Once the claim commits, even snapshot readers must reject the mapping until it retires. A current refresh can instead detach without closing the publication. The precise time check is conservative. A 2^-20 guard band sends near-deadline reads to an exact expiration check. A validated expiration can establish a miss without an active refresh. Removal separately checks current membership, revision and expiration under the key owner. Task lookups and conflicting reads use the locked path. An access touch uses CAS from the observed timestamp and stops retrying when the publication changes. Variable, weak and owned modes retain their coordinated freshness paths.
+The reader observes the publication, durations and timestamps, then samples time and validates the publication. A fast reader checks the duration reference again before a TTI touch or a confirmed miss. Exact lookups and dictionary snapshots acquire the reference on both sides of the clock sample and retry on a change. A fixed expiration claim closes the positive deadline version before rechecking the limits and any concurrent touch. It resamples time if the duration changed. An extension that wins this check restores the version. Once the claim commits, even snapshot readers must reject the mapping until it retires. A current refresh can instead detach without closing the publication. The precise time check is conservative. A 2^-20 guard band sends near-deadline reads to an exact expiration check. A validated expiration can establish a miss without an active refresh. Removal separately checks current membership, revision and expiration under the key owner. Task lookups and conflicting reads use the locked path. An access touch uses CAS from the observed timestamp and stops retrying when the publication changes. Weak and owned modes retain their coordinated freshness paths.
 
 When automatic refresh is configured without TTI, the effective write bound is the earlier of the configured refresh and hard expiry thresholds. A runtime edit publishes this bound together with the exact durations. Crossing the bound, seeing an update in progress or observing a recorded refresh failure returns to the locked decision, including backoff accounting and exact hard expiration. Automatic refresh combined with TTI uses the coordinated path.
 
@@ -197,7 +239,17 @@ Publication, retirement and `Updating` checks still precede any coalescing decis
 
 Stable replacement requires strong references and no flight. An untimed weight change also requires striped ownership and an immediate policy claim under the key. A selected victim, a busy policy or an oversized value takes physical replacement. Update the value, revision and task view under entry ownership. Old recency events still describe continuous residency. Dictionary, pressure and rollback operations must validate the value revision.
 
-Timed renewal requires a live striped mapping, unchanged weight and no automatic refresh, detachment or pending publication. With fixed durations the key and entry owners release a new publication revision or snapshot. The previous recorded times stay valid lower bounds. Maintenance takes the key and follows the current clocks. A selected victim is physically replaced. Expired-read cleanup and a late refresh cannot remove or overwrite a newer publication.
+An independent writer can renew a fixed TTL or TTI under the entry monitor
+when the value has an atomic representation or a publication snapshot.
+It needs a live mapping, unchanged weight, the system clock and no removal
+listener, expiration scheduler, automatic refresh or active transform.
+The directory probe retains the matching identity. A miss or conflict
+retries under the key before any structural change. The writer rechecks
+the epoch, publication, flight, eviction and expiry under the entry
+monitor. A committed expiration claim stays closed even after an extension.
+The new revision or snapshot publishes the value and timestamps together.
+Earlier index times remain lower bounds. Maintenance takes the key and
+rechecks the current clocks under the same entry monitor.
 
 A variable Put can renew under the entry monitor alone when the previous
 schedule covers the new deadline. It takes the expiry callback outside
@@ -229,12 +281,17 @@ Refresh rollback advances publication and deadline revisions and creates a fresh
 
 ## Flight finalisation and shutdown
 
-Limits are optional. `int.MaxValue` represents an unconfigured integer ceiling. Each shared reservation owns a slot in its key owner's packed registry until finalisation. With independent keys and finite limits, one atomic claim against `min(C, F)` reserves one execution and one pending key. The coordinated bulk path checks the two limits independently. Removal can move the last slot and update its index. All identity checks use the flight itself. A single-key flight holds its installed mapping. A bulk owner holds the exact mapping for each owned ordinal. A joiner may win the one start claim if the installer is paused. Only that winner runs the loader, always outside locks.
+Limits are optional. `int.MaxValue` represents an unconfigured integer ceiling. Each shared reservation owns a slot in its key owner's packed registry until finalisation. With independent keys and finite limits, one atomic claim against `min(C, F)` reserves one execution and one pending key. The coordinated bulk path checks the two limits independently. Removal can move the last slot and update its index. All identity checks use the flight itself. The registry stores the installed mapping beside its flight, or the mappings for each owned bulk ordinal. A suspended backend need not retain the directory through that slot. A joiner may win the one start claim if the installer is paused. Only that winner runs the loader, always outside locks.
 
-A synchronous installer can initially keep its result private in the
-independent configuration without a load timeout. Pending eviction
-callbacks at installation need a shared flight they can start. The
-key owner protects the following transitions.
+An eligible single-key installer can keep a synchronous load or the
+synchronous part of an async load private. A cache that also supports
+bulk loading can do this for a single key. A load timeout or an eviction
+waiting to be delivered before the loader starts requires a shared flight.
+An asynchronous removal notification only enters the bounded inbox.
+For async caches with synchronous eviction delivery, the coordinated
+path reserves a shared flight up front. Independent writers can defer
+that allocation until a task observer or refresh joins.
+The key owner protects these transitions.
 
 1. Install the exact placeholder, claim the start and charge the
    reservation and execution together. Invoke the factory outside all locks.
@@ -247,8 +304,8 @@ key owner protects the following transitions.
    pending, initialise the value, release the ready flag, finish the
    policy write and release the pending flag. Entry-only replacements
    cannot pass the pending check before this commit. A striped installer
-   without waiters can finish once the journal and any confirmed alarm
-   cover the publication. If the alarm needs submission, keep the permit
+   without waiters or pending delivery can finish once the journal and any
+   confirmed alarm cover the publication. If the alarm needs submission, keep the permit
    and pin the live identity until the call returns outside the locks.
    Failure reclaims only the same entry, epoch and publication revision.
    Use the original hash to release the permit even if admission rejected
@@ -259,6 +316,19 @@ key owner protects the following transitions.
    promises. A private load promoted after that snapshot observes
    closure itself. Only the last retirement after cancellation may
    dispose the shutdown source.
+
+An async installer that suspends promotes its placeholder before
+registering the backend observer. The observer holds a weak engine
+reference. It clears the flight and task before offering itself back to
+the stripe. An inline completion can use a single `ValueTask`. The async
+invocation boundary restores the caller's execution context even if a
+weigher, expiry callback, clock or synchronous eviction listener mutates it.
+
+A reader that acquired a shared pending flight can join without taking
+the stripe after checking the start claim, backend ownership, retirement,
+epoch and logical recursion. A private prefix, a possible recursive wait
+or an unclaimed start still needs key ownership. Joining never charges
+a second permit.
 
 Clear advances the epoch, drops queued writes and resets policy ownership
 under exclusive ownership. One release store publishes an empty directory for
@@ -279,20 +349,61 @@ per-key search in the new table is required. Clear resets expiry state
 without returning outstanding load permits. Disposal closes admission and
 publication before cancellation and bookkeeping outside the locks.
 
-The backend terminal claim only selects who finalises the result. A later failure must signal through that same claim. Bulk success validates output and finishes synchronous evictions before ordinary success. Under the group gate, the owner signals existing per-key promises by validated ordinal, signals the leader and marks the group complete last. Shutdown can win this gate while backend finalisation is blocked. No comparer, callback, cleanup or engine gate acquisition belongs inside it.
+The backend claim selects the owner of publication and failure cleanup.
+That owner can still fail after publication. Shutdown can select disposal
+while a backend is blocked in finalisation. Once a result wins, any caller
+helping with notification uses that exact result.
 
 Timeout retains the registry until `UnderlyingCompleted`, `CancellationCleanupCompleted` and `TimeoutFinalizationCompleted` all hold and promises are terminal. The running gauge can decrease earlier. The timeout owner marks finalisation incomplete under engine coordination, performs timer cleanup/signalling, then retries retirement. Cancellation cleanup cannot impersonate timeout finalisation, including synchronous flights without linked CTS.
 
-With a deadline, retirement claims and detaches resources once under the engine gate. Timer and linked CTS cleanup run outside it while retaining C/F and the registry. Without a deadline the flight borrows the shutdown token. After the underlying work returns, the owner can release its execution slot, mark cleanup complete, deliver the promise and retire the reservation under one gate acquisition. Hook failures still retry retirement. Ordinary promise completion and final reservation removal share this gate to prevent a spurious rejection of an immediate continuation's next load. Bulk and engine gates never nest. Final shutdown CTS disposal is outside locks.
+With a deadline, retirement claims timer and token resources once.
+Cleanup runs outside the engine gate while retaining the reservation.
+Without a deadline the flight borrows the shutdown token. The ordinary
+single-key path commits the outcome and returns admission capacity
+under key ownership. A continuation starting another load can use
+that capacity. Final disposal of the shutdown source runs outside locks.
 
-A flight release-publishes its terminal flag after the result or exception and any existing task mirror. A fast waiter acquires that flag. Blocking waiters check the flag and register under the same monitor used by completion. A late mirror replays the result under that monitor. An inline result without task observers needs no promise allocation. The backend observer holds a weak engine reference. An abandoned cache can be collected while callers can still receive their result. As long as a live engine owns the work, the execution permit remains charged until the underlying operation actually ends.
+The flight monitor protects the result, synchronous waiters and an
+initial list of cancellable waits. When a join cannot take that monitor
+immediately, it can open up to 16 groups for subsequent joins. Several
+threads can share one cancellation source, and one thread can use many
+sources. Each group has its own monitor and list. A thread picks a group
+only when joining. The callback always uses the monitor where it
+registered. Group creation takes the flight monitor and stops at commit.
 
-A shared load may signal under key ownership only after checking for
-buffered work from publication. If work is pending, the
-operation first requests maintenance, arms the deferred-write timer or uses
-the reliable fallback outside both locks. A strong async task view shares
-the pending promise in this interval. Shutdown can still find the flight.
-Handoff does not wait for all background work to finish.
+Under its monitor a caller can cancel a linked wait only if it observes
+the flight still open. Equal tokens can share a task within a list if
+the outstanding registration can be unregistered. A reset source can
+otherwise reuse a token across request lifetimes. Search at most 16
+registrations per list. After an unsuccessful search of 16 registrations,
+check only the head of that list. Inline cancellation can unlink any waiter.
+The registering thread signals it after leaving the monitor.
+
+Committing publishes one result or error and wakes synchronous waiters
+under the flight monitor. A late task view replays that result. Delivery
+takes each group monitor briefly to finish synchronising with any join or
+cancellation that saw an open flight. It signals tasks outside all key,
+flight and group locks. Even asynchronous continuations can block the
+producer in `SynchronizationContext.Post`. Lists stay reachable through
+the last signal so a shutdown snapshot can finish delivery.
+
+A shared load checks for buffered work before committing. It first
+requests maintenance, arms the deferred-write timer or uses the
+reliable fallback outside both locks. A strong async task view can
+still join the flight and shutdown can find it during this handoff.
+
+After ready publication a value reader sees the resident value immediately.
+A task view still waits for synchronous eviction callbacks. A shared
+publisher leaves its source in the task slot. A private publisher stores
+its eviction scope there before releasing the ready flag and holds the
+permit until delivery. Its first task reader or refresh takes the key and
+entry locks and transfers that reservation to a shared promise.
+
+After the callbacks return, the publisher replaces its own marker with
+the observed task or clears it if there was no observer. A replacement
+or refresh can take the slot first. The publisher detaches the marker
+before reusing the scope and delivers the promise outside both locks.
+A bulk owner cannot serve as a sibling's task.
 
 Timer-disposal errors are observed secondary faults, counted through `MaintenanceFaults` when enabled without changing selected outcomes or valid publication. Capture loader token before arming: a custom timer may fire synchronously. Detach active timers during shutdown and dispose outside the gate. No promise registry may disappear before a potentially blocking custom timer cleanup, and disposal never waits for arbitrary backend/token/listener work.
 
@@ -308,7 +419,15 @@ The request index assigns each distinct key a caller-order ordinal. Ordered load
 
 A fully owned request waits on its leader. Overlaps create per-key promises on demand under the group gate. Waiter cancellation only detaches the caller's waits. The suspended aggregate holds its request and waits independently of the engine. The individual fallback still needs the engine to start the next key.
 
-An async group maps each owned key to an immutable slot index. Resolving the index may call the comparer and happens outside the completion gate. The first waiter for that key creates a shared promise under the gate. The terminal claimant prepares values in separate fields before taking the gate. It resolves every outstanding promise before completing the owner. A late join under the same gate sees either that key's prepared value or the owner's failure or cancellation. The waiter token only cancels its own wait. A fully owned batch waits once on the owner and returns only requested keys in their original order. Mixed batches still join each relevant flight. Ready entries create their own completed task on first demand, independent of any pending batch task.
+An async group resolves each key to an immutable ordinal outside the
+group lock. The first terminal decision under that lock freezes the
+promise table and selects either prepared values or one error. Deliver
+the error, cancellation or corresponding value to every sibling
+before signalling the owner. A caller observing a placeholder can finish
+its comparison after the decision. It receives the existing promise,
+a task for the prepared ordinal, or the owner's failure. A separate
+late-task table preserves identity without changing the frozen table.
+The group lock never covers delivery, comparers or engine operations.
 
 Eviction events belong to their synchronous operation. Capture the exact value version under coordination and dispatch outside all locks before normal result completion. Other operations cannot steal callbacks. A slow listener does not delay another thread's shutdown. Nested callbacks own separate scopes. Scopes never cross an await and clear thread roots in a `finally` block.
 
@@ -326,6 +445,21 @@ current entry and the exact node it still owns.
 
 ### Independent key writers
 
+The stripe count and journal capacity are fixed at construction. A cache
+allocates independent key locks on first use. Initialisation holds the
+directory monitor and publishes every owner and growth budget together.
+An idle policy owner cannot block this step. An exclusive operation on
+an empty directory takes the same monitor. If a clock re-enters and
+starts the writers, each enclosing exclusive operation acquires the new
+locks before publication. Later key operations bypass the directory
+monitor. Statistics allocate their counter array on the first nonzero
+increment. Reading an empty snapshot leaves it unallocated. The array
+is installed once under a lock. A writer seeing null rechecks under the
+same lock. Otherwise it uses the array reference directly for the atomic
+update. This relies on the [.NET object assignment guarantee](https://github.com/dotnet/runtime/blob/v8.0.0/docs/design/specs/Memory-model.md#object-assignment)
+and orders no access to unrelated fields. Snapshot readers still use
+acquire reads.
+
 A strong untimed lookup can install or join a pending load even when the
 journal is full. Its placeholder consumes a directory slot and a loader
 reservation. Publication acquires journal space before the value becomes
@@ -341,14 +475,50 @@ entry under its own key lock. Replacement under the same key cannot be
 retired in its place.
 
 Each ring has a captured part and a producer part. The policy owner
-captures all published tails before consuming any of them. The owner
-replays up to 256 available reads before admission and checks the
+captures all published tails before consuming any of them. Journals with
+fewer than 32 slots grant the next half at capture. In a larger journal
+the writer can use every free slot. A captured change keeps its slot
+until the owner finishes retiring victims across all stripes. This
+keeps both batches within the same space bound while the first batch's
+victims still occupy directory slots. An interrupted pass releases
+only the applied prefix. Clear resets every cursor to the same tail.
+
+After a voluntary drain, a refill on the initiating stripe lets the
+current writer serve another batch under the same policy lock. Small
+journals keep one pass. Larger journals stop after 32 batches or at
+the first pass without a refill. Each pass returns capacity.
+
+Without a synchronous listener, the first refill starts a 250 µs
+budget on the maintenance clock. Once it elapses the writer finishes
+the current pass and returns unless a producer is waiting for space.
+The count covers the blocking acquisition after any timed recheck.
+It is a scheduling hint. Only the key owner can use a grant.
+This budget limits optional work between batches. It does not bound
+call latency or affect expiration, cleanup or the write backstop.
+
+A synchronous listener normally limits replay to one pass.
+For size eviction on a buffered stripe that has stopped recycling,
+the writer can retain the detached entries until delivery. It stops
+helping after collecting twice the journal budget or on the first copied
+notification. The current pass always finishes. This applies only to
+strong, untimed mappings with no separate removal listener.
+This limit applies to voluntary help. A cleanup can drain all prior work.
+
+The policy owner unlinks each victim and the key owner retires that
+exact mapping before the operation takes its identity. The operation
+uses the now free policy links in retirement order. Once a notification
+needs a copy, every later notification in the delivery uses a copy too.
+The caller detaches the chain outside all locks, clears each link before
+calling the listener and then dispatches the copies. Nested operations
+cannot extend that chain or acquire a retired entry as a spare.
+
+The owner replays up to 256 available reads before admission and checks the
 adaptive sample at the end of each batch, including inline publication.
 A writer reserves space for up to two changes before mutating. After
 release it can help or arm a shared one-shot 1 ms timer. The deadline
 remains claimed until its callback owns policy, then a CAS disarms it
 before reading published tails. See [ADR 0019](adr/0019-independent-key-writes.md)
-for the cursor protocol and [resource bounds](resource-model.md) for the
+for the original cursor protocol and [resource bounds](resource-model.md) for the
 capacity formula. Continuous writes can race a policy view. Quiescent
 cleanup reconciles all prior publications.
 
@@ -400,15 +570,23 @@ Both inline and buffered writers can fold reads of protected mappings
 in a [bounded FIFO](adr/0022-directory-and-read-replay.md).
 An ordinary offer first pins the identity. The slot id and the generation
 of a recyclable entry occupy disjoint ranges of the same counter word.
-The policy owner assigns and withdraws slots. A reader can only increment
-the exact stamp it observed or offer an ordinary read. An exchange closes
-a count before replay. A racing hit therefore joins this count, retries
-through the ring, or belongs to a later observation of the same permanent
-identity. Only policy observations are lossy. Every four admissions the policy owner
+The policy owner assigns and withdraws slots. Only a successful CAS on
+the observed stamp increments a count. An exchange closes a count before
+replay. A racing hit can also use the ring or join a later observation of
+the same permanent identity. Every four admissions the policy owner
 settles the oldest slot. It can renew an active protected mapping at the
 tail. A full FIFO gives the slot to the newcomer. A worker that just
 replayed writes leaves newly opened slots for subsequent hits. Explicit
 cleanup settles counted hits under the policy gate.
+
+If a writer drains the journals and its own stripe already has another
+batch waiting, the policy marks the current FIFO span. A marked slot
+renewed with at least eight hits counts the first eight in its next turn.
+Further hits in that turn skip the shared counter. The cap expires on
+the next replay unless pressure recurs. Each slot encodes this decision
+in its own stamp. The rule affects only approximate policy feedback.
+Request statistics, expiration and the first promotion still see the
+same accesses.
 
 Outside the plain cold-start path, opening or renewing a protected slot
 requires a run of 256 already protected observations at replay. A window

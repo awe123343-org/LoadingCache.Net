@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Globalization;
+using System.Runtime;
 using System.Runtime.InteropServices;
 using System.Text.Json;
 using FluentAssertions;
@@ -70,6 +71,7 @@ public sealed class FeatureCombinationStabilityTests
                 statistics,
                 seconds,
                 Runtime = RuntimeInformation.FrameworkDescription,
+                ServerGc = GCSettings.IsServerGC,
                 Architecture = RuntimeInformation.ProcessArchitecture.ToString(),
                 CoreModule = typeof(CacheBuilder).Assembly.ManifestModule.ModuleVersionId,
                 TestModule = typeof(FeatureCombinationStabilityTests)

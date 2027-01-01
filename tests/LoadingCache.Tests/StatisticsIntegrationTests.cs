@@ -7,6 +7,37 @@ namespace LoadingCache.Tests;
 public sealed class StatisticsIntegrationTests
 {
     [Test]
+    public void ACustomClockStillMeasuresPrivateCompletionSeparatelyFromTtl()
+    {
+        var clock = new FakeTimeProvider();
+        using var cache = new CacheEngine<int, int>(
+            new CacheEngineOptions<int, int>
+            {
+                MaximumSize = 8,
+                SupportsBulkLoading = false,
+                RecordStatistics = true,
+                TimeProvider = clock,
+                ExpireAfterWrite = TimeSpan.FromSeconds(5),
+                TestHooks = new()
+                {
+                    BeforePolicyChange = () => clock.Advance(TimeSpan.FromSeconds(2)),
+                },
+            }
+        );
+        int result = cache.GetOrAdd(1, key =>
+        {
+            clock.Advance(TimeSpan.FromSeconds(1));
+            return key;
+        });
+        result.Should().Be(1);
+        cache.GetStatistics().TotalLoadTime.Should().Be(TimeSpan.FromSeconds(3));
+        cache.TryGet(1, out _).Should().BeTrue();
+        clock.Advance(TimeSpan.FromSeconds(3));
+        cache.TryGet(1, out _).Should().BeFalse();
+        cache.ReservedLoadCount.Should().Be(0);
+    }
+
+    [Test]
     public void SynchronousLoadingStatisticsSeparateHitsMissesAndLoads()
     {
         int calls = 0;

@@ -96,28 +96,56 @@ public sealed class WindowObservationTests
         policy.AssertInvariants();
     }
 
-    private static WindowTinyLfuEnginePolicy Create(object gate) =>
+    [Test]
+    [Arguments(1024, 4)]
+    [Arguments(8192, 32)]
+    [Arguments(16384, 64)]
+    public void SmallerWindowsReplayTheFirstCounterBeforeItCanBecomeACandidate(
+        int capacity,
+        int span
+    )
+    {
+        var gate = new object();
+        using var policy = Create(gate, capacity);
+        PolicyEntry first = Prime(policy, gate, capacity);
+        policy.OnAccess(first);
+        for (int i = 1; i < span; i++)
+            policy.OnPublish(new PolicyEntry(1), 1);
+        policy.PendingRecentHits.Should().Be(1);
+        policy.OnPublish(new PolicyEntry(1), 1);
+        policy.PendingRecentHits.Should().Be(0);
+        policy.Snapshot(hottest: true, limit: 2).Should().Contain(first);
+        policy.ResidentCount.Should().Be(capacity);
+        policy.AssertInvariants();
+    }
+
+    private static WindowTinyLfuEnginePolicy Create(object gate, int capacity = Capacity) =>
         new(
-            Capacity,
-            Capacity,
+            capacity,
+            capacity,
             static _ => { },
             static () => false,
             null,
             null,
             1,
             64,
+            counters: new(),
             coordinationGate: gate,
             enableColdStart: true,
             deferWriteMaintenance: true,
             unitWeight: true
         );
 
-    private static PolicyEntry Prime(WindowTinyLfuEnginePolicy policy, object gate)
+    private static PolicyEntry Prime(
+        WindowTinyLfuEnginePolicy policy,
+        object gate,
+        int capacity = Capacity
+    )
     {
         lock (gate)
         {
-            policy.TryBeginFillLocked(Capacity).Should().BeTrue();
-            for (int i = 0; i < Capacity; i++)
+            policy.TryBeginFillLocked(capacity).Should().BeTrue();
+            for (int i = 0; i < capacity; i++)
                 policy.FillOneLocked(new PolicyEntry(1));
         }
 

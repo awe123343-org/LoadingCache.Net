@@ -5,15 +5,15 @@ namespace LoadingCache.Expiration;
 /// </summary>
 /// <typeparam name="T">The value associated with timer entries.</typeparam>
 internal readonly struct TimerAdvanceResult<T>
-    where T : notnull
+    where T : class, ITimerItem
 {
-    internal TimerAdvanceResult(IReadOnlyList<IdentityTimerNode<T>> dueNodes, bool hasPending)
+    internal TimerAdvanceResult(IReadOnlyList<T> dueNodes, bool hasPending)
     {
         DueNodes = dueNodes;
         HasPending = hasPending;
     }
 
-    internal IReadOnlyList<IdentityTimerNode<T>> DueNodes { get; }
+    internal IReadOnlyList<T> DueNodes { get; }
 
     internal bool HasPending { get; }
 }

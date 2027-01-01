@@ -40,6 +40,11 @@ internal sealed partial class CacheEngine<TKey, TValue>
                 return;
             }
             stripe.Changes = new Entry?[_stripeCapacity];
+            if (_reuseColdEntriesOnly)
+            {
+                stripe.Spare = null;
+                stripe.SpareCount = 0;
+            }
         }
         stripe.Record(token);
         _testHooks?.AfterPolicyChangeRecorded?.Invoke();
@@ -167,6 +172,28 @@ internal sealed partial class CacheEngine<TKey, TValue>
         return false;
     }
 
+    // A smaller limit can leave the directory and expiration trees at
+    // their lifetime high-water marks. Only compact on explicit changes,
+    // after applying evictions and draining their policy updates.
+    private void TrimAfterReduction()
+    {
+        int estimate = _policy.EstimateFullCount();
+        try
+        {
+            _fixedExpiration?.Trim(estimate);
+            if (_entries.CanTrim(estimate))
+            {
+                using (EnterExclusive())
+                    _entries.Trim(estimate, _testHooks?.BeforeDirectorySwap);
+            }
+        }
+        catch (OutOfMemoryException)
+        {
+            // The reduction has already committed. An index that could
+            // not allocate its smaller buffers can keep the originals.
+        }
+    }
+
     private sealed class EngineEvictionView(CacheEngine<TKey, TValue> engine, bool weighted)
         : IEvictionPolicy<TKey, TValue>
     {
@@ -215,6 +242,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
                 engine.ThrowIfDisposedLocked();
                 if (engine.HasKeyStripes)
                     engine.DrainChanges();
+                long previous = engine._policy.Maximum;
                 engine._policy.SetMaximum(maximum, weighted);
                 if (engine.HasKeyStripes)
                 {
@@ -223,6 +251,8 @@ internal sealed partial class CacheEngine<TKey, TValue>
                     Interlocked.MemoryBarrier();
                     engine.DrainChanges();
                 }
+                if (maximum < previous)
+                    engine.TrimAfterReduction();
             }
 
             evictionScope.Dispatch();

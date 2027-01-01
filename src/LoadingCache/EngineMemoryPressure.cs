@@ -1,5 +1,6 @@
 using JetBrains.Annotations;
 using LoadingCache.Diagnostics;
+using LoadingCache.Policy;
 
 namespace LoadingCache;
 
@@ -14,11 +15,11 @@ internal readonly record struct MemoryPressureDiagnostics(
 internal readonly record struct MemoryPressureCandidate(object Entry, long PublicationRevision);
 
 internal sealed class MemoryPressureSnapshot(
-    long epoch,
+    PolicyOwner epoch,
     IReadOnlyList<MemoryPressureCandidate> candidates
 )
 {
-    internal long Epoch { get; } = epoch;
+    internal PolicyOwner Epoch { get; } = epoch;
 
     internal IReadOnlyList<MemoryPressureCandidate> Candidates { get; } = candidates;
 }
@@ -201,9 +202,9 @@ internal sealed partial class CacheEngine<TKey, TValue>
     where TKey : notnull
     where TValue : notnull
 {
-    internal long GetMemoryPressureEpoch() => Volatile.Read(ref _epoch);
+    internal PolicyOwner GetMemoryPressureEpoch() => Volatile.Read(ref _epoch);
 
-    internal bool IsMemoryPressureEpochCurrent(long sampledEpoch) =>
+    internal bool IsMemoryPressureEpochCurrent(PolicyOwner sampledEpoch) =>
         Volatile.Read(ref _disposed) == 0 && Volatile.Read(ref _epoch) == sampledEpoch;
 
     private MemoryPressureStatistics? GetPublicMemoryPressureStatistics()

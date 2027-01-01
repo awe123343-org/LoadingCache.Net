@@ -7,7 +7,8 @@ if (!GCSettings.IsServerGC)
 
 // Exercise the public engine with the same request generator as PolicyReplay.
 CultureInfo.CurrentCulture = CultureInfo.InvariantCulture;
-bool sustained = args is ["sustained", ..];
+bool cost = args is ["cost", ..];
+bool sustained = cost || args is ["sustained", ..];
 if (sustained)
     args = args[1..];
 int blocks = sustained ? 12 : 3;
@@ -38,6 +39,8 @@ string[] traces = sustained
         "oversized",
         "twoPass",
     ];
+if (cost)
+    traces = [.. traces, "cyclic"];
 string? export = null;
 if (args is ["export", var directory, ..])
 {
@@ -46,7 +49,10 @@ if (args is ["export", var directory, ..])
     args = args[2..];
 }
 if (export is null)
-    Console.WriteLine("capacity,weight,trace,seed,hit,one,two,three,count,totalWeight");
+    Console.WriteLine(
+        "capacity,weight,trace,seed,hit,one,two,three,count,totalWeight"
+            + (cost ? ",requested,loaded,evicted,samples,weightSum,weightPeak" : "")
+    );
 Run(
     int.Parse(args[0], CultureInfo.InvariantCulture),
     args.Skip(1).Select(s => int.Parse(s, CultureInfo.InvariantCulture)).ToArray()
@@ -58,7 +64,7 @@ void Run(int n, int[] seeds)
     {
         using var shape = File.Open(Path.Combine(export, "shape.txt"), FileMode.CreateNew);
         using var writer = new StreamWriter(shape);
-        writer.WriteLine($"{n} {blocks}");
+        writer.WriteLine($"{n} {blocks}" + (cost ? " cost" : ""));
     }
     foreach (string feature in features)
     foreach (string trace in traces)
@@ -78,7 +84,7 @@ void Run(int n, int[] seeds)
     }
 }
 
-static void Replay(int n, string feature, string trace, int seed, int blocks)
+void Replay(int n, string feature, string trace, int seed, int blocks)
 {
     int budget = feature == "wide" ? 3 * n : 2 * n;
     using var cache = CacheBuilder
@@ -88,10 +94,17 @@ static void Replay(int n, string feature, string trace, int seed, int blocks)
     var rng = new Random(seed);
     int[] phase = new int[blocks];
     int length = n * 4;
+    long requested = 0;
+    long loaded = 0;
+    long weightSum = 0;
+    long weightPeak = 0;
+    int samples = 0;
     for (int index = 0; index < length * blocks; index++)
     {
         int p = index / length;
         int id = Request(n, trace, index, rng);
+        int weight = cost ? Weight(id, feature) : 0;
+        requested += weight;
         if (cache.TryGet(id, out int found))
         {
             if (found != id)
@@ -99,7 +112,19 @@ static void Replay(int n, string feature, string trace, int seed, int blocks)
             phase[p]++;
         }
         else
+        {
+            loaded += weight;
             cache.Put(id, id);
+        }
+        // After the cold block, sample weight still outstanding. This
+        // includes evictions whose statistics have yet to be recorded.
+        if (cost && p > 0 && (index & 1023) == 1023)
+        {
+            long outstanding = loaded - cache.Statistics.EvictedWeight;
+            weightSum += outstanding;
+            weightPeak = Math.Max(weightPeak, outstanding);
+            samples++;
+        }
     }
     cache.CleanUp();
     var current = cache.Policy.Eviction.Coldest(2 * n);
@@ -114,6 +139,7 @@ static void Replay(int n, string feature, string trace, int seed, int blocks)
         || stats.Hits + stats.Misses != blocks * length
         || stats.MaintenanceFaults != 0
         || stats.WriteBufferBacklog != 0
+        || (cost && loaded - stats.EvictedWeight != wt)
     )
         throw new InvalidOperationException();
     int late = blocks == 3 ? 2 : 4;
@@ -122,6 +148,11 @@ static void Replay(int n, string feature, string trace, int seed, int blocks)
     double last = phase[late..].Average() * rate;
     Console.WriteLine(
         $"{n},{feature},{trace},{seed},{phase.Average() * rate:F3},{phase[0] * rate:F3},{middle:F3},{last:F3},{current.Count},{wt}"
+            + (
+                cost
+                    ? $",{requested},{loaded},{stats.EvictedWeight},{samples},{weightSum},{weightPeak}"
+                    : ""
+            )
     );
 }
 

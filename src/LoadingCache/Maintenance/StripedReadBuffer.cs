@@ -59,17 +59,10 @@ internal sealed class StripedReadBuffer<TEvent> : IDisposable
 {
     private static readonly RingBuffer?[] DisposedTable = [];
     private const int LocalityStripeLimit = 4;
-    private const int DroppedFullOffset = 15;
-    private const int DroppedFailedOffset = 16;
-
-    // Place each pair at offsets 15 and 16 in a 256-byte shard. Keep both
-    // counters away from adjacent shards and the frequently read array length.
-    private const int DropCounterStride = 32;
 
     private readonly int _maximumStripes;
     private readonly int _stripeCapacity;
-    private readonly bool _recordStatistics;
-    private readonly long[]? _dropCounters;
+    private readonly StripedCacheCounters? _dropCounters;
     private long[]? _testingEnqueued;
     private long[]? _testingDequeued;
     private long[]? _testingDroppedFull;
@@ -97,6 +90,10 @@ internal sealed class StripedReadBuffer<TEvent> : IDisposable
     private Action? _beforePublishForTesting;
 
     internal StripedReadBuffer(int stripeCount, int stripeCapacity, bool recordStatistics = true)
+        : this(stripeCount, stripeCapacity, recordStatistics ? new StripedCacheCounters() : null)
+    { }
+
+    internal StripedReadBuffer(int stripeCount, int stripeCapacity, StripedCacheCounters? counters)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(stripeCount);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(stripeCapacity);
@@ -119,14 +116,7 @@ internal sealed class StripedReadBuffer<TEvent> : IDisposable
 
         _maximumStripes = stripeCount;
         _stripeCapacity = stripeCapacity;
-        _recordStatistics = recordStatistics;
-        if (recordStatistics)
-        {
-            _dropCounters = new long[
-                StripedCacheCounters.NormalizeStripeCount(Environment.ProcessorCount)
-                    * DropCounterStride
-            ];
-        }
+        _dropCounters = counters;
     }
 
     /// <summary>
@@ -145,10 +135,7 @@ internal sealed class StripedReadBuffer<TEvent> : IDisposable
         long pause = Volatile.Read(ref _admission);
         if (pause == AllFull || (pause != 0 && pause == ReadBufferThreadProbe.FullPause))
         {
-            if (_recordStatistics)
-            {
-                RecordDrop(_dropCounters!, DroppedFullOffset);
-            }
+            _dropCounters?.Add(CacheCounterKind.DroppedFull);
             return ReadBufferOfferResult.Full;
         }
 
@@ -166,8 +153,7 @@ internal sealed class StripedReadBuffer<TEvent> : IDisposable
     {
         if (count <= 0 || _dropCounters is not { } counters)
             return;
-        int stripe = Environment.CurrentManagedThreadId & (counters.Length / DropCounterStride - 1);
-        SaturatingAdd(ref counters[stripe * DropCounterStride + DroppedFullOffset], count);
+        counters.Add(CacheCounterKind.DroppedFull, count);
     }
 
     // The producer that requests maintenance or the worker that defers it
@@ -306,7 +292,7 @@ internal sealed class StripedReadBuffer<TEvent> : IDisposable
     {
         if (pause == Closed)
         {
-            if (_recordStatistics)
+            if (_dropCounters is not null)
             {
                 SaturatingIncrement(ref _droppedShutdown);
             }
@@ -345,9 +331,9 @@ internal sealed class StripedReadBuffer<TEvent> : IDisposable
             increment,
             wasUncontended
         );
-        if (_recordStatistics && retry == ReadBufferOfferResult.Failed)
+        if (_dropCounters is not null && retry == ReadBufferOfferResult.Failed)
         {
-            RecordDrop(_dropCounters!, DroppedFailedOffset);
+            _dropCounters.Add(CacheCounterKind.DroppedFailed);
         }
 
         return retry;
@@ -355,7 +341,7 @@ internal sealed class StripedReadBuffer<TEvent> : IDisposable
 
     internal int StripeCountForTesting => Volatile.Read(ref _table)?.Length ?? 0;
 
-    internal int DiagnosticStripeCountForTesting => _dropCounters?.Length / DropCounterStride ?? 0;
+    internal int DiagnosticStripeCountForTesting => _dropCounters?.StripeCount ?? 0;
 
     internal void AddDropStatisticsForTesting(
         int stripeIndex,
@@ -368,9 +354,12 @@ internal sealed class StripedReadBuffer<TEvent> : IDisposable
             throw new ArgumentOutOfRangeException(nameof(stripeIndex));
         }
 
-        int start = stripeIndex * DropCounterStride;
-        AddNonNegativeForTesting(ref _dropCounters[start + DroppedFullOffset], droppedFull);
-        AddNonNegativeForTesting(ref _dropCounters[start + DroppedFailedOffset], droppedFailed);
+        _dropCounters.AddToStripeForTesting(stripeIndex, CacheCounterKind.DroppedFull, droppedFull);
+        _dropCounters.AddToStripeForTesting(
+            stripeIndex,
+            CacheCounterKind.DroppedFailed,
+            droppedFailed
+        );
     }
 
     internal void SetHooksForTesting(Action? beforeReserve, Action? beforePublish)
@@ -401,17 +390,9 @@ internal sealed class StripedReadBuffer<TEvent> : IDisposable
 
         EndPause();
         Volatile.Read(ref table[0])!.SetCounterForTesting(counter);
-        if (_dropCounters is null)
-        {
-            return;
-        }
 
-        // Counter-wrap tests reset a quiescent first ring. Its full-drop accounting now
-        // lives in the shared shards; failed-offer history is not part of the ring reset.
-        for (int start = 0; start < _dropCounters.Length; start += DropCounterStride)
-        {
-            Volatile.Write(ref _dropCounters[start + DroppedFullOffset], 0);
-        }
+        // The quiescent ring reset does not clear failed-offer history.
+        _dropCounters?.ResetForTesting(CacheCounterKind.DroppedFull);
     }
 
     internal void SetForcedCasFailuresForTesting(int failures)
@@ -610,23 +591,9 @@ internal sealed class StripedReadBuffer<TEvent> : IDisposable
         long queued = 0;
         long enqueued = 0;
         long dequeued = 0;
-        long droppedFull = 0;
-        long droppedFailed = 0;
+        long droppedFull = _dropCounters?.Read(CacheCounterKind.DroppedFull) ?? 0;
+        long droppedFailed = _dropCounters?.Read(CacheCounterKind.DroppedFailed) ?? 0;
         long droppedShutdown = Volatile.Read(ref _droppedShutdown);
-        if (_dropCounters is not null)
-        {
-            for (int start = 0; start < _dropCounters.Length; start += DropCounterStride)
-            {
-                droppedFull = SaturatingAdd(
-                    droppedFull,
-                    SaturatingCounter.Read(ref _dropCounters[start + DroppedFullOffset])
-                );
-                droppedFailed = SaturatingAdd(
-                    droppedFailed,
-                    SaturatingCounter.Read(ref _dropCounters[start + DroppedFailedOffset])
-                );
-            }
-        }
 
         RingBuffer?[]? table = Volatile.Read(ref _table);
         afterTableCaptureForTesting?.Invoke();
@@ -753,7 +720,7 @@ internal sealed class StripedReadBuffer<TEvent> : IDisposable
         {
             if (IsDisposed)
             {
-                if (_recordStatistics)
+                if (_dropCounters is not null)
                 {
                     SaturatingIncrement(ref _droppedShutdown);
                 }
@@ -784,7 +751,6 @@ internal sealed class StripedReadBuffer<TEvent> : IDisposable
                                 RingBuffer created = new(
                                     _stripeCapacity,
                                     value,
-                                    _recordStatistics,
                                     _dropCounters,
                                     Volatile.Read(ref _beforeReserveForTesting),
                                     Volatile.Read(ref _beforePublishForTesting)
@@ -878,7 +844,6 @@ internal sealed class StripedReadBuffer<TEvent> : IDisposable
                     RingBuffer initializedRing = new(
                         _stripeCapacity,
                         value,
-                        _recordStatistics,
                         _dropCounters,
                         Volatile.Read(ref _beforeReserveForTesting),
                         Volatile.Read(ref _beforePublishForTesting)
@@ -914,7 +879,7 @@ internal sealed class StripedReadBuffer<TEvent> : IDisposable
             return ReadBufferOfferResult.Failed;
         }
 
-        if (_recordStatistics)
+        if (_dropCounters is not null)
         {
             SaturatingIncrement(ref _droppedShutdown);
         }
@@ -976,13 +941,6 @@ internal sealed class StripedReadBuffer<TEvent> : IDisposable
 
     private static void SaturatingIncrement(ref long location) => SaturatingAdd(ref location, 1);
 
-    private static void RecordDrop(long[] counters, int offset)
-    {
-        int mask = counters.Length / DropCounterStride - 1;
-        int stripe = Environment.CurrentManagedThreadId & mask;
-        SaturatingCounter.Increment(ref counters[stripe * DropCounterStride + offset]);
-    }
-
     private static void SaturatingAdd(ref long location, long delta)
     {
         if (delta <= 0)
@@ -1014,8 +972,7 @@ internal sealed class StripedReadBuffer<TEvent> : IDisposable
         private Slot[]? _slots;
         private readonly int _capacity;
         private readonly int _mask;
-        private readonly bool _recordStatistics;
-        private readonly long[]? _dropCounters;
+        private readonly StripedCacheCounters? _dropCounters;
         private Action? _beforeReserveForTesting;
         private Action? _beforePublishForTesting;
         private Action<Action>? _afterShutdownSnapshotForTesting;
@@ -1032,15 +989,13 @@ internal sealed class StripedReadBuffer<TEvent> : IDisposable
         internal RingBuffer(
             int capacity,
             TEvent value,
-            bool recordStatistics,
-            long[]? dropCounters,
+            StripedCacheCounters? dropCounters,
             Action? beforeReserveForTesting = null,
             Action? beforePublishForTesting = null
         )
         {
             _capacity = capacity;
             _mask = capacity - 1;
-            _recordStatistics = recordStatistics;
             _dropCounters = dropCounters;
             _beforeReserveForTesting = beforeReserveForTesting;
             _beforePublishForTesting = beforePublishForTesting;
@@ -1137,7 +1092,7 @@ internal sealed class StripedReadBuffer<TEvent> : IDisposable
         {
             if (Volatile.Read(ref _disposed) != 0)
             {
-                if (_recordStatistics)
+                if (_dropCounters is not null)
                 {
                     SaturatingIncrement(ref _droppedShutdown);
                 }
@@ -1151,10 +1106,7 @@ internal sealed class StripedReadBuffer<TEvent> : IDisposable
                 return OfferAvailable(value, tail);
             }
 
-            if (_recordStatistics)
-            {
-                RecordDrop(_dropCounters!, DroppedFullOffset);
-            }
+            _dropCounters?.Add(CacheCounterKind.DroppedFull);
             return ReadBufferOfferResult.Full;
         }
 
@@ -1164,7 +1116,7 @@ internal sealed class StripedReadBuffer<TEvent> : IDisposable
             Slot[]? slots = Volatile.Read(ref _slots);
             if (slots is null)
             {
-                if (_recordStatistics)
+                if (_dropCounters is not null)
                 {
                     SaturatingIncrement(ref _droppedShutdown);
                 }
@@ -1219,7 +1171,7 @@ internal sealed class StripedReadBuffer<TEvent> : IDisposable
             // Keep the measured statistics-disabled fast path; do not rearrange the guarded single shutdown-drop claim (ADR 0014).
             // ReSharper disable once InvertIf
             if (
-                _recordStatistics
+                _dropCounters is not null
                 // A producer can be delayed after its event was consumed. In a one-slot
                 // ring the next free sequence equals that old publication's sequence.
                 && unchecked((ulong)(tail - Volatile.Read(ref _readCounter))) < (ulong)_capacity
@@ -1261,7 +1213,7 @@ internal sealed class StripedReadBuffer<TEvent> : IDisposable
             slot.Value = default!;
             Volatile.Write(ref slot.Sequence, unchecked(head + _capacity));
             Volatile.Write(ref _readCounter, unchecked(head + 1));
-            if (_recordStatistics)
+            if (_dropCounters is not null)
             {
                 Volatile.Write(ref _dequeued, SaturatingAdd(_dequeued, 1));
             }
@@ -1312,7 +1264,7 @@ internal sealed class StripedReadBuffer<TEvent> : IDisposable
                 // The single consumer releases capacity once per bounded batch, including the
                 // consumed prefix when a callback throws. Producers never wait for this update.
                 Volatile.Write(ref _readCounter, head);
-                if (_recordStatistics)
+                if (_dropCounters is not null)
                 {
                     Volatile.Write(ref _dequeued, SaturatingAdd(_dequeued, drained));
                 }
@@ -1361,7 +1313,7 @@ internal sealed class StripedReadBuffer<TEvent> : IDisposable
         {
             get
             {
-                if (!_recordStatistics)
+                if (_dropCounters is null)
                 {
                     return 0;
                 }
@@ -1449,7 +1401,7 @@ internal sealed class StripedReadBuffer<TEvent> : IDisposable
                 slots[index].Value = default!;
             }
 
-            if (!_recordStatistics)
+            if (_dropCounters is null)
             {
                 return;
             }

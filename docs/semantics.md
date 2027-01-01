@@ -55,7 +55,10 @@ Expired/collected read cleanup must revalidate entry identity, observed publicat
 
 Single-flight means one current flight per cache instance, comparer-equal key and generation. Invalidation, clear or replacement can leave old and new loaders running concurrently, but only the current owner can publish. Installing a placeholder does not give its creator exclusive responsibility for starting it: a joiner can help start the flight exactly once. Loader side effects never belong inside a potentially repeated `ConcurrentDictionary.GetOrAdd` factory.
 
-Caller tokens cancel only that caller's wait, using a detached waiting scope such as `Task.WaitAsync`. They are not forwarded as the shared loader token. Even if every waiter cancels, shared work may finish and populate the cache. Wait registrations are released when waiting ends. The loader token belongs to cache lifetime and optional load timeout.
+Cancellation detaches the caller's wait. Wait registrations are released
+when waiting ends. The shared loader receives a cache-owned token tied
+to lifetime and optional timeout. Even if all callers cancel, the load
+may complete and populate the cache.
 
 Success publication and failure removal check disposed state, epoch, exact entry and flight ownership in the same critical section. Internal identity is reference identity, not value equality. `Put`, `Invalidate` or `Clear` may occur between publication and promise completion.
 
@@ -71,7 +74,7 @@ valid. Sync and async callers share terminal state through the same
 protocol. A call returning `ValueTask` may be awaited only once.
 
 `ReservedLoadCount` includes installed, running and finalising work. A bulk
-group counts once. A synchronous installer reserves capacity even when
+group counts once. An installer reserves capacity even when
 no other caller needs a shared completion. Joining that load does not
 charge a second permit. `Statistics.InFlightLoads` counts executions
 from the start claim until the engine records completion. A publication
@@ -116,9 +119,19 @@ Pending loads do not consume resident capacity and ordinary capacity eviction do
 
 Disposal rejects new operations with `ObjectDisposedException`, attempts to terminate active promises with that exception, and starts cache-owned cancellation outside locks. A concurrent loader outcome may win promise completion, but cannot publish after closure. All `DisposeAsync` calls share bookkeeping completion: active-snapshot promises are terminal and cancellation has begun before return. It does not await arbitrary loaders/token callbacks. Concurrent synchronous disposal guarantees closure but may return before the first caller finishes teardown; it does not block on async work.
 
-Backend terminal ownership is separate from promise completion. A bulk group's bounded completion gate completes all owned-key promises and its owner promise consistently; shutdown can win while a backend owner is blocked in a listener. The gate performs only internal signalling, not callbacks, timer disposal or engine retirement. Reservations remain until actual retirement conditions hold.
+One outcome wins for all the keys owned by a bulk group. The group
+selects the outcome under its lock and delivers it outside the lock,
+with sibling promises first. Shutdown can win while the loader is
+blocked in a listener or help deliver a previously selected outcome.
 
-Finalisation retains the active registry through timer/CTS cleanup attempts and promise notification. A timeout with no running backend may still need that registry so disposal can find its pending promise. Ordinary completion coordinates terminal signalling with reservation removal, so the next immediate distinct load is not rejected by an already completed ordinary reservation. Timer-disposal exceptions are secondary infrastructure failures: counted in `MaintenanceFaults` when enabled, without replacing the loader outcome or rolling back a valid/newer publication. They do not prove a custom provider released its resources.
+Timer and cancellation cleanup keep their registry ownership until
+the required attempts finish. A timeout with no running backend may
+still need that registry so disposal can find its pending promise.
+Ordinary single-key completion commits the outcome and returns
+capacity together under key ownership. A continuation can start a
+distinct load even while other waiters are still being notified.
+
+Timer-disposal exceptions are secondary infrastructure failures: counted in `MaintenanceFaults` when enabled, without replacing the loader outcome or rolling back a valid/newer publication. They do not prove a custom provider released its resources.
 
 Bulk failure removes only its pending owners or exact entry/revision publications. Publication ownership is recorded before clearing the flight or performing fallible initialisation, allowing partial initialisation to be cleaned up and retried without deleting newer refreshes or explicit values. Refresh rollback restores the old data/deadline using a _new_ revision and snapshot identity, preventing ABA.
 
@@ -200,6 +213,8 @@ Removal listeners run asynchronously. Full queues, rejected schedules and shutdo
 Statistics default off. Enabled counters are bounded, striped and saturating; gauges reflect real ownership. Pre-cancelled/invalid/disposed calls do not count. Fresh `Get`/`TryGet` count hits; absent/pending/expired reads count misses. One hundred callers sharing a new flight can produce 100 misses, one load and 99 coalesced waiters. Caller cancellation is not loader cancellation. Successful invalidated work remains a load success. Clear does not reset lifetime counters.
 
 `LoadsStarted`, outcomes and total load time count actual delegate invocations. Manual `PutTask` does not invent one, although a cache-owned deadline can still count a timeout. Explicit refresh uses refresh counters; joining a flight also records miss/coalescing. Bulk request counts are per deduplicated requested key, backend counts per invocation. `Evictions` counts capacity removals (size/weight/memory pressure), with other causes separate.
+
+Total load time estimates backend work. For a successful unshared load that completes synchronously on the system clock, the end sample follows the loader, weigher and expiry callbacks. It also starts the value's age, before waiting for publication. Shared completions and custom clocks can include publication work. Measure caller latency separately.
 
 Disabled public cumulative counters are zero; in-flight/backlog gauges remain meaningful. Metrics-only mode may maintain internal counters while public cumulative statistics stay hidden. `InFlightLoads` excludes unstarted reservations and cleanup after execution retirement. Use the reservation count to check outstanding work. Read/write backlog is approximate and includes pending recent hits. Full reliable writes drain and retry without silently dropping events. Read drop totals combine terminal Full/Failed/Shutdown once, not each CAS retry. Snapshot aggregation avoids double-counting rings shared across expanded tables. Zero hidden counters do not mean no read events were dropped. Labels contain bounded cache/cause/status dimensions, never keys, tenants or content.
 

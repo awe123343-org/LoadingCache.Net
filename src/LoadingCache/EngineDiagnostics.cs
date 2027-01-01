@@ -10,7 +10,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
     where TKey : notnull
     where TValue : notnull
 {
-    private StripedCacheCounters? _counters;
+    private readonly StripedCacheCounters? _counters;
     private EngineMetrics? _metrics;
     private BoundedNotificationDispatcher<RemovalNotification<TKey, TValue>>? _listenerDispatcher;
     private Action<RemovalNotification<TKey, TValue>>? _evictionListener;
@@ -25,11 +25,6 @@ internal sealed partial class CacheEngine<TKey, TValue>
 
     private void InitializeDiagnostics(CacheEngineOptions<TKey, TValue> options)
     {
-        if (_recordStatistics || options.EnableMetrics)
-        {
-            _counters = new StripedCacheCounters();
-        }
-
         _evictionListener = options.EvictionListener;
         if (options.RemovalListener is not null || _evictionListener is not null)
         {
@@ -83,7 +78,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
         get
         {
             int result = 0;
-            foreach (var stripe in _stripes)
+            foreach (var stripe in Volatile.Read(ref _stripes))
                 result += Volatile.Read(ref stripe.Running);
             return result;
         }
@@ -143,7 +138,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
             }
             return new(
                 baseStats.IsDisposed,
-                _stripeCapacity * _stripes.Length,
+                _stripeCapacity * _entries.WriterCount,
                 backlog,
                 offered,
                 applied,
@@ -156,7 +151,8 @@ internal sealed partial class CacheEngine<TKey, TValue>
 
     private CacheStatistics GetStatisticsSnapshot(bool exposeCounters)
     {
-        CacheCounterSnapshot counters = _counters?.Snapshot() ?? default;
+        CacheCounterSnapshot counters =
+            exposeCounters && _counters is not null ? _counters.Snapshot() : default;
         ReadBufferStatistics readBuffer = _policy.GetReadBufferStatistics();
         WriteBufferStatistics writeBuffer = ChangesSnapshot();
         MaintenanceStatistics maintenance = _maintenanceCoordinator.GetStatistics();
@@ -167,54 +163,49 @@ internal sealed partial class CacheEngine<TKey, TValue>
 
         // The removal causes partition the evictions. Derive both totals
         // from this sample instead of updating redundant hot counters.
-        long evictions = exposeCounters
-            ? SaturatingAdd(
-                counters[CacheCounterKind.MemoryPressureRemovals],
-                SaturatingAdd(
-                    counters[CacheCounterKind.SizeRemovals],
-                    counters[CacheCounterKind.WeightRemovals]
-                )
+        long evictions = SaturatingAdd(
+            counters[CacheCounterKind.MemoryPressureRemovals],
+            SaturatingAdd(
+                counters[CacheCounterKind.SizeRemovals],
+                counters[CacheCounterKind.WeightRemovals]
             )
-            : 0;
-        long evictedWeight =
-            exposeCounters && _weigher is not null
-                ? counters[CacheCounterKind.EvictedWeight]
-                : evictions;
+        );
+        long evictedWeight = _weigher is not null
+            ? counters[CacheCounterKind.EvictedWeight]
+            : evictions;
         return new CacheStatistics(
-            exposeCounters ? counters[CacheCounterKind.Hits] : 0,
-            exposeCounters ? counters[CacheCounterKind.Misses] : 0,
-            exposeCounters ? counters[CacheCounterKind.LoadsStarted] : 0,
-            exposeCounters ? counters[CacheCounterKind.LoadSuccesses] : 0,
-            exposeCounters ? counters[CacheCounterKind.LoadFailures] : 0,
-            exposeCounters ? counters[CacheCounterKind.LoadCancellations] : 0,
-            exposeCounters ? counters[CacheCounterKind.LoadTimeouts] : 0,
-            exposeCounters ? counters[CacheCounterKind.CoalescedWaiters] : 0,
+            counters[CacheCounterKind.Hits],
+            counters[CacheCounterKind.Misses],
+            counters[CacheCounterKind.LoadsStarted],
+            counters[CacheCounterKind.LoadSuccesses],
+            counters[CacheCounterKind.LoadFailures],
+            counters[CacheCounterKind.LoadCancellations],
+            counters[CacheCounterKind.LoadTimeouts],
+            counters[CacheCounterKind.CoalescedWaiters],
             evictions,
             RunningLoadCount,
-            exposeCounters ? counters[CacheCounterKind.TotalLoadTimeTicks] : 0,
-            exposeCounters ? counters[CacheCounterKind.BulkLoads] : 0,
-            exposeCounters ? counters[CacheCounterKind.RefreshAttempts] : 0,
-            exposeCounters ? counters[CacheCounterKind.RefreshSuccesses] : 0,
-            exposeCounters ? counters[CacheCounterKind.RefreshFailures] : 0,
-            exposeCounters ? counters[CacheCounterKind.RefreshSkipped] : 0,
-            exposeCounters ? counters[CacheCounterKind.RefreshBackoff] : 0,
-            exposeCounters ? counters[CacheCounterKind.LoadRejections] : 0,
+            counters[CacheCounterKind.TotalLoadTimeTicks],
+            counters[CacheCounterKind.BulkLoads],
+            counters[CacheCounterKind.RefreshAttempts],
+            counters[CacheCounterKind.RefreshSuccesses],
+            counters[CacheCounterKind.RefreshFailures],
+            counters[CacheCounterKind.RefreshSkipped],
+            counters[CacheCounterKind.RefreshBackoff],
+            counters[CacheCounterKind.LoadRejections],
             evictedWeight,
-            exposeCounters ? counters[CacheCounterKind.Collected] : 0,
-            exposeCounters ? counters[CacheCounterKind.ExplicitRemovals] : 0,
-            exposeCounters ? counters[CacheCounterKind.ReplacedRemovals] : 0,
-            exposeCounters ? counters[CacheCounterKind.ExpiredRemovals] : 0,
-            exposeCounters ? counters[CacheCounterKind.ClearedRemovals] : 0,
-            exposeCounters ? counters[CacheCounterKind.SizeRemovals] : 0,
-            exposeCounters ? counters[CacheCounterKind.WeightRemovals] : 0,
-            exposeCounters ? counters[CacheCounterKind.MemoryPressureRemovals] : 0,
+            counters[CacheCounterKind.Collected],
+            counters[CacheCounterKind.ExplicitRemovals],
+            counters[CacheCounterKind.ReplacedRemovals],
+            counters[CacheCounterKind.ExpiredRemovals],
+            counters[CacheCounterKind.ClearedRemovals],
+            counters[CacheCounterKind.SizeRemovals],
+            counters[CacheCounterKind.WeightRemovals],
+            counters[CacheCounterKind.MemoryPressureRemovals],
             notifications.Dropped,
-            exposeCounters
-                ? SaturatingAdd(
-                    counters[CacheCounterKind.ListenerFailures],
-                    notifications.HandlerFailures
-                )
-                : 0,
+            SaturatingAdd(
+                counters[CacheCounterKind.ListenerFailures],
+                notifications.HandlerFailures
+            ),
             SaturatingAdd(
                 SaturatingAdd(readBuffer.Queued, writeBuffer.Queued),
                 _policy.PendingRecentHits + PendingChangeHits()
@@ -254,7 +245,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
         }
 
         flight.LoadStartTimestamp = _timeProvider.GetTimestamp();
-        Volatile.Write(ref flight.StatisticsStarted, 1);
+        Volatile.Write(ref flight.StatisticsStarted, true);
         RecordCounter(CacheCounterKind.LoadsStarted);
         if (flight.IsRefresh)
         {
@@ -280,7 +271,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
             return false;
         }
 
-        if (Volatile.Read(ref flight.StatisticsStarted) == 0)
+        if (!Volatile.Read(ref flight.StatisticsStarted))
         {
             return false;
         }
@@ -294,11 +285,11 @@ internal sealed partial class CacheEngine<TKey, TValue>
         return true;
     }
 
-    private void RecordDuration(long start)
+    private void RecordDuration(long start, long? end = null)
     {
         try
         {
-            long now = _timeProvider.GetTimestamp();
+            long now = end ?? _timeProvider.GetTimestamp();
             TimeSpan elapsed = _timeProvider.GetElapsedTime(start, now);
             if (elapsed >= TimeSpan.Zero)
             {
@@ -422,16 +413,74 @@ internal sealed partial class CacheEngine<TKey, TValue>
 
         internal EvictionScope? Parent { get; set; }
 
+        // A task view or refresh can arrive between the ready store
+        // and the last synchronous callback. Only that observer needs
+        // a promise. It transfers the pending reservation under the key.
+        internal AsyncFlight? Observer { get; private set; }
+
+        internal Task<TValue> GetTaskLocked(Entry entry)
+        {
+            System.Diagnostics.Debug.Assert(Monitor.IsEntered(Owner!.KeyOwner(entry.Hash)));
+            if (Observer is null)
+            {
+                Observer = new AsyncFlight(entry.StrongKey, entry.Epoch, null)
+                {
+                    TerminalClaimed = 1,
+                };
+                Owner!.RegisterPrivateObserverLocked(entry, Observer);
+            }
+            return Observer.SharedTask;
+        }
+
         // A callback can run other operations of this cache, which then use
         // scopes of their own. This one must not keep the cache alive.
         internal void Release()
         {
             Owner = null;
             Parent = null;
+            Observer = null;
             _spareEvictionScope = this;
         }
 
-        internal bool HasPending => _notifications is { Count: > 0 };
+        // A buffered size eviction has already detached these entries
+        // from both the directory and policy. Their links can serve one
+        // delivery. Drop each link before handing control to user code.
+        private Entry? _first;
+        private Entry? _last;
+        private int _captured;
+
+        private bool HasCopies => _notifications is { Count: > 0 };
+        internal bool HasPending => _first is not null || HasCopies;
+
+        // One ordinary notification changes the rest of this scope to
+        // snapshots, preserving delivery order across both representations.
+        internal bool TryCapture(Entry retired)
+        {
+            if (HasCopies || _captured == 3 * MaxConcurrentWriteCapacity)
+                return false;
+            retired.KeepIdentityLocked();
+            retired.RemovalNotified = true;
+            if (_last is { } previous)
+                previous.Next = retired;
+            else
+                _first = retired;
+            _last = retired;
+            _captured++;
+            return true;
+        }
+
+        // Stop after two journals. A final batch may carry up to a
+        // third one. The hard limit above also covers unrelated drains.
+        internal bool CanContinue(CacheEngine<TKey, TValue> owner) =>
+            ReferenceEquals(Owner, owner)
+            && _captured > 0
+            && !HasCopies
+            && _captured
+                < 2
+                    * Math.Min(
+                        owner._stripeCapacity * owner._stripes.Length,
+                        MaxConcurrentWriteCapacity
+                    );
 
         internal void Add(RemovalNotification<TKey, TValue> notification) =>
             (
@@ -444,6 +493,26 @@ internal sealed partial class CacheEngine<TKey, TValue>
             if (restore)
             {
                 _currentEvictionScope = Parent;
+            }
+
+            if (_first is { } item)
+            {
+                _first = _last = null;
+                _captured = 0;
+                while (item is not null)
+                {
+                    var next = (Entry?)item.Next;
+                    item.Next = null;
+                    Owner!.DispatchSynchronousEviction(
+                        new(
+                            item.StrongKey,
+                            item.ImmutableStrongValue,
+                            RemovalCause.Size,
+                            item.ResidentWeight
+                        )
+                    );
+                    item = next;
+                }
             }
 
             if (_notifications is { Count: > 0 } notifications)
@@ -490,6 +559,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
         EvictionScope? scope
     ) : IDisposable
     {
+        internal EvictionScope? PendingDelivery => scope;
         internal bool HasPending => scope is not null && scope.HasPending;
 
         internal void Dispatch(bool force = false)

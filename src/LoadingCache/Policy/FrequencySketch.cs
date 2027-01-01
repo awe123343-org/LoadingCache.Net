@@ -1,5 +1,6 @@
 using System.Numerics;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 
 namespace LoadingCache.Policy;
 
@@ -17,6 +18,7 @@ internal sealed class FrequencySketch
     private const int CounterMask = 0xF;
     private const int WordsPerBlock = 8;
     private const int MaximumTableLength = 1 << 20;
+    private const int SparseDivisor = 32;
 
     // Keep the four word pairs together. One indexed block lookup
     // establishes the bounds of all four constant lane offsets.
@@ -27,22 +29,24 @@ internal sealed class FrequencySketch
     }
 
     private readonly uint _seed;
+    private int _blockCount;
     private Block[]? _table;
+    private Dictionary<int, Block>? _partial;
 
     internal FrequencySketch(uint seed)
     {
         _seed = seed;
     }
 
-    internal int Capacity => (_table?.Length ?? 0) * WordsPerBlock;
+    internal int Capacity => _blockCount * WordsPerBlock;
 
-    internal bool IsInitialized => Volatile.Read(ref _table) is not null;
+    internal bool IsInitialized => Volatile.Read(ref _blockCount) != 0;
 
     internal long SampleSize { get; private set; }
 
     internal long SampleCount { get; private set; }
 
-    internal void EnsureCapacity(long estimatedEntries)
+    internal void EnsureCapacity(long estimatedEntries, int residentCount = 0)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(estimatedEntries);
 
@@ -59,10 +63,37 @@ internal sealed class FrequencySketch
             return;
         }
 
-        Block[] table = new Block[tableLength / WordsPerBlock];
+        // A weight or time bound can initialise the sketch before the first
+        // admission. Preserve the final hash mask from that first sample.
+        // Small tables and caches already past the crossover start dense.
+        int blocks = tableLength / WordsPerBlock;
+        bool sparse = tableLength > 8192 && residentCount < blocks / SparseDivisor;
+        var table = sparse ? null : new Block[blocks];
+        _partial = sparse ? new Dictionary<int, Block>() : null;
         SampleSize = sampleSize;
         SampleCount = 0;
-        Volatile.Write(ref _table, table);
+        _table = table;
+        Volatile.Write(ref _blockCount, blocks);
+    }
+
+    // Only the policy owner accesses counters. Limit both temporary
+    // storage and the copy to one block per 32 in the final array.
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private ref Block GetPartialBlock(uint hash, bool insert)
+    {
+        int index = (int)(hash & (uint)(_blockCount - 1));
+        var partial = _partial!;
+        if (!insert)
+            return ref CollectionsMarshal.GetValueRefOrNullRef(partial, index);
+        if (partial.Count < _blockCount / SparseDivisor)
+            return ref CollectionsMarshal.GetValueRefOrAddDefault(partial, index, out _);
+
+        var table = new Block[_blockCount];
+        foreach (var pair in partial)
+            table[pair.Key] = pair.Value;
+        _table = table;
+        _partial = null;
+        return ref table[index];
     }
 
     internal void ResetSampleCount()
@@ -74,14 +105,20 @@ internal sealed class FrequencySketch
     internal int Frequency(uint hash)
     {
         Block[]? table = _table;
-        if (table is null)
+        if (table is null && _partial is null)
         {
             return 0;
         }
 
         uint blockHash = Spread(hash ^ _seed);
         uint counterHash = Rehash(blockHash);
-        ref Block block = ref table[blockHash & (uint)(table.Length - 1)];
+        ref Block block = ref (
+            table is null
+                ? ref GetPartialBlock(blockHash, insert: false)
+                : ref table[blockHash & (uint)(table.Length - 1)]
+        );
+        if (Unsafe.IsNullRef(ref block))
+            return 0;
         // Each of four byte lanes picks one word from an adjacent
         // pair and a four-bit counter within it, all in a single block.
         int a = Math.Min(ReadAt(ref block, 0, counterHash), ReadAt(ref block, 2, counterHash >> 8));
@@ -100,14 +137,18 @@ internal sealed class FrequencySketch
     internal void Increment(uint hash)
     {
         Block[]? table = _table;
-        if (table is null)
+        if (table is null && _partial is null)
         {
             return;
         }
 
         uint blockHash = Spread(hash ^ _seed);
         uint counterHash = Rehash(blockHash);
-        ref Block block = ref table[blockHash & (uint)(table.Length - 1)];
+        ref Block block = ref (
+            table is null
+                ? ref GetPartialBlock(blockHash, insert: true)
+                : ref table[blockHash & (uint)(table.Length - 1)]
+        );
 
         // Update every lane even when one of its neighbours is saturated.
         bool incremented =
@@ -129,7 +170,7 @@ internal sealed class FrequencySketch
     internal void IncrementMany(uint hash, int hits)
     {
         Block[]? table = _table;
-        if (table is null)
+        if (table is null && _partial is null)
             return;
         if (SampleCount + hits >= SampleSize)
         {
@@ -141,7 +182,11 @@ internal sealed class FrequencySketch
 
         uint blockHash = Spread(hash ^ _seed);
         uint counterHash = Rehash(blockHash);
-        ref Block block = ref table[blockHash & (uint)(table.Length - 1)];
+        ref Block block = ref (
+            table is null
+                ? ref GetPartialBlock(blockHash, insert: true)
+                : ref table[blockHash & (uint)(table.Length - 1)]
+        );
         int a = Math.Max(
             IncreaseAt(ref block, 0, counterHash, hits),
             IncreaseAt(ref block, 2, counterHash >> 8, hits)
@@ -166,25 +211,31 @@ internal sealed class FrequencySketch
 
     private void Reset()
     {
-        Block[]? table = _table;
-        if (table is null)
-        {
-            return;
-        }
-
         long oddCounters = 0;
-        for (int i = 0; i < table.Length; i++)
+        if (_table is { } table)
         {
-            ref Block block = ref table[i];
-            for (int j = 0; j < WordsPerBlock; j++)
-            {
-                ulong value = block[j];
-                oddCounters += BitOperations.PopCount(value & OneMask);
-                block[j] = (value >> 1) & ResetMask;
-            }
+            for (int i = 0; i < table.Length; i++)
+                oddCounters += Halve(ref table[i]);
+        }
+        else if (_partial is { } partial)
+        {
+            foreach (int key in partial.Keys)
+                oddCounters += Halve(ref CollectionsMarshal.GetValueRefOrNullRef(partial, key));
         }
 
         SampleCount = Math.Max(0, (SampleCount - (oddCounters >> 2)) >> 1);
+    }
+
+    private static long Halve(ref Block block)
+    {
+        long odd = 0;
+        for (int i = 0; i < WordsPerBlock; i++)
+        {
+            ulong value = block[i];
+            odd += BitOperations.PopCount(value & OneMask);
+            block[i] = (value >> 1) & ResetMask;
+        }
+        return odd;
     }
 
     private static int TableLengthFor(long estimatedEntries)

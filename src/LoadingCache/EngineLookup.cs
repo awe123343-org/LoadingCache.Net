@@ -55,20 +55,42 @@ internal sealed partial class CacheEngine<TKey, TValue>
                 key,
                 hash,
                 out TValue readyValue,
-                out Entry? readyEntry,
+                out Entry? observed,
                 out bool refreshEligible
             )
         )
         {
             if (refreshEligible && reloadFactory is not null)
             {
-                StartAutomaticRefresh(readyEntry!, reloadFactory);
+                StartAutomaticRefresh(observed!, reloadFactory);
             }
 
             return new ValueTask<TValue>(readyValue!);
         }
 
+        if (observed is not null && TryJoinStarted<AsyncFlight>(observed) is { } joined)
+            return WaitForFlight(joined, key, cancellationToken);
         return GetAsyncMiss(key, hash, factory, reloadFactory, cancellationToken);
+    }
+
+    // The start claim is irrevocable. A shared flight can be joined at
+    // the pending read once we verify membership and the cache epoch.
+    // Helpers for a paused installer and recursion checks use the key path.
+    private TFlight? TryJoinStarted<TFlight>(Entry entry)
+        where TFlight : Flight
+    {
+        if (
+            entry.ReadPendingFlight() is not TFlight { IsRefresh: false } flight
+            || Volatile.Read(ref flight.Started) == 0
+            || Volatile.Read(ref flight.TerminalClaimed) != 0
+            || Volatile.Read(ref entry.Retired)
+            || !ReferenceEquals(flight.Epoch, Volatile.Read(ref _epoch))
+            || LoadChain.Current is not null
+        )
+            return null;
+        RecordMiss();
+        RecordCoalescedWaiter();
+        return flight;
     }
 
     // Keep the flight, fallback and eviction-scope state off a successful hit's stack.
@@ -81,9 +103,19 @@ internal sealed partial class CacheEngine<TKey, TValue>
     )
     {
         if (
-            !TryResolveMiss(key, hash, null, factory, out Flight? flight, out _, out ReadyRead read)
+            !TryResolveMiss(
+                key,
+                hash,
+                null,
+                factory,
+                out Flight? flight,
+                out Entry? installed,
+                out ReadyRead read
+            )
         )
             return ValueTask.FromException<TValue>(new CacheLoadRejectedException());
+        if (installed is not null)
+            return RunPrivateAsyncLoad(installed, factory, cancellationToken);
         if (flight is null)
         {
             if (read.RefreshEligible && reloadFactory is not null)
@@ -111,7 +143,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
             // lookup that straddles that handoff can use this same entry.
             if (
                 !Volatile.Read(ref entry.IsReady)
-                && entry.ReadPendingFlight() is { IsRefresh: false } pending
+                && entry.ReadTaskOwner(this) is { IsRefresh: false } pending
             )
             {
                 RecordMiss();
@@ -181,19 +213,21 @@ internal sealed partial class CacheEngine<TKey, TValue>
                 key,
                 hash,
                 out TValue readyValue,
-                out Entry? readyEntry,
+                out Entry? observed,
                 out bool refreshEligible
             )
         )
         {
             if (refreshEligible && reloadFactory is not null)
             {
-                StartAutomaticRefresh(readyEntry!, reloadFactory);
+                StartAutomaticRefresh(observed!, reloadFactory);
             }
 
             return readyValue!;
         }
 
+        if (observed is not null && TryJoinStarted<SyncFlight>(observed) is { } joined)
+            return WaitForBulkSync(joined, key);
         return GetOrAddMiss(key, hash, factory, reloadFactory);
     }
 
@@ -259,7 +293,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
         using (EnterKey(hash, required))
         {
             ThrowIfDisposedLocked();
-            if (_entries.TryGetValue(key, hash, out Entry? current))
+            if (_entries.TryGetLocked(key, hash, out Entry? current))
             {
                 if (!current.IsReady)
                     flight = JoinPendingLocked(current);
@@ -294,13 +328,13 @@ internal sealed partial class CacheEngine<TKey, TValue>
                         // its loader and may load this key, so leave them a
                         // flight that they can start.
                         if (
-                            syncFactory is not null
-                            && _deferSyncFlight
+                            (syncFactory is not null ? _deferSyncFlight : _deferAsyncFlight)
                             && !evictionScope.HasPending
                         )
                         {
                             installed = RentEntry(key, hash);
                             installed.InitializePolicyHash(hash);
+                            installed.StartPrivateLoad(syncFactory is null);
                             _entries.Insert(installed);
                             StartPrivateLoadLocked(installed);
                         }
@@ -312,7 +346,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
                             Entry entry = CreateLoadingEntry(key, flight);
                             entry.InitializePolicyHash(hash);
                             _entries.Insert(entry);
-                            RegisterFlightLocked(flight);
+                            RegisterFlightLocked(flight, entry);
                         }
                         created = true;
                     }

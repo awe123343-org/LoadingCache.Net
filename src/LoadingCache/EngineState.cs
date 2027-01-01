@@ -1,6 +1,7 @@
 using System.Diagnostics.CodeAnalysis;
 using System.Runtime.CompilerServices;
 using LoadingCache.Expiration;
+using LoadingCache.Policy;
 using LoadingCache.ReferenceStorage;
 
 namespace LoadingCache;
@@ -9,15 +10,13 @@ internal sealed partial class CacheEngine<TKey, TValue>
     where TKey : notnull
     where TValue : notnull
 {
-    private abstract class Flight(TKey key, long epoch) : LoadCompletion<TValue>
+    private abstract class Flight(TKey key, PolicyOwner epoch) : LoadCompletion<TValue>
     {
         internal TKey Key { get; } = key;
 
-        internal long Epoch { get; } = epoch;
+        internal PolicyOwner Epoch { get; } = epoch;
 
         internal int Started;
-
-        internal int StartRequested;
 
         // The owning stripe protects the registry slot. It is never a key or
         // identity. Swapping in the last active flight keeps removal O(1).
@@ -37,10 +36,6 @@ internal sealed partial class CacheEngine<TKey, TValue>
         // task. The task still identifies the old value until publication.
         internal volatile Task<TValue>? ResidentTask;
 
-        // The key owner protects this reference. A cold load has one placeholder,
-        // a refresh owns a resident, and a bulk group holds its own array.
-        internal Entry? Mapping;
-
         internal FlightTimeoutState? Deadline;
 
         internal long LoadStartTimestamp;
@@ -49,7 +44,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
         // while the flight's timer is being armed, before the user callback
         // is invoked; such a flight must not fabricate duration or outcome
         // statistics from the default timestamp.
-        internal int StatisticsStarted;
+        internal bool StatisticsStarted;
 
         internal int StatisticsRecorded;
 
@@ -60,18 +55,28 @@ internal sealed partial class CacheEngine<TKey, TValue>
 
     private class AsyncFlight(
         TKey key,
-        long epoch,
+        PolicyOwner epoch,
         Func<TKey, CancellationToken, Task<TValue>>? factory,
         Task<TValue>? suppliedTask = null
     ) : Flight(key, epoch)
     {
         internal Task<TValue>? SuppliedTask { get; } = suppliedTask;
 
-        internal virtual Task<TValue> Load(CancellationToken token) => factory!(Key, token);
+        internal virtual Task<TValue> Load(CancellationToken token)
+        {
+            // Only the start claimant invokes the factory. A manual caller
+            // can capture an entire request that the backend never uses.
+            var invoke = factory!;
+            factory = null;
+            return invoke(Key, token);
+        }
     }
 
-    private class SyncFlight(TKey key, long epoch, Func<TKey, TValue>? factory) : Flight(key, epoch)
+    private class SyncFlight(TKey key, PolicyOwner epoch, Func<TKey, TValue>? factory)
+        : Flight(key, epoch)
     {
+        internal int StartRequested;
+
         internal virtual TValue Load() => factory!(Key);
     }
 
@@ -89,12 +94,22 @@ internal sealed partial class CacheEngine<TKey, TValue>
     // caller can still hand off its identity before a waiter joins.
     private readonly int _spareCapacity;
 
+    private readonly bool _reuseColdEntriesOnly;
+
+    private void RecycleEntryLocked(Entry entry, KeyStripe stripe)
+    {
+        if (!_reuseColdEntriesOnly || !stripe.Buffered)
+            entry.ReturnToStripe(stripe, _spareCapacity);
+    }
+
     private Entry RentEntry(TKey key, uint hash)
     {
         if (_spareCapacity == 0)
             return CreateEntry(key);
 
         KeyStripe stripe = ForHash(hash);
+        if (_reuseColdEntriesOnly && (stripe.Buffered || !_policy.ColdWindow))
+            return CreateEntry(key);
         if (stripe.Spare is not { } entry)
         {
             var fresh = CreateEntry(key);
@@ -114,7 +129,9 @@ internal sealed partial class CacheEngine<TKey, TValue>
         {
             if (!_requiresReadTime)
                 return new Entry(key, _epoch);
-            return _expiry is not null || _hasAutomaticRefresh
+            if (_hasAutomaticRefresh)
+                return new RefreshEntry(key, _epoch);
+            return _expiry is not null
                 ? new VariableOrRefreshEntry(key, _epoch)
                 : new TimedEntry(key, _epoch);
         }
@@ -127,17 +144,20 @@ internal sealed partial class CacheEngine<TKey, TValue>
     {
         Entry entry = CreateEntry(key);
         entry.Flight = flight;
-        flight.Mapping = entry;
         return entry;
     }
 
     // Only clocks configured at construction have a mutable policy view.
     // Time state therefore has the same lifetime as its entry and costs no
     // additional object or pointer chase, including on the fixed expiry path.
-    private class TimedEntry(TKey? key, long epoch) : Entry(key, epoch)
+    private class TimedEntry(TKey? key, PolicyOwner epoch) : Entry(key, epoch)
     {
         internal FixedWritePublication? PublishedWrite;
         internal int ExpirationSlot;
+
+        // Pair the indices here so the wheel needs only two links and
+        // an item reference. Fixed expiration only uses the slot.
+        public int TimerBucket { get; set; }
         internal long WriteTimestamp;
         internal long AccessTimestamp;
 
@@ -150,7 +170,12 @@ internal sealed partial class CacheEngine<TKey, TValue>
 
         internal void PublishWriteSnapshot(TValue value, long timestamp)
         {
-            Volatile.Write(ref PublishedWrite, new FixedWritePublication(value, timestamp));
+            // The revision now names the complete publication. An
+            // atomic reader can validate the value and timestamp directly.
+            Volatile.Write(
+                ref PublishedWrite,
+                SupportsAtomicStrongValue ? null : new FixedWritePublication(value, timestamp)
+            );
         }
 
         internal void PublishInitialWriteSnapshot(TValue value, long timestamp)
@@ -161,10 +186,10 @@ internal sealed partial class CacheEngine<TKey, TValue>
             }
         }
 
-        internal void RenewFixed(TValue value, long timestamp, bool useSnapshot)
+        internal void RenewFixed(TValue value, long timestamp)
         {
             SharedTask = null;
-            if (useSnapshot)
+            if (!SupportsAtomicStrongValue)
             {
                 PrepareWriteSnapshotUpdate();
                 SetPublication(value, false, ResidentWeight, timestamp, TimeSpan.MaxValue);
@@ -172,23 +197,24 @@ internal sealed partial class CacheEngine<TKey, TValue>
                 return;
             }
 
-            // Atomic manual values have no refresh or rollback. Close the
-            // current revision with a full fence before changing any field.
-            // Readers that see a conflict take the entry monitor. The next
-            // positive revision publishes all three fields together.
+            // This ordinary replacement cannot roll back. Close the revision
+            // before dropping a previous refresh snapshot or changing any
+            // payload. Readers validate both the marker and the revision.
             Interlocked.Exchange(ref DeadlineVersion, -1);
+            if (PublishedWrite is not null)
+                Volatile.Write(ref PublishedWrite, null);
             SetValue(value, weak: false);
             Volatile.Write(ref WriteTimestamp, timestamp);
             Volatile.Write(ref AccessTimestamp, timestamp);
+            if (this is RefreshEntry refresh)
+                refresh.HasRefreshFailure = false;
             Volatile.Write(ref DeadlineVersion, ++PublicationRevision);
         }
 
         internal void PrepareWriteSnapshotUpdate()
         {
-            // Initial atomic fields are immutable until this full fence. Readers
-            // validate the null marker after acquiring both fields; subsequent
-            // mutations cannot become visible before the snapshot replaces it.
-            // Every update installs a new identity because access time is mutable.
+            // A refresh or rollback can pause with a partially updated value.
+            // Keep the last complete publication readable across that interval.
             Interlocked.Exchange(
                 ref PublishedWrite,
                 new FixedWritePublication(_strongValue, WriteTimestamp, updating: true)
@@ -198,31 +224,84 @@ internal sealed partial class CacheEngine<TKey, TValue>
 
     // Variable deadlines and automatic refresh need extra clock state.
     // Explicit refresh alone cannot enable automatic backoff.
-    private class VariableOrRefreshEntry(TKey? key, long epoch) : TimedEntry(key, epoch)
+    private class VariableOrRefreshEntry(TKey? key, PolicyOwner epoch)
+        : TimedEntry(key, epoch),
+            ITimerItem
     {
-        internal IdentityTimerNode<Entry>? TimerNode;
-        internal long VariableTimestamp;
-        internal TimeSpan VariableDuration = TimeSpan.MaxValue;
+        // A mapping can have either a fixed index position or a wheel slot.
+        public int TimerSlot
+        {
+            get => ExpirationSlot;
+            set => ExpirationSlot = value;
+        }
+        public ulong TimerDeadline { get; set; }
+
+        // Access expiry and variable expiry cannot coexist. Both use the
+        // time of the most recent successful deadline edit.
+        internal long VariableTimestamp => Volatile.Read(ref AccessTimestamp);
+
+        private long _durationTicks = long.MaxValue;
+
+        internal TimeSpan VariableDuration
+        {
+            get => TimeSpan.FromTicks(Volatile.Read(ref _durationTicks));
+            set => Volatile.Write(ref _durationTicks, value.Ticks);
+        }
+
+        // Only one writer can own Sync. Release the marker before the first
+        // payload release and publish a new revision after the last one.
+        internal long BeginEdit()
+        {
+            long previous = DeadlineVersion;
+            Volatile.Write(ref DeadlineVersion, -1);
+            return previous;
+        }
+
+        // A covered replacement keeps its weight, mapping and wheel visit.
+        // There is no refresh to preserve. Discard only the old task view.
+        internal void RenewVariable(TValue value, long now, TimeSpan duration)
+        {
+            SharedTask = null;
+            long revision = BeginEdit();
+            Atomic<TValue>.Write(ref _strongValue, value);
+            Volatile.Write(ref PublicationRevision, PublicationRevision + 1);
+            Volatile.Write(ref WriteTimestamp, now);
+            FinishEdit(revision, now, duration);
+        }
+
+        internal void ChangeDeadline(long timestamp, TimeSpan duration) =>
+            FinishEdit(BeginEdit(), timestamp, duration);
+
+        private void FinishEdit(long revision, long timestamp, TimeSpan duration)
+        {
+            Volatile.Write(ref AccessTimestamp, timestamp);
+            VariableDuration = duration;
+            Volatile.Write(ref DeadlineVersion, unchecked(revision + 1));
+        }
+    }
+
+    private class RefreshEntry(TKey? key, PolicyOwner epoch) : VariableOrRefreshEntry(key, epoch)
+    {
         internal long RefreshFailureTimestamp;
         internal volatile bool HasRefreshFailure;
     }
 
     // Only the two weak layouts have target handles. The directory and
     // policy can retain these entries without keeping their targets alive.
-    private sealed class WeakEntry(TKey key, long epoch, bool weakKey)
+    private sealed class WeakEntry(TKey key, PolicyOwner epoch, bool weakKey)
         : Entry(weakKey ? default : key, epoch)
     {
-        private protected override ReferenceKey<TKey>? WeakKey { get; } =
-            weakKey ? ReferenceKey<TKey>.CreateWeak(key) : null;
-        internal override ReferenceValue<TValue>? WeakValue { get; set; }
+        private protected override WeakTarget<TKey> WeakKey { get; } =
+            weakKey ? new WeakTarget<TKey>(key) : default;
+        internal override WeakTarget<TValue> WeakValue { get; set; }
     }
 
-    private sealed class TimedWeakEntry(TKey key, long epoch, bool weakKey)
-        : VariableOrRefreshEntry(weakKey ? default : key, epoch)
+    private sealed class TimedWeakEntry(TKey key, PolicyOwner epoch, bool weakKey)
+        : RefreshEntry(weakKey ? default : key, epoch)
     {
-        private protected override ReferenceKey<TKey>? WeakKey { get; } =
-            weakKey ? ReferenceKey<TKey>.CreateWeak(key) : null;
-        internal override ReferenceValue<TValue>? WeakValue { get; set; }
+        private protected override WeakTarget<TKey> WeakKey { get; } =
+            weakKey ? new WeakTarget<TKey>(key) : default;
+        internal override WeakTarget<TValue> WeakValue { get; set; }
     }
 
     // Only CLR primitives and enums use a matching-width integer operation.
@@ -303,7 +382,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
         }
     }
 
-    private class Entry(TKey? key, long epoch) : PolicyEntry
+    private class Entry(TKey? key, PolicyOwner epoch) : PolicyEntry(owner: epoch)
     {
         private protected TValue _strongValue = default!;
         internal bool IsReady;
@@ -357,7 +436,6 @@ internal sealed partial class CacheEngine<TKey, TValue>
             && IsEvicted
             && HashNext is null
             && this is not TimedEntry { PublishedWrite: not null }
-            && this is not VariableOrRefreshEntry { TimerNode.IsScheduled: true }
             && this is not TimedEntry { ExpirationSlot: not 0 }
             && _load is null
             && (typeof(TKey).IsValueType || _strongKey is null)
@@ -377,8 +455,11 @@ internal sealed partial class CacheEngine<TKey, TValue>
             RemovalNotified = false;
         }
 
-        private protected virtual ReferenceKey<TKey>? WeakKey => null;
-        internal readonly long Epoch = epoch;
+        private protected virtual WeakTarget<TKey> WeakKey => default;
+
+        // Bound at construction, even for a pending load. Installing wide
+        // weights or recycling a slot preserves this identity until Clear.
+        internal PolicyOwner Epoch => Owner!;
 
         internal bool PolicyDetached;
 
@@ -388,9 +469,9 @@ internal sealed partial class CacheEngine<TKey, TValue>
         internal bool RemovalNotified;
 
         internal static bool SupportsAtomicStrongValue => Atomic<TValue>.Supported;
-        internal virtual ReferenceValue<TValue>? WeakValue
+        internal virtual WeakTarget<TValue> WeakValue
         {
-            get => null;
+            get => default;
             set =>
                 throw new InvalidOperationException("A strong entry cannot store a weak handle.");
         }
@@ -407,8 +488,10 @@ internal sealed partial class CacheEngine<TKey, TValue>
         internal long PublicationRevision;
         internal bool HasInitialPublication => IsReady && PublicationRevision == 1;
 
-        // Cold: self for a private load, Flight after a join or a shared start.
-        // Ready: null, a task for the current value, or a refresh carrying it.
+        // Cold: self for a sync owner, the shared marker for an async
+        // prefix, Flight after a join, suspension or a shared start.
+        // Ready: a cold async source awaiting delivery, its optional task,
+        // or a refresh carrying that task alongside the previous value.
         private object? _load;
 
         internal Task<TValue>? SharedTask
@@ -423,21 +506,82 @@ internal sealed partial class CacheEngine<TKey, TValue>
             set
             {
                 System.Diagnostics.Debug.Assert(Monitor.IsEntered(Sync));
-                if (_load is Flight { IsRefresh: true } refresh)
+                if (_load is { } owner && owner is Flight { IsRefresh: true } refresh)
                     refresh.ResidentTask = value;
                 else
                     Volatile.Write(ref _load, value);
             }
         }
 
-        internal void StartPrivateLoad() => _load = this;
+        // An async publication may still owe a synchronous eviction
+        // callback. Keep the source available until completion commits,
+        // but materialize the promise only for an actual task observer.
+        internal void BeginTaskDelivery(AsyncFlight source) =>
+            Volatile.Write(ref _load, (object?)source.ExistingTask ?? source);
 
-        internal bool IsPrivateLoadRunning => ReferenceEquals(_load, this);
+        internal void EndTaskDelivery(Flight source)
+        {
+            if (!ReferenceEquals(Volatile.Read(ref _load), source))
+                return;
+            lock (Sync)
+            {
+                // An observer may have materialized the task, or a write
+                // or refresh may have superseded this publication.
+                if (IsReady && ReferenceEquals(_load, source))
+                    SharedTask = source.ExistingTask;
+            }
+        }
+
+        // A bulk owner can still be visible during its ready handoff.
+        // Its result belongs to the leader, not an arbitrary sibling.
+        private Task<TValue>? TaskViewLocked() =>
+            _load is EvictionScope delivery ? delivery.GetTaskLocked(this)
+            : _load is AsyncFlight { IsRefresh: false } view and not BulkAsyncFlight
+                ? view.SharedTask
+            : SharedTask;
+
+        private static readonly object AsyncPrefix = new();
+
+        internal void StartPrivateLoad(bool asynchronous) =>
+            _load = asynchronous ? AsyncPrefix : this;
+
+        internal bool IsAsyncPrefix => ReferenceEquals(_load, AsyncPrefix);
+
+        internal bool HasPrivateDelivery => Volatile.Read(ref _load) is EvictionScope;
+
+        internal void CaptureDelivery(EvictionScope scope)
+        {
+            KeepIdentityLocked();
+            Volatile.Write(ref _load, scope);
+        }
+
+        // Only clear our own marker. A replacement can change _load
+        // under the entry monitor without taking the key. The scope is
+        // recycled only after the publisher has detached it.
+        internal void EndPrivateDelivery(EvictionScope scope) =>
+            Interlocked.CompareExchange(ref _load, scope.Observer?.ExistingTask, scope);
+
+        internal bool IsPrivateLoadRunning => ReferenceEquals(_load, this) || IsAsyncPrefix;
+
+        internal Flight? ReadTaskOwner(CacheEngine<TKey, TValue> cache)
+        {
+            object? state = Volatile.Read(ref _load);
+            if (!ReferenceEquals(state, AsyncPrefix))
+                return state as Flight;
+            // The factory has started but has yet to return a task. A task
+            // observer needs the same promise as a concurrent GetAsync.
+            using (cache.EnterKey(Hash))
+            {
+                if (IsAsyncPrefix && !Retired && Epoch == cache._epoch && cache._disposed == 0)
+                    return cache.SharePrivateLoadLocked(this);
+                return Flight;
+            }
+        }
 
         internal Flight? Flight
         {
-            get => _load as Flight;
-            set => _load = value;
+            get => _load is Flight owner && (owner.IsRefresh || !IsReady) ? owner : null;
+            set => Volatile.Write(ref _load, value);
         }
 
         internal void MarkReady()
@@ -467,7 +611,8 @@ internal sealed partial class CacheEngine<TKey, TValue>
             // A bulk fill can publish without taking the entry monitor.
             // Preserve a task a reader just installed for this key. The
             // outgoing flight can belong to a whole group of other keys.
-            Interlocked.CompareExchange(ref _load, null, pending);
+            if (pending is not EvictionScope)
+                Interlocked.CompareExchange(ref _load, null, pending);
         }
 
         internal Flight? RefreshFlight
@@ -479,7 +624,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
                 if (value is not null)
                 {
                     System.Diagnostics.Debug.Assert(value.IsRefresh && Flight is null);
-                    value.ResidentTask = _load as Task<TValue>;
+                    value.ResidentTask = TaskViewLocked();
                     Volatile.Write(ref _load, value);
                 }
                 else if (_load is Flight { IsRefresh: true } current)
@@ -499,7 +644,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
 
         internal void RecordRefreshFailure(long timestamp)
         {
-            if (this is VariableOrRefreshEntry timed)
+            if (this is RefreshEntry timed)
             {
                 timed.RefreshFailureTimestamp = timestamp;
                 timed.HasRefreshFailure = true;
@@ -518,9 +663,10 @@ internal sealed partial class CacheEngine<TKey, TValue>
             TimeSpan duration
         )
         {
+            long previous = BeginPublication();
             SetValue(value, weak);
             ResidentWeight = weight;
-            PublicationRevision++;
+            Volatile.Write(ref PublicationRevision, PublicationRevision + 1);
             if (this is TimedEntry timed)
             {
                 // The fixed expiration index can sample either clock
@@ -528,22 +674,29 @@ internal sealed partial class CacheEngine<TKey, TValue>
                 Volatile.Write(ref timed.WriteTimestamp, timestamp);
                 Volatile.Write(ref timed.AccessTimestamp, timestamp);
                 if (timed is VariableOrRefreshEntry variable)
-                {
-                    variable.VariableTimestamp = timestamp;
                     variable.VariableDuration = duration;
-                    variable.HasRefreshFailure = false;
-                }
+                if (timed is RefreshEntry automatic)
+                    automatic.HasRefreshFailure = false;
                 // An initial publication is still pending until MarkReady.
                 if (IsReady)
-                    timed.DeadlineVersion++;
+                    Volatile.Write(ref timed.DeadlineVersion, unchecked(previous + 1));
             }
+        }
+
+        internal long BeginPublication()
+        {
+            if (this is not TimedEntry timed || !IsReady)
+                return 0;
+            return timed is VariableOrRefreshEntry variable
+                ? variable.BeginEdit()
+                : timed.DeadlineVersion;
         }
 
         internal bool TryGetKey([MaybeNullWhen(false)] out TKey key)
         {
-            if (WeakKey is { } weak)
+            if (WeakKey is { IsWeak: true } weak)
             {
-                return weak.TryGetTarget(out key);
+                return weak.TryGetValue(out key);
             }
 
             key = _strongKey!;
@@ -552,7 +705,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
 
         internal bool TryGetValue([MaybeNullWhen(false)] out TValue value)
         {
-            if (WeakValue is { } weak)
+            if (WeakValue is { IsWeak: true } weak)
             {
                 return weak.TryGetValue(out value);
             }
@@ -566,7 +719,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
             ArgumentNullException.ThrowIfNull(value);
             if (weak)
             {
-                WeakValue = ReferenceValue<TValue>.Weak(value);
+                WeakValue = new WeakTarget<TValue>(value);
                 _strongValue = default!;
             }
             else
@@ -585,9 +738,10 @@ internal sealed partial class CacheEngine<TKey, TValue>
         /// </summary>
         internal Task<TValue>? GetOrCreateSharedTaskLocked()
         {
-            if (SharedTask is not null || WeakValue is not null)
+            var task = TaskViewLocked();
+            if (task is not null || WeakValue.IsWeak)
             {
-                return SharedTask;
+                return task;
             }
 
             if (!Volatile.Read(ref IsReady) || !TryGetValue(out TValue? value))
@@ -598,6 +752,6 @@ internal sealed partial class CacheEngine<TKey, TValue>
             return SharedTask = Task.FromResult(value);
         }
 
-        internal bool IsValueCollected => WeakValue?.IsCollected == true;
+        internal bool IsValueCollected => WeakValue.IsCollected;
     }
 }

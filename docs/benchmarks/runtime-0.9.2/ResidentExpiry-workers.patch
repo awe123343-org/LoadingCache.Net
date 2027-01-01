@@ -1,0 +1,153 @@
+--- ResidentExpiry.cs
++++ ResidentExpiry.cs
+@@ -51 +51,3 @@
+-    var expected = keys;
++    const int Workers = 10;
++    using var ready = new CountdownEvent(Workers);
++    using var go = new ManualResetEventSlim();
+@@ -53,3 +55 @@
+-    long bytes = GC.GetTotalAllocatedBytes(true);
+-    long start = Stopwatch.GetTimestamp();
+-    for (int pass = 0; pass < Operations / size; pass++)
++    using var phase = new Barrier(Workers, sync =>
+@@ -61,2 +61,8 @@
+-        expiry.Next = TimeSpan.FromSeconds(128 - 4 * (pass + 1));
+-        if (read)
++        expiry.Next = TimeSpan.FromSeconds(128 - 4 * (sync.CurrentPhaseNumber + 1));
++    });
++    var threads = new Thread[Workers];
++    for (int worker = 0; worker < Workers; worker++)
++    {
++        int from = worker * size / Workers;
++        int to = (worker + 1) * size / Workers;
++        var thread = new Thread(() =>
+@@ -64,19 +70,28 @@
+-            foreach (var key in keys)
+-                if (!cache.TryGet(key, out var value) || !ReferenceEquals(key, value))
+-                    throw new InvalidOperationException("Read missed a live resident.");
+-        }
+-        else if (mode == 3)
+-        {
+-            foreach (var key in keys)
+-                if (!view.SetExpiresAfter(key, expiry.Next))
+-                    throw new InvalidOperationException("No such resident.");
+-        }
+-        else
+-        {
+-            expected = pass % 2 == 0 ? first : second;
+-            for (int i = 0; i < size; i++)
+-                if (mode == 4)
+-                    cache.Put(keys[i], expected[i], expiry.Next);
+-                else
+-                    cache.Put(keys[i], expected[i]);
+-        }
++            ready.Signal();
++            go.Wait();
++            for (int pass = 0; pass < Operations / size; pass++)
++            {
++                phase.SignalAndWait();
++                var values = pass % 2 == 0 ? first : second;
++                for (int i = from; i < to; i++)
++                {
++                    var key = keys[i];
++                    if (read)
++                    {
++                        if (!cache.TryGet(key, out var value) || !ReferenceEquals(key, value))
++                            throw new InvalidOperationException("Read missed a live resident.");
++                    }
++                    else if (mode == 3)
++                    {
++                        if (!view.SetExpiresAfter(key, expiry.Next))
++                            throw new InvalidOperationException("No such resident.");
++                    }
++                    else if (mode == 4)
++                        cache.Put(key, values[i], expiry.Next);
++                    else
++                        cache.Put(key, values[i]);
++                }
++            }
++        });
++        threads[worker] = thread;
++        thread.Start();
+@@ -83,0 +99,7 @@
++    ready.Wait();
++    long bytes = GC.GetTotalAllocatedBytes(true);
++    long start = Stopwatch.GetTimestamp();
++    go.Set();
++    foreach (var thread in threads)
++        thread.Join();
++    var expected = read || mode == 3 ? keys : second;
+--- ResidentExpiry.java
++++ ResidentExpiry.java
+@@ -20 +20 @@
+-    public static void main(String[] args) {
++    public static void main(String[] args) throws Exception {
+@@ -56,2 +56,41 @@
+-            var expected = keys;
+-            long lastSweep = 0;
++            final int workers = 10;
++            var ready = new java.util.concurrent.CountDownLatch(workers);
++            var go = new java.util.concurrent.CountDownLatch(1);
++            var stamp = new AtomicLong();
++            var failure = new java.util.concurrent.atomic.AtomicReference<Throwable>();
++            expiry.next = 128 * SECOND;
++            var phase = new java.util.concurrent.CyclicBarrier(workers, () -> {
++                if (system) stamp.set(System.nanoTime());
++                else clock.addAndGet(step);
++                expiry.next -= 4 * SECOND;
++            });
++            var threads = new Thread[workers];
++            for (int w = 0; w < workers; w++) {
++                int from = w * size / workers;
++                int to = (w + 1) * size / workers;
++                var thread = new Thread(() -> {
++                    ready.countDown();
++                    try {
++                        go.await();
++                        for (int pass = 0; pass < OPERATIONS / size; pass++) {
++                            phase.await(30, TimeUnit.SECONDS);
++                            var values = pass % 2 == 0 ? first : second;
++                            for (int i = from; i < to; i++) {
++                                var key = keys[i];
++                                if (read) {
++                                    if (cache.getIfPresent(key) != key)
++                                        throw new IllegalStateException("Read missed a live resident.");
++                                } else if (mode == 3) view.setExpiresAfter(key, expiry.next, TimeUnit.NANOSECONDS);
++                                else if (mode == 4) view.put(key, values[i], expiry.next, TimeUnit.NANOSECONDS);
++                                else cache.put(key, values[i]);
++                            }
++                        }
++                    } catch (Throwable t) {
++                        failure.compareAndSet(null, t);
++                        phase.reset();
++                    }
++                });
++                threads[w] = thread;
++                thread.start();
++            }
++            ready.await();
+@@ -59,19 +98,5 @@
+-            for (int pass = 0; pass < OPERATIONS / size; pass++) {
+-                if (system) lastSweep = System.nanoTime();
+-                else clock.addAndGet(step);
+-                expiry.next = (128 - 4 * (pass + 1)) * SECOND;
+-                if (read) {
+-                    for (var key : keys)
+-                        if (cache.getIfPresent(key) != key)
+-                            throw new IllegalStateException("Read missed a live resident.");
+-                } else if (mode == 3) {
+-                    for (var key : keys)
+-                        view.setExpiresAfter(key, expiry.next, TimeUnit.NANOSECONDS);
+-                } else {
+-                    expected = pass % 2 == 0 ? first : second;
+-                    for (int i = 0; i < size; i++) {
+-                        if (mode == 4) view.put(keys[i], expected[i], expiry.next, TimeUnit.NANOSECONDS);
+-                        else cache.put(keys[i], expected[i]);
+-                    }
+-                }
+-            }
++            go.countDown();
++            for (var thread : threads) thread.join();
++            if (failure.get() != null) throw new IllegalStateException(failure.get());
++            long lastSweep = stamp.get();
++            var expected = read || mode == 3 ? keys : second;

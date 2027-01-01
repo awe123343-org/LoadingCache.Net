@@ -42,17 +42,48 @@ internal sealed partial class CacheEngine<TKey, TValue>
         {
             int result = 0;
             foreach (var stripe in _stripes)
-                result += stripe.Active.Count + stripe.Reserved;
+                result += (stripe.Active?.Count ?? 0) + stripe.Reserved;
             return result;
         }
     }
 
-    private void RegisterFlightLocked(Flight flight)
+    private void RegisterFlightLocked(Flight flight, Entry entry) =>
+        RegisterFlightLocked(flight, entry.Hash, entry.Retired ? null : entry);
+
+    private void RegisterFlightLocked(Flight flight, uint hash, object? mappings)
     {
-        flight.RegistryHash = flight.Mapping?.Hash ?? 0;
-        var active = ForHash(flight.RegistryHash).Active;
+        var active = ForHash(hash).Active ??= [];
+        flight.RegistryHash = hash;
         flight.RegistryIndex = active.Count;
-        active.Add(flight);
+        active.Add((flight, mappings));
+    }
+
+    // Single flights own one mapping, bulk flights own an array under the
+    // coordinated gate. A late completion may already have been retired.
+    private object? MappingsLocked(Flight flight)
+    {
+        System.Diagnostics.Debug.Assert(Monitor.IsEntered(KeyOwner(flight.RegistryHash)));
+        if (flight.IsRetired)
+            return null;
+        var registration = ForHash(flight.RegistryHash).Active![flight.RegistryIndex];
+        System.Diagnostics.Debug.Assert(ReferenceEquals(registration.Flight, flight));
+        return registration.Mappings;
+    }
+
+    private Entry? MappingLocked(Flight flight) => MappingsLocked(flight) as Entry;
+
+    // Publication can end long before a non-cooperative reload returns.
+    // Keep its reservation, but release the previous value and task view.
+    private void RevokeRefreshLocked(Flight flight)
+    {
+        System.Diagnostics.Debug.Assert(flight.IsRefresh && MappingLocked(flight) is not null);
+        Volatile.Write(ref flight.PublishRevoked, 1);
+        ReleaseMappingLocked(flight);
+    }
+
+    private void ReleaseMappingLocked(Flight flight)
+    {
+        ForHash(flight.RegistryHash).Active![flight.RegistryIndex] = (flight, null);
     }
 
     private void InvokeInstallationHook(Flight flight, Action afterInstall)
@@ -187,9 +218,14 @@ internal sealed partial class CacheEngine<TKey, TValue>
 
     private void ScheduleObservation(AsyncFlight flight, Task<TValue> load)
     {
-        // Snapshot the weak owner before scheduling; do not extend this engine's strong lifetime with a later field read.
-        // ReSharper disable once InlineTemporaryVariable
         WeakReference<CacheEngine<TKey, TValue>> owner = _observationOwner;
+        if (!load.IsCompleted)
+        {
+            var stripe = ForHash(flight.RegistryHash);
+            var observer = Interlocked.Exchange(ref stripe.SpareObserver, null);
+            (observer ?? new PendingObserver(owner)).Register(flight, load);
+            return;
+        }
         if (ExecutionContext.IsFlowSuppressed())
         {
             _ = ObserveAsync(owner, flight, load);
@@ -199,6 +235,46 @@ internal sealed partial class CacheEngine<TKey, TValue>
         using (ExecutionContext.SuppressFlow())
         {
             _ = ObserveAsync(owner, flight, load);
+        }
+    }
+
+    // Only the backend owns a registered observer. An idle observer keeps
+    // the delegate and the engine's weak handle across requests.
+    private sealed class PendingObserver
+    {
+        private readonly WeakReference<CacheEngine<TKey, TValue>> _owner;
+        private readonly Action _completed;
+        private AsyncFlight? _flight;
+        private Task<TValue>? _load;
+
+        internal PendingObserver(WeakReference<CacheEngine<TKey, TValue>> owner)
+        {
+            _owner = owner;
+            _completed = Complete;
+        }
+
+        internal void Register(AsyncFlight flight, Task<TValue> load)
+        {
+            _flight = flight;
+            _load = load;
+            load.ConfigureAwait(false).GetAwaiter().UnsafeOnCompleted(_completed);
+        }
+
+        private void Complete()
+        {
+            // A task invokes its continuation once. Release both payloads
+            // before reuse, even if publication starts another load inline.
+            var flight = _flight!;
+            var load = _load!;
+            _flight = null;
+            _load = null;
+            if (_owner.TryGetTarget(out var cache))
+                Interlocked.CompareExchange(
+                    ref cache.ForHash(flight.RegistryHash).SpareObserver,
+                    this,
+                    null
+                );
+            _ = ObserveAsync(_owner, flight, load);
         }
     }
 
@@ -222,7 +298,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
             }
             else if (flight is BulkAsyncFlight bulk)
             {
-                CompleteBulkResults(bulk.Group, value);
+                CompleteBulk(bulk.Group, null);
             }
             else
             {
@@ -237,7 +313,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
             }
             else if (flight is BulkAsyncFlight bulk)
             {
-                CompleteBulkFailure(bulk.Group, exception);
+                CompleteBulk(bulk.Group, exception);
             }
             else
             {
@@ -252,7 +328,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
             }
             else if (flight is BulkAsyncFlight bulk)
             {
-                CompleteBulkFailure(bulk.Group, exception);
+                CompleteBulk(bulk.Group, exception);
             }
             else
             {
@@ -266,7 +342,8 @@ internal sealed partial class CacheEngine<TKey, TValue>
     private void CompleteSuccess(
         Flight flight,
         TValue value,
-        (long Weight, TimeSpan Duration)? prepared = null
+        (long Weight, TimeSpan Duration)? prepared = null,
+        bool waitedForPublication = false
     )
     {
         if (flight.IsRefresh)
@@ -277,7 +354,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
 
         using SynchronousEvictionScope evictionScope = BeginSynchronousEvictionScope();
         bool claimed = false;
-        bool delivered = false;
+        bool retiredHere = false;
         bool forceWriteMaintenance = false;
         Entry? publishedEntry = null;
         long publishedRevision = 0;
@@ -293,14 +370,20 @@ internal sealed partial class CacheEngine<TKey, TValue>
             var (weight, variableDuration) = prepared
                 ?? (ComputeWeight(flight.Key, value), ComputeCreateDuration(flight.Key, value));
 
-            using (EnterPublication(flight.RegistryHash, out forceWriteMaintenance))
+            using (
+                EnterPublication(flight.RegistryHash, out forceWriteMaintenance, sharedLoad: true)
+            )
             {
+                // A private installer can encounter contention before finding
+                // that a waiter has promoted it. Retain that earlier request
+                // for immediate maintenance across the ownership transfer.
+                forceWriteMaintenance |= waitedForPublication;
                 claimed = Interlocked.CompareExchange(ref flight.TerminalClaimed, 1, 0) == 0;
                 if (
                     claimed
                     && _disposed == 0
                     && flight.Epoch == _epoch
-                    && flight.Mapping is { } entry
+                    && MappingLocked(flight) is { } entry
                     && _entries.IsCurrent(entry)
                     && !Volatile.Read(ref entry.IsReady)
                     && ReferenceEquals(entry.Flight, flight)
@@ -334,21 +417,21 @@ internal sealed partial class CacheEngine<TKey, TValue>
                             && _testHooks?.BeforeCompletion is null;
                         // Until entry.Sync is released, a ready task reader
                         // cannot create a different task for this publication.
-                        if (!_weakValues && flight is AsyncFlight && !inline)
-                            entry.SharedTask = flight.SharedTask;
+                        if (!inline && !_weakValues && flight is AsyncFlight source)
+                            entry.BeginTaskDelivery(source);
                         RecordFlightResult(flight, CacheCounterKind.LoadSuccesses);
                         if (inline && _disposed == 0)
                         {
                             FinishExecutionLocked(flight);
-                            // Shutdown cannot finish while we own the key.
+                            // A caller can supply a SynchronizationContext whose Post
+                            // runs synchronously even for asynchronous continuations.
+                            // Transfer an existing task while we own this publication
+                            // and release the permit before notifying any caller.
                             TryRetireFlightLocked(flight, completing: true);
-                            flight.SetResult(value);
-                            // Ready task readers acquire entry.Sync when no
-                            // completed task is visible. Transfer any mirror
-                            // observed by a pending reader before releasing it.
+                            flight.Commit(value);
                             if (!_weakValues && flight is AsyncFlight)
                                 entry.SharedTask = flight.ExistingTask;
-                            delivered = true;
+                            retiredHere = true;
                         }
                     }
                 }
@@ -357,8 +440,9 @@ internal sealed partial class CacheEngine<TKey, TValue>
                     RecordFlightResult(flight, CacheCounterKind.LoadSuccesses);
             }
 
-            if (delivered)
+            if (retiredHere)
             {
+                flight.Deliver();
                 if (forceWriteMaintenance)
                     evictionScope.Dispatch(force: true);
                 return;
@@ -391,7 +475,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
         }
 
         evictionScope.Dispatch(force: forceWriteMaintenance);
-        CompletePromise(flight, value);
+        CompletePromise(flight, value, publication: publishedEntry);
     }
 
     private void CompleteCancellation(Flight flight, OperationCanceledException exception) =>
@@ -468,6 +552,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
             {
                 lock (publishedEntry.Sync)
                 {
+                    publishedEntry.EndTaskDelivery(flight);
                     removedPublication = TryRollbackPublicationLocked(
                         publishedEntry,
                         publishedRevision
@@ -516,7 +601,8 @@ internal sealed partial class CacheEngine<TKey, TValue>
         Flight flight,
         TValue value,
         Exception? error = null,
-        bool canceled = false
+        bool canceled = false,
+        Entry? publication = null
     )
     {
         try
@@ -529,8 +615,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
             canceled = false;
         }
 
-        // Blocking cleanup stays outside cache locks. Keep the registration
-        // visible to disposal until delivery and any deadline cleanup finish.
+        // Finish any blocking cleanup before detaching the reservation.
         if (_loadTimeoutTicks >= 0)
             RetireFlight(flight, underlyingCompleted: true);
 
@@ -540,13 +625,19 @@ internal sealed partial class CacheEngine<TKey, TValue>
             if (_loadTimeoutTicks < 0)
                 FinishExecutionLocked(flight);
             disposeSource = TryRetireFlightLocked(flight, completing: true);
-            if (error is null)
-                flight.SetResult(value);
-            else
-                flight.SetError(error, canceled && flight is AsyncFlight);
+            flight.Commit(value, error, canceled && flight is AsyncFlight);
+            if (flight is AsyncFlight && publication is not null)
+                publication.EndTaskDelivery(flight);
         }
-        if (disposeSource)
-            _shutdownCts.Dispose();
+        try
+        {
+            flight.Deliver();
+        }
+        finally
+        {
+            if (disposeSource)
+                _shutdownCts.Dispose();
+        }
     }
 
     private void FinishExecutionLocked(Flight flight)
@@ -636,19 +727,20 @@ internal sealed partial class CacheEngine<TKey, TValue>
 
         RetireBulkFlightLocked(flight);
         int slot = flight.RegistryIndex;
-        var active = ForHash(flight.RegistryHash).Active;
+        var active = ForHash(flight.RegistryHash).Active!;
         int last = active.Count - 1;
         if (slot != last)
         {
-            Flight moved = active[last];
+            var moved = active[last];
             active[slot] = moved;
-            moved.RegistryIndex = slot;
+            moved.Flight.RegistryIndex = slot;
         }
         active.RemoveAt(last);
+        if (last == 0 && (_disposed != 0 || flight.Epoch != _epoch))
+            active.Capacity = 0;
         ReleaseSingleLoadLocked();
         flight.RegistryIndex = -1;
         flight.Deadline = null;
-        flight.Mapping = null;
         return TryClaimShutdownSourceLocked();
     }
 
@@ -673,8 +765,6 @@ internal sealed partial class CacheEngine<TKey, TValue>
         CancellationToken cancellationToken
     )
     {
-        return cancellationToken.CanBeCanceled
-            ? flight.SharedTask.WaitAsync(cancellationToken)
-            : flight.SharedTask;
+        return flight.WaitAsync(cancellationToken);
     }
 }

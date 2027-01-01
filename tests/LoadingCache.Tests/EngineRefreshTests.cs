@@ -104,6 +104,86 @@ public sealed class EngineRefreshTests
     }
 
     [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task AReplacementResetsRefreshBackoffAndKeepsSeparateTaskViews(bool bulk)
+    {
+        var clock = new FakeTimeProvider();
+        await using var cache = new CacheEngine<int, string>(
+            new CacheEngineOptions<int, string>
+            {
+                MaximumSize = 1024,
+                SupportsBulkLoading = bulk,
+                ExpireAfterWrite = TimeSpan.FromSeconds(10),
+                RefreshAfterWrite = TimeSpan.FromSeconds(4),
+                RefreshFailureBackoff = TimeSpan.FromMinutes(1),
+                TimeProvider = clock,
+                RecordStatistics = true,
+            }
+        );
+        static Task<string> Cold(int key, CancellationToken token) =>
+            throw new InvalidOperationException("Unexpected cold load");
+        cache.Put(1, "old");
+        cache.CleanUp();
+        cache.TryGetTask(1, out var old).Should().BeTrue();
+        clock.Advance(TimeSpan.FromSeconds(7));
+        Func<Task> fail = () =>
+            cache
+                .RefreshAsync(1, Cold, static (_, _, _) =>
+                    Task.FromException<string>(new InvalidOperationException("failed"))
+                )
+                .AsTask();
+        await fail.Should().ThrowExactlyAsync<InvalidOperationException>().WithMessage("failed");
+        cache.Put(1, "new");
+        cache.TryGetTask(1, out var replacement).Should().BeTrue();
+        clock.Advance(TimeSpan.FromSeconds(3));
+        cache.CleanUp();
+
+        var started = new TaskCompletionSource<string>(
+            TaskCreationOptions.RunContinuationsAsynchronously
+        );
+        var backend = new TaskCompletionSource<string>(
+            TaskCreationOptions.RunContinuationsAsynchronously
+        );
+        Task<string> Reload(int key, string previous, CancellationToken token)
+        {
+            started.TrySetResult(previous);
+            return backend.Task;
+        }
+        try
+        {
+            (await cache.GetAsync(1, Cold, Reload)).Should().Be("new");
+            cache.GetStatistics().RefreshAttempts.Should().Be(1);
+            clock.Advance(TimeSpan.FromSeconds(1));
+            (await cache.GetAsync(1, Cold, Reload)).Should().Be("new");
+            (await started.Task.WaitAsync(Watchdog)).Should().Be("new");
+            cache.TryGetTask(1, out var during).Should().BeTrue();
+            during.Should().BeSameAs(replacement);
+            Task<string> joined = cache.RefreshAsync(1, Cold, Reload).AsTask();
+            backend.SetResult("fresh");
+            (await joined.WaitAsync(Watchdog)).Should().Be("fresh");
+        }
+        finally
+        {
+            backend.TrySetResult("fresh");
+        }
+
+        clock.Advance(TimeSpan.FromSeconds(6));
+        cache.CleanUp();
+        cache.TryGetTask(1, out var refreshed).Should().BeTrue();
+        cache.TryGetTask(1, out var repeated).Should().BeTrue();
+        refreshed.Should().BeSameAs(repeated);
+        (await old!).Should().Be("old");
+        (await replacement!).Should().Be("new");
+        (await refreshed!).Should().Be("fresh");
+        cache.GetStatistics().RefreshBackoff.Should().Be(0);
+        clock.Advance(TimeSpan.FromSeconds(4));
+        cache.CleanUp();
+        cache.TryGetTask(1, out _).Should().BeFalse();
+        cache.AssertInvariants();
+    }
+
+    [Test]
     public async Task AutomaticRefreshReturnsFreshOldValueAndCoalesces()
     {
         var clock = new FakeTimeProvider(DateTimeOffset.UnixEpoch);

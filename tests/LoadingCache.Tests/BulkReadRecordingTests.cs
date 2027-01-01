@@ -23,7 +23,7 @@ public sealed class BulkReadRecordingTests
             null,
             readStripeCount: 1,
             readStripeCapacity: 4,
-            recordReadStatistics: record
+            counters: record ? new() : null
         );
         var buffer = policy.ReadBufferForTesting;
         PolicyEntry[] tokens = [.. Enumerable.Range(0, 8).Select(i => new PolicyEntry((uint)i))];
@@ -64,7 +64,8 @@ public sealed class BulkReadRecordingTests
             null,
             null,
             readStripeCount: 1,
-            readStripeCapacity: 8
+            readStripeCapacity: 8,
+            counters: new()
         );
         PolicyEntry[] tokens = [.. Enumerable.Range(0, 8).Select(i => new PolicyEntry((uint)i))];
         policy.OnBulkAccess(tokens, 3);

@@ -80,7 +80,13 @@ def records(path):
         return [json.loads(line) for line in stream if line.strip()]
 
 
-def verify_soak(folder, seconds, expected_runtime):
+def verify_host(start, expected_runtime, server_gc):
+    require(start["Runtime"] == expected_runtime, "Actual runtime did not match selected runtime")
+    require(isinstance(start.get("ServerGc"), bool), "The process did not report its GC mode")
+    require(not server_gc or start["ServerGc"], "Server GC was requested but did not activate")
+
+
+def verify_soak(folder, seconds, expected_runtime, server_gc):
     trx = ET.parse(folder / "results.trx").getroot()
     results = trx.findall(".//{*}UnitTestResult")
     expected = {
@@ -111,10 +117,7 @@ def verify_soak(folder, seconds, expected_runtime):
             f"Incomplete fixture {path}",
         )
         require(rows[0]["seconds"] == seconds, "Fixture duration configuration mismatch")
-        require(
-            rows[0]["Runtime"] == expected_runtime,
-            "Actual fixture runtime did not match selected runtime",
-        )
+        verify_host(rows[0], expected_runtime, server_gc)
         identity = (rows[0].get("Scenario", "features"), rows[0]["statistics"])
         require(identity not in identities, "Duplicate fixture identity")
         identities.add(identity)
@@ -143,6 +146,9 @@ def main():
     parser.add_argument("--runtime", type=Path, required=True)
     parser.add_argument("--framework", choices=("net8.0", "net10.0"), required=True)
     parser.add_argument("--smoke", action="store_true")
+    parser.add_argument(
+        "--server-gc", action="store_true", help="Request Server GC and verify it in each process"
+    )
     parser.add_argument("--phase", choices=("all", "soak", "endurance"), default="all")
     args = parser.parse_args()
     runtime = args.runtime.resolve()
@@ -176,6 +182,8 @@ def main():
     runtime_files = manifest(runtime.parent)
     save(output / "runtime-manifest.json", runtime_files)
     environment = os.environ.copy()
+    if args.server_gc:
+        environment["DOTNET_gcServer"] = "1"
     runtime_environment = {
         key: value
         for key, value in environment.items()
@@ -316,7 +324,9 @@ def main():
                     "LOADINGCACHE_SOAK_OUTPUT": str(folder / "jsonl"),
                 },
             )
-            summary["soakVerification"] = verify_soak(folder, seconds, expected_runtime)
+            summary["soakVerification"] = verify_soak(
+                folder, seconds, expected_runtime, args.server_gc
+            )
         if args.phase != "soak":
             endurance_seconds = 30 if args.smoke else 28_800
             command = [
@@ -341,10 +351,7 @@ def main():
             require(
                 terminal["formal"] is (not args.smoke), "Endurance formal/smoke identity mismatch"
             )
-            require(
-                rows[0]["Runtime"] == expected_runtime,
-                "Actual endurance runtime did not match selected runtime",
-            )
+            verify_host(rows[0], expected_runtime, args.server_gc)
             require(
                 rows[0]["CacheAssemblySha256"].lower()
                 == sha(inputs / "endurance/LoadingCache.dll"),

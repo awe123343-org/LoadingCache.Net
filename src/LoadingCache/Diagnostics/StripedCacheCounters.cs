@@ -1,3 +1,5 @@
+using System.Runtime.CompilerServices;
+
 namespace LoadingCache.Diagnostics;
 
 /// <summary>
@@ -7,6 +9,8 @@ internal enum CacheCounterKind : byte
 {
     Hits,
     Misses,
+    DroppedFull,
+    DroppedFailed,
     LoadsStarted,
     LoadSuccesses,
     LoadFailures,
@@ -55,7 +59,9 @@ internal sealed class StripedCacheCounters
     private const int StripePadding = 16;
     private const int StripeStride = StripePadding + (int)CacheCounterKind.Count;
 
-    private readonly long[] _values;
+    // A cache with statistics can be registered well before its first
+    // request. Reading an empty snapshot does not allocate the stripes.
+    private long[]? _storage;
     private readonly int _stripeMask;
 
     internal StripedCacheCounters(int? stripeCount = null)
@@ -63,7 +69,6 @@ internal sealed class StripedCacheCounters
         int count = stripeCount ?? NormalizeStripeCount(Environment.ProcessorCount);
         ValidateStripeCount(count);
 
-        _values = new long[count * StripeStride];
         _stripeMask = count - 1;
     }
 
@@ -71,7 +76,7 @@ internal sealed class StripedCacheCounters
     internal int StripeCount => _stripeMask + 1;
 
     /// <summary>
-    /// Gets the bounded number of counter slots allocated by this instance.
+    /// Gets the bounded number of counter slots available to this instance.
     /// </summary>
     internal int CounterSlotCount => StripeCount * (int)CacheCounterKind.Count;
 
@@ -93,25 +98,28 @@ internal sealed class StripedCacheCounters
     /// <summary>
     /// Reads all counters with saturating aggregation.
     /// </summary>
-    internal CacheCounterSnapshot Snapshot()
+    internal CacheCounterSnapshot Snapshot() => new(this);
+
+    internal long Read(CacheCounterKind counter)
     {
-        long[] values = new long[(int)CacheCounterKind.Count];
-        for (int counter = 0; counter < (int)CacheCounterKind.Count; counter++)
-        {
-            long total = 0;
-            for (int index = StripePadding + counter; index < _values.Length; index += StripeStride)
-            {
-                total = SaturatingAdd(total, SaturatingCounter.Read(ref _values[index]));
-                if (total == long.MaxValue)
-                {
-                    break;
-                }
-            }
+        ValidateCounter(counter);
+        var values = Volatile.Read(ref _storage);
+        if (values is null)
+            return 0;
+        long total = 0;
+        for (int index = StripePadding + (int)counter; index < values.Length; index += StripeStride)
+            total = SaturatingAdd(total, SaturatingCounter.Read(ref values[index]));
+        return total;
+    }
 
-            values[counter] = total;
-        }
-
-        return new CacheCounterSnapshot(values);
+    internal void ResetForTesting(CacheCounterKind counter)
+    {
+        ValidateCounter(counter);
+        var values = Volatile.Read(ref _storage);
+        if (values is null)
+            return;
+        for (int i = StripePadding + (int)counter; i < values.Length; i += StripeStride)
+            Volatile.Write(ref values[i], 0);
     }
 
     /// <summary>
@@ -157,19 +165,37 @@ internal sealed class StripedCacheCounters
         return unchecked((int)(uint)managedThreadId) & stripeMask;
     }
 
+    private long[] Allocate()
+    {
+        lock (this)
+        {
+            if (_storage is null)
+                Volatile.Write(ref _storage, new long[StripeCount * StripeStride]);
+            return _storage;
+        }
+    }
+
     private int SelectStripe(int managedThreadId)
     {
         return SelectStripe(managedThreadId, _stripeMask);
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private void AddToStripe(int stripe, CacheCounterKind counter, long delta)
     {
-        ref long value = ref _values[stripe * StripeStride + StripePadding + (int)counter];
+        // A non-null array is permanent. Updates depend only on that
+        // reference and use atomic operations. A stale null takes the
+        // allocation lock and rechecks the same field.
+        var values = _storage ?? Allocate();
+        ref long value = ref values[stripe * StripeStride + StripePadding + (int)counter];
         if (delta == 1)
-        {
             SaturatingCounter.Increment(ref value);
-            return;
-        }
+        else
+            AddMany(ref value, delta);
+    }
+
+    private static void AddMany(ref long value, long delta)
+    {
         while (true)
         {
             long current = Volatile.Read(ref value);
@@ -235,11 +261,18 @@ internal sealed class StripedCacheCounters
 /// </summary>
 internal readonly struct CacheCounterSnapshot
 {
-    private readonly long[]? _values;
-
-    internal CacheCounterSnapshot(long[] values)
+    [InlineArray((int)CacheCounterKind.Count)]
+    private struct Values
     {
-        _values = values;
+        private long _first;
+    }
+
+    private readonly Values _values;
+
+    internal CacheCounterSnapshot(StripedCacheCounters counters)
+    {
+        for (int i = 0; i < (int)CacheCounterKind.Count; i++)
+            _values[i] = counters.Read((CacheCounterKind)i);
     }
 
     /// <summary>Gets a counter value, or zero for a default snapshot.</summary>
@@ -252,7 +285,7 @@ internal readonly struct CacheCounterSnapshot
                 throw new ArgumentOutOfRangeException(nameof(counter));
             }
 
-            return _values is null ? 0 : _values[(int)counter];
+            return _values[(int)counter];
         }
     }
 }

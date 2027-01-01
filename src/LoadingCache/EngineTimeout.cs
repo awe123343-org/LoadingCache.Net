@@ -78,7 +78,6 @@ internal sealed partial class CacheEngine<TKey, TValue>
         Flight flight = deadline.Flight;
         ITimer? timer;
         CancellationTokenSource? cancellation;
-        bool removeExpired = false;
         bool reattached = false;
         using SynchronousEvictionScope evictionScope = BeginSynchronousEvictionScope();
 
@@ -111,13 +110,16 @@ internal sealed partial class CacheEngine<TKey, TValue>
                 return;
             }
 
-            Entry? refreshEntry = flight.Mapping;
+            Entry? refreshEntry = MappingLocked(flight);
             bool ownsRefresh =
                 flight.IsRefresh
                 && refreshEntry is not null
                 && IsCurrentRefreshFlightLocked(refreshEntry, flight);
 
-            Volatile.Write(ref flight.PublishRevoked, 1);
+            if (ownsRefresh)
+                RevokeRefreshLocked(flight);
+            else
+                Volatile.Write(ref flight.PublishRevoked, 1);
             timer = deadline.DetachTimer();
             cancellation = deadline.WorkCancellation;
             deadline.WorkCancellation = null;
@@ -129,20 +131,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
                 lock (refreshEntry!.Sync)
                 {
                     if (ReferenceEquals(refreshEntry.RefreshFlight, flight))
-                    {
-                        refreshEntry.RefreshFlight = null;
-                        refreshEntry.RecordRefreshFailure(_timeProvider.GetTimestamp());
-                        removeExpired = IsExpiredForRemovalLocked(refreshEntry);
-                    }
-                }
-
-                if (removeExpired)
-                {
-                    RemoveExpiredEntryLocked(refreshEntry);
-                }
-                else
-                {
-                    reattached = ReattachPolicyLocked(refreshEntry);
+                        reattached = FinishFailedRefreshLocked(refreshEntry);
                 }
             }
             else if (!flight.IsRefresh)

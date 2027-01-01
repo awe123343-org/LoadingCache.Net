@@ -10,6 +10,121 @@ public sealed class EntryDirectoryTests
     private static readonly TimeSpan Watchdog = TimeSpan.FromSeconds(10);
 
     [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public void AColdStreamReusesOnlyRetiredMappingsAndClearResetsItsEvidence(bool timed)
+    {
+        const int capacity = 4096;
+        bool reused = false;
+        int generation = 0;
+        using var engine = new CacheEngine<int, int>(
+            new CacheEngineOptions<int, int>
+            {
+                MaximumSize = capacity,
+                ExpireAfterWrite = timed ? TimeSpan.FromHours(1) : null,
+                TestHooks = new()
+                {
+                    BeforeEntryPublicationCommit = item =>
+                    {
+                        generation = ((PolicyEntry)item).Generation;
+                        reused |= generation > 1;
+                    },
+                },
+            }
+        );
+        engine.Put(0, 0);
+        int first = System.Runtime.GCSettings.IsServerGC ? 0 : 1;
+        generation.Should().Be(first);
+
+        for (int i = 1; i < capacity * 5; i++)
+            engine.Put(i, i);
+        reused.Should().BeTrue();
+        engine.CleanUp();
+        engine.EstimatedCount.Should().Be(capacity);
+        engine.AssertInvariants();
+        for (int i = 0; i < capacity * 5; i++)
+            if (engine.TryGet(i, out var value))
+                value.Should().Be(i);
+
+        engine.Clear();
+        engine.Put(0, -1);
+        generation.Should().Be(first);
+        engine.TryGet(0, out var fresh).Should().BeTrue();
+        fresh.Should().Be(-1);
+        engine.AssertInvariants();
+    }
+
+    [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task ADetachedPlaceholderCannotAttractNewWaiters(
+        bool clear,
+        CancellationToken cancellationToken
+    )
+    {
+        var comparer = new SplitComparer();
+        await using var held = new BlockingTestHook(Watchdog);
+        using var engine = new CacheEngine<int, int>(
+            new CacheEngineOptions<int, int>
+            {
+                MaximumSize = 32,
+                Comparer = comparer,
+                RecordStatistics = true,
+            }
+        );
+        var first = new TaskCompletionSource<int>(
+            TaskCreationOptions.RunContinuationsAsynchronously
+        );
+        var next = new TaskCompletionSource<int>(
+            TaskCreationOptions.RunContinuationsAsynchronously
+        );
+        Task<int> original = engine
+            .GetAsync(1, (_, _) => first.Task, CancellationToken.None)
+            .AsTask();
+        comparer.BeforeComparison = held.Invoke;
+        var paused = Task.Run(
+            () =>
+                engine.GetAsync(
+                    1,
+                    static (_, _) => throw new InvalidOperationException(),
+                    CancellationToken.None
+                ),
+            CancellationToken.None
+        );
+        try
+        {
+            // The probe holds the old key but has yet to observe its flight.
+            await held.Entered.WaitAsync(Watchdog, cancellationToken);
+            if (clear)
+                engine.Clear();
+            else
+                engine.Invalidate(1).Should().BeTrue();
+            Task<int> current = engine
+                .GetAsync(1, (_, _) => next.Task, CancellationToken.None)
+                .AsTask();
+            held.Release();
+            var joined = await paused.WaitAsync(Watchdog, cancellationToken);
+            joined.AsTask().Should().BeSameAs(current);
+            next.SetResult(20);
+            (await current.WaitAsync(Watchdog, cancellationToken)).Should().Be(20);
+            original.IsCompleted.Should().BeFalse();
+        }
+        finally
+        {
+            held.Release();
+            first.TrySetResult(10);
+            next.TrySetResult(20);
+        }
+
+        (await original.WaitAsync(Watchdog, cancellationToken)).Should().Be(10);
+        held.TimedOut.Should().BeFalse();
+        engine.TryGet(1, out int value).Should().BeTrue();
+        value.Should().Be(20);
+        engine.GetStatistics().CoalescedWaiters.Should().Be(1);
+        engine.AssertInvariants();
+    }
+
+    [Test]
     [Arguments("value")]
     [Arguments("quiet")]
     [Arguments("task")]
@@ -268,6 +383,88 @@ public sealed class EntryDirectoryTests
         engine.CleanUp();
         engine.TryGet(0, out var value).Should().BeTrue();
         value.Should().Be(-1);
+        engine.AssertInvariants();
+    }
+
+    [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task ShrinkingTheMaximumPreservesReadersReservationsAndDeadlines(
+        bool timed,
+        CancellationToken cancellationToken
+    )
+    {
+        var clock = new FakeTimeProvider();
+        var comparer = new SplitComparer();
+        int transfers = 0;
+        using var engine = new CacheEngine<int, int>(
+            new CacheEngineOptions<int, int>
+            {
+                MaximumSize = 32768,
+                Comparer = comparer,
+                TimeProvider = clock,
+                ExpireAfterAccess = timed ? TimeSpan.FromSeconds(70) : null,
+                ExpireAfterWrite = timed ? TimeSpan.FromSeconds(100) : null,
+                TestHooks = new LoadingCacheTestHooks { BeforeDirectorySwap = () => transfers++ },
+            }
+        );
+        for (int i = 1; i <= 16384; i++)
+            engine.Put(i, i);
+        engine.Put(-1, 10);
+        engine.CleanUp();
+        for (int i = 81; i <= 16384; i++)
+            engine.Invalidate(i);
+        clock.Advance(TimeSpan.FromSeconds(40));
+        engine.Put(-2, 20);
+        engine.CleanUp();
+
+        // Keep the head of a collision chain in flight while a reader is
+        // searching the old chain for a value further down.
+        var source = new TaskCompletionSource<int>(
+            TaskCreationOptions.RunContinuationsAsynchronously
+        );
+        Task<int> pending = engine.GetAsync(-3, (_, _) => source.Task, cancellationToken).AsTask();
+        await using var held = new BlockingTestHook(Watchdog);
+        comparer.BeforeComparison = held.Invoke;
+        Task<int> reader = Task.Run(
+            () => engine.TryGet(-1, out int value) ? value : -1,
+            CancellationToken.None
+        );
+        try
+        {
+            await held.Entered.WaitAsync(Watchdog, cancellationToken);
+            int before = transfers;
+            engine.Policy.Eviction!.SetMaximum(128);
+            transfers.Should().BeGreaterThan(before);
+            engine.ReservedLoadCount.Should().Be(1);
+        }
+        finally
+        {
+            held.Release();
+            source.TrySetResult(30);
+        }
+        (await reader.WaitAsync(Watchdog, cancellationToken)).Should().Be(10);
+        (await pending.WaitAsync(Watchdog, cancellationToken)).Should().Be(30);
+        held.TimedOut.Should().BeFalse();
+        engine.CleanUp();
+        engine.EstimatedCount.Should().Be(83);
+        engine.AssertInvariants();
+
+        // The read at 40 renewed idle time, but cannot extend the write deadline.
+        clock.Advance(TimeSpan.FromSeconds(30));
+        engine.CleanUp();
+        engine.EstimatedCount.Should().Be(timed ? 3 : 83);
+        clock.Advance(TimeSpan.FromSeconds(30));
+        engine.CleanUp();
+        engine.EstimatedCount.Should().Be(timed ? 2 : 83);
+        engine.TryGet(-1, out _).Should().Be(!timed);
+        engine.TryGet(-3, out int loaded).Should().BeTrue();
+        loaded.Should().Be(30);
+
+        engine.Policy.Eviction!.SetMaximum(4096);
+        for (int i = 1000; i < 3000; i++)
+            engine.Put(i, i);
+        engine.CleanUp();
         engine.AssertInvariants();
     }
 
@@ -617,6 +814,62 @@ public sealed class EntryDirectoryTests
     }
 
     [Test]
+    [Arguments("sync")]
+    [Arguments("async")]
+    [Arguments("put")]
+    public async Task MissRechecksTheCollisionChainBeforeInstallingAnEquivalentKey(
+        string operation,
+        CancellationToken cancellationToken
+    )
+    {
+        await using var held = new BlockingTestHook(Watchdog);
+        var comparer = new CollisionComparer();
+        using var engine = Create(comparer);
+        engine.Put(3, 103);
+        engine.Put(4, 104);
+
+        // Pause on the second entry. Prepending a mapping changes neither
+        // the suffix being searched nor the stripe's unlink counter.
+        comparer.OnNextComparison = () => comparer.OnNextComparison = held.Invoke;
+        Task probe = Task.Run(
+            async () =>
+            {
+                if (operation == "put")
+                    engine.Put(257, 201);
+                else if (operation == "sync")
+                    engine.GetOrAdd(257, static _ => -1, CancellationToken.None).Should().Be(101);
+                else
+                {
+                    int loaded = await engine.GetAsync(
+                        257,
+                        static (_, _) => Task.FromResult(-1),
+                        CancellationToken.None
+                    );
+                    loaded.Should().Be(101);
+                }
+            },
+            CancellationToken.None
+        );
+        try
+        {
+            await held.Entered.WaitAsync(Watchdog, cancellationToken);
+            engine.Put(1, 101);
+            engine.Put(2, 102);
+        }
+        finally
+        {
+            held.Release();
+            await probe.WaitAsync(Watchdog, CancellationToken.None);
+        }
+        held.TimedOut.Should().BeFalse();
+        engine.CleanUp();
+        engine.EstimatedCount.Should().Be(4);
+        engine.TryGet(1, out int value).Should().BeTrue();
+        value.Should().Be(operation == "put" ? 201 : 101);
+        engine.AssertInvariants();
+    }
+
+    [Test]
     [Arguments(0)]
     [Arguments(int.MinValue)]
     [Arguments(int.MaxValue)]
@@ -656,6 +909,43 @@ public sealed class EntryDirectoryTests
             }
             engine.AssertInvariants();
         }
+    }
+
+    [Test]
+    [Arguments(0)]
+    [Arguments(1)]
+    public void AChangeInWeightMixCanOutgrowTheInitialDirectoryEstimate(int lighterWeight)
+    {
+        const int heavyCount = 8_192;
+        const int capacity = heavyCount * 4;
+        int transfers = 0;
+        using var engine = new CacheEngine<int, int>(
+            new CacheEngineOptions<int, int>
+            {
+                MaximumWeight = capacity,
+                MaximumResidentCount = capacity,
+                Weigher = static (_, value) => value,
+                Comparer = EqualityComparer<int>.Create(static (x, y) => x == y, static x => x / 2),
+                TestHooks = new LoadingCacheTestHooks { BeforeDirectorySwap = () => transfers++ },
+            }
+        );
+        for (int key = 0; key < heavyCount; key++)
+            engine.Put(key, 4);
+        engine.CleanUp();
+        int heavyTransfers = transfers;
+        heavyTransfers.Should().BePositive();
+        for (int key = 0; key < capacity; key++)
+            engine.Put(key, lighterWeight);
+        engine.CleanUp();
+
+        transfers.Should().BeGreaterThan(heavyTransfers);
+        engine.EstimatedCount.Should().Be(capacity);
+        for (int key = 0; key < capacity; key++)
+        {
+            engine.Policy.TryGetQuietly(key, out int actual).Should().BeTrue();
+            actual.Should().Be(lighterWeight);
+        }
+        engine.AssertInvariants();
     }
 
     [Test]
@@ -795,5 +1085,18 @@ public sealed class EntryDirectoryTests
         }
 
         public int GetHashCode(int obj) => hash;
+    }
+
+    private sealed class SplitComparer : IEqualityComparer<int>
+    {
+        internal Action? BeforeComparison;
+
+        public bool Equals(int x, int y)
+        {
+            Interlocked.Exchange(ref BeforeComparison, null)?.Invoke();
+            return x == y;
+        }
+
+        public int GetHashCode(int key) => key < 0 ? 0 : key;
     }
 }

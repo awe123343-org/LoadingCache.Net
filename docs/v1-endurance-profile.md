@@ -26,7 +26,9 @@ Preserve failures and investigate roots; never relax thresholds retrospectively.
 
 ## Execution and evidence
 
-One runtime/CPU lane at a time. Build/format before freezing source, tests, probes and runtime. The runner performs no build/restore and rejects existing output. Copy sources/binaries into inputs and record hashes, commands, overrides, PID, actual runtime, elapsed and exit. Default JIT/tiering/PGO only; inherited tuning/GCStress overrides are rejected.
+Run one runtime at a time. Build and format before freezing source, tests, probes and runtime. The runner performs no build or restore and rejects existing output. It copies sources and binaries into inputs and records hashes, commands, overrides, PID, actual runtime, elapsed time and exit status. Use default JIT, tiering and PGO settings. The runner rejects tiering and GCStress overrides.
+
+Each workload records the effective collector in its start event. Pass `--server-gc` to request Server GC and reject a run if any workload uses Workstation GC. Omit the switch to inherit the host's choice. The workload and acceptance thresholds are the same for both collectors.
 
 ```sh
 dotnet build tools/LoadingCache.EnduranceProbe/LoadingCache.EnduranceProbe.csproj -c Release

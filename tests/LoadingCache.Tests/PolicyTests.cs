@@ -6,6 +6,36 @@ namespace LoadingCache.Tests;
 public sealed class PolicyTests
 {
     [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public void ColdTurnoverRequiresAnEntireIntervalWithoutWindowHits(bool unitWeight)
+    {
+        const int capacity = 1024;
+        var policy = new WindowTinyLfuPolicy<int>(
+            capacity,
+            seed: 97,
+            maximumCount: capacity,
+            unitWeight: unitWeight
+        );
+        var last = AddNodes(policy, capacity + 1)[^1];
+        policy.ColdWindow.Should().BeFalse();
+        policy.RecordAccess(last);
+        AddNodes(policy, capacity / 4);
+        policy.ColdWindow.Should().BeFalse();
+        last = AddNodes(policy, capacity / 4)[^1];
+        policy.ColdWindow.Should().BeTrue();
+        policy.RecordAccess(last);
+        AddNodes(policy, capacity / 4);
+        policy.ColdWindow.Should().BeFalse();
+
+        AddNodes(policy, capacity / 4);
+        policy.ColdWindow.Should().BeTrue();
+        policy.SetMaximum(capacity * 2);
+        policy.ColdWindow.Should().BeFalse();
+        policy.AssertInvariants();
+    }
+
+    [Test]
     [Arguments(1)]
     [Arguments(2)]
     [Arguments(3)]

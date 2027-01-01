@@ -1,6 +1,5 @@
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
-using System.Runtime.InteropServices;
 
 namespace LoadingCache;
 
@@ -14,14 +13,20 @@ internal sealed partial class CacheEngine<TKey, TValue>
     private const int MinimumStripeCount = 16;
     private const int DefaultWriteCapacity = 256;
     private const int MaxConcurrentWriteCapacity = 2048;
+    private const int FullJournalThreshold = 32;
+    private const int MaxAssistedBatches = 32;
+    private static readonly TimeSpan RefillBudget = TimeSpan.FromMicroseconds(250);
 
     // More independent key owners reduce contention during replay. Divide
-    // the existing journal budget, keeping at least 16 changes per half
+    // the existing journal budget, keeping at least 32 changes per stripe
     // when widening. Small caches and narrow machines stay at the floor.
     private static int KeyStripeCount(int capacity, int processorStripes) =>
         Math.Max(
             MinimumStripeCount,
-            Math.Min(Math.Min(capacity, MaxConcurrentWriteCapacity) / 32, processorStripes)
+            Math.Min(
+                Math.Min(capacity, MaxConcurrentWriteCapacity) / FullJournalThreshold,
+                processorStripes
+            )
         );
 
     // At most 1/32 of the configured maximum above the small-cache
@@ -34,13 +39,17 @@ internal sealed partial class CacheEngine<TKey, TValue>
         return capacity;
     }
 
-    private readonly KeyStripe[] _stripes;
+    // An empty array means independent writers have yet to start.
+    // The configured stripe count and journal capacity never change.
+    private KeyStripe[] _stripes = [];
+    private int _coldExclusiveDepth;
     private readonly int _stripeCapacity;
     private volatile bool _assisting;
+    private int _capacityWaiters;
 
     // Written and read by the policy owner only.
     private bool _batchVictims;
-    private bool HasKeyStripes => _stripes.Length > 1;
+    private bool HasKeyStripes => _stripeCapacity != 0;
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static uint Spread(uint hash) => hash ^ (hash >> 16);
@@ -53,11 +62,25 @@ internal sealed partial class CacheEngine<TKey, TValue>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private KeyStripe ForHash(uint hash) => _stripes[StripeIndex(hash, _stripes.Length)];
 
+    // A single policy owner advances all consumer cursors. Pack them
+    // together and away from the producer tails on the key stripes.
+    private struct PolicyCursors(int cursor)
+    {
+        internal long Applied;
+        internal int Released = cursor;
+        internal int Head = cursor;
+        internal int Cut = cursor;
+    }
+
     // This state outlives the table. Clearing membership must not release
     // outstanding work or lose the installer of a detached load.
-    private sealed class KeyStripe(int cursor)
+    private sealed class KeyStripe(int cursor, PolicyCursors[] cursors, int index)
     {
-        internal readonly List<Flight> Active = [];
+        // Keep directory links here, on the engine side of the weak observer.
+        // A suspended backend owns its flight, but must not root a hash bucket
+        // or the resident policy queues via a pending entry or a refresh.
+        internal List<(Flight Flight, object? Mappings)>? Active;
+        internal PendingObserver? SpareObserver;
         internal int Reserved;
         internal int Executing;
         internal int Running;
@@ -71,10 +94,10 @@ internal sealed partial class CacheEngine<TKey, TValue>
         // the change may not return before the policy has applied it.
         internal bool Urgent;
 
-        // One producer (the key owner) and one consumer (policy). At
-        // most half a ring is granted to either side. [Head, Cut) is
-        // being applied and [Cut, Tail) is ready for the next pass.
-        // Monotone cursors can wrap. Their differences stay bounded.
+        // One producer (the key owner) and one consumer (policy).
+        // [Head, Cut) awaits replay. [Cut, Tail) belongs to the next pass.
+        // Applied changes in [Released, Head) can still have outstanding
+        // victims. Cursor differences stay bounded across integer wrap.
         internal Entry?[] Changes = [];
         internal bool Buffered => Changes.Length != 0;
         internal int Tail = cursor;
@@ -82,12 +105,10 @@ internal sealed partial class CacheEngine<TKey, TValue>
         internal long Full;
         internal long Discarded;
 
-        // Written by the policy owner while the key owner works on the
-        // fields above, so keep the two sides on different cache lines.
-        private PolicyCursors _policy = new() { Head = cursor, Cut = cursor };
-        internal ref int Head => ref _policy.Head;
-        internal ref int Cut => ref _policy.Cut;
-        internal ref long Applied => ref _policy.Applied;
+        internal ref int Head => ref cursors[index].Head;
+        internal ref int Released => ref cursors[index].Released;
+        internal ref int Cut => ref cursors[index].Cut;
+        internal ref long Applied => ref cursors[index].Applied;
 
         // The policy owner links the victims of one batch through their
         // retired policy nodes, then takes this key lock once for them all.
@@ -97,11 +118,21 @@ internal sealed partial class CacheEngine<TKey, TValue>
         internal int Pending => unchecked(Volatile.Read(ref Tail) - Volatile.Read(ref Cut));
         internal int Backlog => unchecked(Volatile.Read(ref Tail) - Head);
 
-        internal bool HasRoom(int needed) => !Buffered || Pending <= Changes.Length / 2 - needed;
+        internal bool HasRoom(int needed)
+        {
+            int length = Changes.Length;
+            if (length == 0)
+                return true;
+            // Small rings guarantee a second batch even during a slow
+            // replay. Larger rings can use all slots outside the batch.
+            if (length < FullJournalThreshold)
+                return Pending <= length / 2 - needed;
+            int occupied = unchecked(Volatile.Read(ref Tail) - Volatile.Read(ref Released));
+            return occupied <= length - needed;
+        }
 
-        // Announce the captured batch before replaying any stripe. A
-        // producer may immediately use the next half, without wrapping
-        // into the entries this policy owner is about to consume.
+        // Freeze the prefix before replaying any stripe. On a small
+        // journal this also grants the next half to the producer.
         internal bool Capture()
         {
             // Preserve the remainder of an interrupted pass.
@@ -147,6 +178,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
             Array.Clear(Changes);
             Head = Tail;
             Volatile.Write(ref Cut, Tail);
+            Volatile.Write(ref Released, Tail);
         }
     }
 
@@ -154,6 +186,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
     // the caller owns the control gate and all configured key locks.
     private readonly struct Mutation : IDisposable
     {
+        internal const int ColdExclusive = -2;
         private readonly CacheEngine<TKey, TValue> _owner;
         private readonly int _index;
         private readonly int _tail;
@@ -170,7 +203,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
             if (_index >= 0)
                 _owner.ExitKey(_owner._stripes[_index], _tail);
             else if (_owner.HasKeyStripes)
-                _owner.ExitExclusive();
+                _owner.ExitExclusive(_index == ColdExclusive);
             else
                 Monitor.Exit(_owner._gate);
         }
@@ -193,27 +226,61 @@ internal sealed partial class CacheEngine<TKey, TValue>
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private Mutation EnterKey(uint hash, int required = 0)
+    private Mutation EnterKey(uint hash, int required = 0, bool sharedLoad = false)
     {
-        if (!HasKeyStripes)
+        var owners = Volatile.Read(ref _stripes);
+        if (owners.Length == 0)
+            owners = StartWriters();
+        if (owners.Length == 1)
         {
             Monitor.Enter(_gate);
             return new(this);
         }
 
-        int index = StripeIndex(hash, _stripes.Length);
-        var stripe = _stripes[index];
+        int index = StripeIndex(hash, owners.Length);
+        var stripe = owners[index];
         Monitor.Enter(stripe);
         if (Volatile.Read(ref _disposed) == 0 && (required == 0 || stripe.HasRoom(required)))
             return new(this, index, stripe.Tail);
-        return EnterUnderPressure(index, required);
+        return EnterUnderPressure(index, required, sharedLoad);
+    }
+
+    // First access synchronises with Clear, shutdown and engine-wide
+    // snapshots. Subsequent writers take only the selected stripe.
+    private KeyStripe[] StartWriters()
+    {
+        lock (_entries)
+        {
+            if (_stripes.Length == 0)
+                InitializeStripes();
+            return _stripes;
+        }
+    }
+
+    private void InitializeStripes()
+    {
+        int cursor = _testHooks?.InitialWriteCursor ?? 0;
+        var owners = new KeyStripe[_entries.WriterCount];
+        var cursors = new PolicyCursors[owners.Length];
+        for (int i = 0; i < owners.Length; i++)
+        {
+            cursors[i] = new PolicyCursors(cursor);
+            owners[i] = new KeyStripe(cursor, cursors, i);
+        }
+        // A custom clock can re-enter from a dictionary count. Preserve
+        // every outstanding exclusive scope before publishing the owners.
+        for (int level = 0; level < _coldExclusiveDepth; level++)
+            foreach (var stripe in owners)
+                Monitor.Enter(stripe);
+        _entries.Attach(owners);
+        Volatile.Write(ref _stripes, owners);
     }
 
     // Entered with one key lock. During shutdown the final flight can
     // close the shared cancellation source only with the whole registry
     // stable. At capacity, release the key before helping eviction, which
     // may select a victim from this stripe or any other stripe.
-    private Mutation EnterUnderPressure(int index, int required)
+    private Mutation EnterUnderPressure(int index, int required, bool sharedLoad)
     {
         var stripe = _stripes[index];
         while (Volatile.Read(ref _disposed) == 0)
@@ -224,15 +291,54 @@ internal sealed partial class CacheEngine<TKey, TValue>
                 stripe.Full++;
             Monitor.Exit(stripe);
             _testHooks?.OnWriteStripeFull?.Invoke();
-            lock (_gate)
+            if (TryEnterForCapacity(stripe, required, sharedLoad))
             {
-                if (_disposed == 0 && !stripe.HasRoom(required))
-                    DrainChanges();
+                try
+                {
+                    if (_disposed == 0 && !stripe.HasRoom(required))
+                        DrainChanges();
+                }
+                finally
+                {
+                    Monitor.Exit(_gate);
+                }
             }
             Monitor.Enter(stripe);
         }
         Monitor.Exit(stripe);
         return EnterExclusive();
+    }
+
+    // An unlocked check can only suggest a retry. The stripe owner always
+    // validates the reservation again before touching the journal.
+    private bool TryEnterForCapacity(KeyStripe stripe, int required, bool sharedLoad)
+    {
+        if (stripe.HasRoom(required))
+            return false;
+
+        if (sharedLoad)
+        {
+            // A single parked completion can stall many independent callers.
+            // Give the current batch a chance to make room, then recheck
+            // once before joining the ordinary wait for the policy lock.
+            if (Monitor.TryEnter(_gate, millisecondsTimeout: 1))
+                return true;
+            if (stripe.HasRoom(required))
+                return false;
+        }
+
+        // Only writers about to block for space ask the current owner
+        // to keep helping. A grant is still checked under the key.
+        Interlocked.Increment(ref _capacityWaiters);
+        try
+        {
+            Monitor.Enter(_gate);
+            return true;
+        }
+        finally
+        {
+            Interlocked.Decrement(ref _capacityWaiters);
+        }
     }
 
     private Mutation EnterFlight(Flight flight, int required = 0) =>
@@ -246,7 +352,10 @@ internal sealed partial class CacheEngine<TKey, TValue>
                 return;
             try
             {
-                _entries.CheckCapacity(_testHooks?.BeforeDirectorySwap);
+                _entries.CheckCapacity(
+                    _testHooks?.BeforeDirectorySwap,
+                    _policy.EstimateFullCount()
+                );
             }
             catch (OutOfMemoryException)
             {
@@ -268,6 +377,18 @@ internal sealed partial class CacheEngine<TKey, TValue>
         int held = 0;
         try
         {
+            if (Volatile.Read(ref _stripes).Length == 0)
+            {
+                // A policy drain must never stall the first mutation. Only
+                // global changes join initialisation on the directory.
+                Monitor.Enter(_entries);
+                if (_stripes.Length == 0)
+                {
+                    _coldExclusiveDepth++;
+                    return new(this, Mutation.ColdExclusive);
+                }
+                Monitor.Exit(_entries);
+            }
             for (; held < _stripes.Length; held++)
                 Monitor.Enter(_stripes[held]);
             return new(this);
@@ -281,10 +402,15 @@ internal sealed partial class CacheEngine<TKey, TValue>
         }
     }
 
-    private void ExitExclusive()
+    private void ExitExclusive(bool cold)
     {
         for (int i = _stripes.Length - 1; i >= 0; i--)
             Monitor.Exit(_stripes[i]);
+        if (cold)
+        {
+            _coldExclusiveDepth--;
+            Monitor.Exit(_entries);
+        }
         Monitor.Exit(_gate);
     }
 
@@ -300,8 +426,31 @@ internal sealed partial class CacheEngine<TKey, TValue>
             try
             {
                 _assisting = true;
-                if (_disposed == 0)
-                    DrainChanges();
+                // A refill tells us about new work on this stripe. Time
+                // only the extra work after the initial batch. Return
+                // space and finish each batch before deciding to continue.
+                var clock = _testHooks?.WritePacingClock ?? TimeProvider.System;
+                long started = 0;
+                for (int pass = 1; pass <= MaxAssistedBatches; pass++)
+                {
+                    if (_disposed != 0 || !DrainChanges() || stripe.Pending <= 0)
+                        break;
+                    _policy.ObserveConcurrentWrites();
+                    if (_stripeCapacity < FullJournalThreshold)
+                        break;
+                    if (_evictionListener is not null)
+                    {
+                        if (_currentEvictionScope?.CanContinue(this) != true)
+                            break;
+                    }
+                    else if (pass == 1)
+                        started = clock.GetTimestamp();
+                    else if (
+                        Volatile.Read(ref _capacityWaiters) == 0
+                        && clock.GetElapsedTime(started) >= RefillBudget
+                    )
+                        break;
+                }
             }
             finally
             {
@@ -332,13 +481,12 @@ internal sealed partial class CacheEngine<TKey, TValue>
     {
         Debug.Assert(Monitor.IsEntered(_gate));
         bool work = false;
-        foreach (var stripe in _stripes)
+        foreach (var stripe in Volatile.Read(ref _stripes))
             work |= stripe.Capture();
         if (!work)
             return false;
         _policy.BeginChanges();
         // Producers keep updating their stripe while this batch replays.
-        // Touch it once to release the batch and once to retire victims.
         _batchVictims = true;
         try
         {
@@ -350,23 +498,36 @@ internal sealed partial class CacheEngine<TKey, TValue>
         finally
         {
             _batchVictims = false;
-            foreach (var stripe in _stripes)
-                if (stripe.Victims is not null)
-                    RetireVictims(stripe);
+            try
+            {
+                foreach (var stripe in _stripes)
+                    if (stripe.Victims is not null)
+                        RetireVictims(stripe);
+            }
+            finally
+            {
+                // One admission may evict from any stripe. Keep its space
+                // charged until all retirements finish, even across stripes.
+                // An interrupted replay releases only the applied prefix.
+                if (_stripeCapacity >= FullJournalThreshold)
+                    foreach (var stripe in _stripes)
+                        if (stripe.Released != stripe.Head)
+                            Volatile.Write(ref stripe.Released, stripe.Head);
+            }
         }
         return true;
     }
 
-    // A captured journal can admit up to half its ring while the other
-    // half refills. Allow that much expiry work per contributing stripe.
+    // Keep a half ring of expiry work per contributing stripe and cover
+    // a larger captured prefix up to the global candidate budget.
     // Head and Cut belong to the policy owner, even as Tail advances.
     private int ExpirationBudgetForBatch()
     {
         int budget = 0;
         foreach (var stripe in _stripes)
             if (stripe.Head != stripe.Cut)
-                budget += _stripeCapacity / 2;
-        return Math.Clamp(budget, ExpirationAdvanceBudget, MaxConcurrentWriteCapacity / 2);
+                budget += Math.Max(_stripeCapacity / 2, unchecked(stripe.Cut - stripe.Head));
+        return Math.Clamp(budget, ExpirationAdvanceBudget, MaxConcurrentWriteCapacity);
     }
 
     private void Replay(KeyStripe stripe)
@@ -391,19 +552,4 @@ internal sealed partial class CacheEngine<TKey, TValue>
             stripe.Release(applied);
         }
     }
-}
-
-// A generic type cannot declare an explicit layout. The tail also keeps
-// one stripe apart from the next on the heap.
-[StructLayout(LayoutKind.Explicit, Size = 256)]
-internal struct PolicyCursors
-{
-    [FieldOffset(128)]
-    internal long Applied;
-
-    [FieldOffset(136)]
-    internal int Head;
-
-    [FieldOffset(140)]
-    internal int Cut;
 }

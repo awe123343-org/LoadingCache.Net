@@ -339,6 +339,18 @@ internal static class Program
             Task.WaitAll(tasks);
             long end = Stopwatch.GetTimestamp();
             cache.CleanUp();
+            // A timer can have retired the last victims and still be dispatching
+            // their callbacks outside the policy lock. Include delivery in drain time.
+            if (feature == "eviction")
+            {
+                long expected = (long)prefill - capacity + additions;
+                if (Volatile.Read(ref callbacks) < expected)
+                    SpinWait.SpinUntil(
+                        () => Volatile.Read(ref callbacks) >= expected,
+                        TimeSpan.FromSeconds(5)
+                    );
+                Check(Volatile.Read(ref callbacks) == expected, "Wrong eviction listener count.");
+            }
             long drained = Stopwatch.GetTimestamp();
             allocated = GC.GetTotalAllocatedBytes(precise: true) - allocated;
             contentions = Monitor.LockContentionCount - contentions;
@@ -372,11 +384,6 @@ internal static class Program
                     && cache.Policy.Eviction!.WeightedSize == expectedWeight,
                 "Wrong final resident count or weight."
             );
-            if (feature == "eviction")
-                Check(
-                    callbacks == prefill - capacity + additions,
-                    "Wrong eviction listener count."
-                );
             foreach (var key in keys)
             {
                 Check(key.Calls == (load ? 1 : 0), "Wrong number of loads.");

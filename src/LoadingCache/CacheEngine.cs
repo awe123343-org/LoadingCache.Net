@@ -1,6 +1,7 @@
 using LoadingCache.Diagnostics;
 using LoadingCache.Expiration;
 using LoadingCache.Maintenance;
+using LoadingCache.Policy;
 using LoadingCache.ReferenceStorage;
 
 namespace LoadingCache;
@@ -29,8 +30,10 @@ internal sealed partial class CacheEngine<TKey, TValue> : IDisposable
     private readonly CoarseExpirationClock? _coarseExpirationClock;
     private readonly bool _requiresReadTime;
     private readonly bool _useAtomicResidentReads;
-    private readonly bool _useConcurrentResidentWrites;
+    private readonly bool _useUntimedResidentWrites;
+    private readonly bool _canReplaceUnderEntry;
     private readonly bool _useFixedResidentReads;
+    private readonly bool _immutableWeakReads;
     private readonly bool _useFixedWriteSnapshots;
     private readonly bool _hasAutomaticRefresh;
     private readonly bool _deferWriteMaintenance;
@@ -43,7 +46,7 @@ internal sealed partial class CacheEngine<TKey, TValue> : IDisposable
     private readonly object _expirationTimerGate = new();
     private readonly FixedExpirationIndex? _fixedExpiration;
     private readonly bool _hasExpiration;
-    private TimerWheel<Entry>? _expirationWheel;
+    private TimerWheel<VariableOrRefreshEntry>? _expirationWheel;
     private readonly long _expirationOriginTimestamp;
     private ulong _expirationNow;
 
@@ -67,8 +70,7 @@ internal sealed partial class CacheEngine<TKey, TValue> : IDisposable
     internal LoadChainContext<TKey> LoadChain { get; }
     private readonly WeakReference<CacheEngine<TKey, TValue>> _observationOwner;
 
-    private long _nextEpoch;
-    private long _epoch;
+    private PolicyOwner _epoch = new();
     private int _disposed;
     private int _shutdownCancellationCompleted;
     private int _shutdownSourceDisposed;
@@ -230,6 +232,13 @@ internal sealed partial class CacheEngine<TKey, TValue> : IDisposable
             !_requiresReadTime
             && options is { WeakKeys: false, WeakValues: false, OnValueRetired: null }
             && Entry.SupportsAtomicStrongValue;
+        // Without refresh or a clock, every ready weak mapping is
+        // immutable. Replacement always installs a new identity.
+        _immutableWeakReads =
+            (_weakKeys || _weakValues)
+            && !_requiresReadTime
+            && !options.SupportsRefresh
+            && options.OnValueRetired is null;
         _useFixedResidentReads =
             (
                 _hasAutomaticRefresh
@@ -276,10 +285,12 @@ internal sealed partial class CacheEngine<TKey, TValue> : IDisposable
         _assistImmediateWrites = !_deferWriteMaintenance && options.MaintenanceScheduler is null;
         // Fixed deadlines can share an earlier alarm across stripes.
         // A prompt variable wheel still needs the policy owner on each change.
-        bool independent =
+        // A bulk loader still uses the coordinated directory. A Get for
+        // just one key may start privately there too. A batch joining
+        // that key promotes the same reservation into the shared registry.
+        bool privateLoad =
             options
                 is {
-                    SupportsBulkLoading: false,
                     WeakKeys: false,
                     WeakValues: false,
                     OnValueRetired: null,
@@ -296,20 +307,26 @@ internal sealed partial class CacheEngine<TKey, TValue> : IDisposable
             journalCapacity >= 4 * MinimumStripeCount
             && System.Numerics.BitOperations.IsPow2(journalCapacity);
         _deferSyncFlight =
-            independent
+            privateLoad
             && (!options.EnableExpirationScheduler || canStripe)
             && _loadTimeoutTicks < 0
             && _testHooks?.AfterFlightInstalled is null;
-        independent &= canStripe;
+        bool independent = privateLoad && !options.SupportsBulkLoading && canStripe;
+        // A striped load can lend its eviction scope to the ready entry
+        // until callbacks return. Timer handoff and coordinated eviction
+        // still need a shared flight from the start.
+        _deferAsyncFlight =
+            _deferSyncFlight
+            && !options.EnableExpirationScheduler
+            && (options.EvictionListener is null || independent);
         int stripes = independent ? KeyStripeCount(journalCapacity, processorStripes) : 1;
         _stripeCapacity = independent ? journalCapacity / stripes : 0;
         _singleLoadLimit = independent
             ? Math.Min(_maxConcurrentLoads, _bulkPendingKeyLimit)
             : int.MaxValue;
-        _stripes = new KeyStripe[stripes];
         // An eviction listener observes the value at retirement. A
         // replacement itself is visible only to a removal listener.
-        _useConcurrentResidentWrites =
+        _useUntimedResidentWrites =
             !options.SupportsBulkLoading
             && !_requiresReadTime
             && (independent || options.EvictionListener is null)
@@ -320,9 +337,23 @@ internal sealed partial class CacheEngine<TKey, TValue> : IDisposable
                     OnValueRetired: null,
                     RemovalListener: null,
                 };
-        // Workstation collects the surviving window frequently during churn.
-        // Server GC amortizes allocation across heaps and measured faster with
-        // fresh identities. Keep the process's own collector and settings.
+        // A fixed renewal moves the next visit forward. Only the value,
+        // task view and timestamps change, all under the entry monitor.
+        // Keep structural publication and victim retirement on the timed path.
+        _canReplaceUnderEntry =
+            _useUntimedResidentWrites
+            || (
+                independent
+                && _useFixedResidentReads
+                && !_hasAutomaticRefresh
+                && (_useFixedWriteSnapshots || Entry.SupportsAtomicStrongValue)
+                && !options.EnableExpirationScheduler
+                && options.RemovalListener is null
+                && ReferenceEquals(_timeProvider, TimeProvider.System)
+            );
+        // Server GC can afford fresh entries under concurrent pressure.
+        // Use a small pool only on stripes still applying writes inline
+        // after a whole eviction interval without a window hit.
         bool fixedExpiry = _useFixedResidentReads && !_hasAutomaticRefresh;
         if (
             independent
@@ -333,13 +364,21 @@ internal sealed partial class CacheEngine<TKey, TValue> : IDisposable
         {
             // The journal floor covers concurrent publishers even on a tiny
             // cache. Spare storage needs no floor. Budget at most N/8 in all.
-            int budget = System.Runtime.GCSettings.IsServerGC ? 0 : maximum / (8 * stripes);
+            int budget = maximum / (8 * stripes);
+            _reuseColdEntriesOnly =
+                _testHooks?.SpareCapacity is null && System.Runtime.GCSettings.IsServerGC;
+            if (_reuseColdEntriesOnly)
+                budget = Math.Min(8, budget);
             _spareCapacity = Math.Min(_stripeCapacity, _testHooks?.SpareCapacity ?? budget);
         }
-        int cursor = options.TestHooks?.InitialWriteCursor ?? 0;
-        for (int i = 0; i < stripes; i++)
-            _stripes[i] = new KeyStripe(cursor);
-        _entries = new EntryStore(_weakKeys, Comparer, _stripes, _spareCapacity != 0);
+        _entries = new EntryStore(_weakKeys, Comparer, stripes, _spareCapacity != 0);
+        if (!independent)
+            InitializeStripes();
+        if (_recordStatistics || options.EnableMetrics)
+        {
+            _counters = new StripedCacheCounters();
+        }
+
         _policy = new WindowTinyLfuEnginePolicy(
             options.MaximumWeight ?? options.MaximumSize!.Value,
             options.MaximumResidentCount ?? options.MaximumSize,
@@ -350,10 +389,11 @@ internal sealed partial class CacheEngine<TKey, TValue> : IDisposable
             maintenanceReadStripeCount,
             maintenanceReadStripeCapacity,
             options.MaintenanceWriteBufferCapacity ?? DefaultWriteCapacity,
+            owner: _epoch,
             coordinationGate: _gate,
             enableColdStart: enableColdStart,
             unitWeight: options.MaximumWeight is null && _weigher is null,
-            recordReadStatistics: options.RecordStatistics || options.EnableMetrics,
+            counters: _counters,
             deferWriteMaintenance: _deferWriteMaintenance,
             readPacingClock: options.TestHooks?.ReadPacingClock
                 ?? (
@@ -370,7 +410,6 @@ internal sealed partial class CacheEngine<TKey, TValue> : IDisposable
             DrainRejectedPolicyWrites
         );
         Policy = new CachePolicyView(this, options.MaximumWeight.HasValue);
-        _epoch = _nextEpoch = 1;
 
         if (_hasExpiration)
         {
@@ -378,7 +417,7 @@ internal sealed partial class CacheEngine<TKey, TValue> : IDisposable
             _oldestDictionaryWrite = _oldestDictionaryAccess = _expirationOriginTimestamp;
             _expirationTimestamp = _expirationOriginTimestamp;
             if (_expiry is not null)
-                _expirationWheel = new TimerWheel<Entry>();
+                _expirationWheel = new TimerWheel<VariableOrRefreshEntry>();
             else
                 _fixedExpiration = new FixedExpirationIndex(
                     options.ExpireAfterWrite.HasValue,
@@ -500,7 +539,10 @@ internal sealed partial class CacheEngine<TKey, TValue> : IDisposable
     internal bool IsCoordinationLockHeldForTesting =>
         Monitor.IsEntered(_gate)
         || Monitor.IsEntered(_expirationTimerGate)
-        || (HasKeyStripes && _stripes.Any(static stripe => Monitor.IsEntered(stripe)));
+        || (
+            HasKeyStripes
+            && Volatile.Read(ref _stripes).Any(static stripe => Monitor.IsEntered(stripe))
+        );
 
     internal IEqualityComparer<TKey> Comparer { get; }
 
@@ -527,9 +569,15 @@ internal sealed partial class CacheEngine<TKey, TValue> : IDisposable
         ITimer[] timeoutTimers;
         using (EnterExclusive())
         {
-            _epoch = ++_nextEpoch;
+            Volatile.Write(ref _epoch, new PolicyOwner());
             ClearEntriesLocked();
-            flights = [.. _stripes.SelectMany(static stripe => stripe.Active)];
+            flights =
+            [
+                .. _stripes
+                    .Where(static stripe => stripe.Active is not null)
+                    .SelectMany(static stripe => stripe.Active!)
+                    .Select(static item => item.Flight),
+            ];
             timeoutTimers = DetachFlightTimeoutTimersLocked(flights);
         }
 
@@ -622,10 +670,13 @@ internal sealed partial class CacheEngine<TKey, TValue> : IDisposable
                     executing++;
                 else if (
                     entry.Flight is not { IsRefresh: false } current
-                    || (GetBulkGroup(current) is null && !ReferenceEquals(current.Mapping, entry))
                     || ForHash(current.RegistryHash).Active is not { } active
                     || (uint)current.RegistryIndex >= (uint)active.Count
-                    || !ReferenceEquals(active[current.RegistryIndex], current)
+                    || !ReferenceEquals(active[current.RegistryIndex].Flight, current)
+                    || (
+                        GetBulkGroup(current) is null
+                        && !ReferenceEquals(MappingLocked(current), entry)
+                    )
                 )
                 {
                     throw new InvalidOperationException(
@@ -661,8 +712,10 @@ internal sealed partial class CacheEngine<TKey, TValue> : IDisposable
                         "Spare count differs from the stripe list."
                     );
 
+                if (stripe.Active is null)
+                    continue;
                 int index = 0;
-                foreach (Flight flight in stripe.Active)
+                foreach (var (flight, _) in stripe.Active)
                 {
                     if (
                         flight.RegistryIndex != index++

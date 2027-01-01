@@ -461,6 +461,8 @@ public sealed class DynamicExpirationTests
     [Arguments(true, 1)]
     [Arguments(false, 256)]
     [Arguments(true, 256)]
+    [Arguments(false, 1536)]
+    [Arguments(true, 1536)]
     public async Task ExpirationKeepsPaceWithCapturedPublications(bool access, int writes)
     {
         var clock = new FakeTimeProvider();
@@ -477,8 +479,15 @@ public sealed class DynamicExpirationTests
             maximumSize: 65_536
         );
         Policy(engine, access).SetDuration(Second);
-        for (int key = 0; key < 1024; key++)
+        int initial = Math.Max(1024, writes);
+        for (int key = 0; key < initial; key++)
             engine.Put(key, key);
+        // Grow the directory before blocking policy. A resize also needs
+        // the gate and would prevent the whole burst from reaching replay.
+        for (int key = initial; key < initial + writes; key++)
+            engine.Put(key, key);
+        for (int key = initial; key < initial + writes; key++)
+            engine.Invalidate(key);
 
         // The initial cleanup has already sampled the clock. Keep the
         // consumer parked while a burst fills the previously empty journals.
@@ -490,7 +499,7 @@ public sealed class DynamicExpirationTests
             clock.Advance(Second);
             await Task.Run(() =>
                 {
-                    for (int key = 1024; key < 1024 + writes; key++)
+                    for (int key = initial; key < initial + writes; key++)
                         engine.Put(key, key);
                 })
                 .WaitAsync(Watchdog);
@@ -506,12 +515,12 @@ public sealed class DynamicExpirationTests
         // Reading the applied weight replays one batch. It does not run
         // an additional, explicit expiration pass.
         engine.GetStatistics().WriteBufferBacklog.Should().Be(writes);
-        int expired = writes == 1 ? 128 : 1024;
-        engine.Policy.Eviction!.WeightedSize.Should().Be(1024 - expired + writes);
+        int expired = writes == 1 ? 128 : initial;
+        engine.Policy.Eviction!.WeightedSize.Should().Be(initial - expired + writes);
         engine.GetStatistics().ExpiredRemovals.Should().Be(expired);
         engine.GetStatistics().WriteBufferBacklog.Should().Be(0);
-        engine.Policy.TryGetQuietly(1024, out int fresh).Should().BeTrue();
-        fresh.Should().Be(1024);
+        engine.Policy.TryGetQuietly(initial, out int fresh).Should().BeTrue();
+        fresh.Should().Be(initial);
         engine.AssertInvariants();
     }
 
@@ -1255,6 +1264,24 @@ public sealed class DynamicExpirationTests
                 TestHooks = hooks,
             }
         );
+
+    [Test]
+    public void AFirstWriteInsideNestedClockReadsPreservesExclusiveOwnership()
+    {
+        var clock = new CheckClock();
+        using var engine = Create(clock, new LoadingCacheTestHooks { MonotonicCountClock = true });
+        clock.OnTimestamp = () =>
+        {
+            clock.OnTimestamp = () => engine.Put(7, 11);
+            engine.DictionaryCount().Should().Be(1);
+        };
+        engine.DictionaryCount().Should().Be(1);
+        engine.TryGet(7, out int value).Should().BeTrue();
+        value.Should().Be(11);
+        engine.Clear();
+        engine.DictionaryCount().Should().Be(0);
+        engine.AssertInvariants();
+    }
 
     private sealed class CheckClock : TimeProvider
     {

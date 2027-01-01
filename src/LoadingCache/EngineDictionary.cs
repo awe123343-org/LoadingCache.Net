@@ -113,7 +113,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
         foreach (Entry entry in _entries.Entries)
         {
             var timed = (TimedEntry)entry;
-            long write = timed.WriteTimestamp;
+            long write = Volatile.Read(ref timed.WriteTimestamp);
             long access = Volatile.Read(ref timed.AccessTimestamp);
             if (!IsFixedExpired(write, access, now, durations))
                 count++;

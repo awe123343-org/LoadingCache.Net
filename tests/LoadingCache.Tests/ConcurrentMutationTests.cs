@@ -7,6 +7,384 @@ public sealed class ConcurrentMutationTests
     private static readonly TimeSpan Watchdog = TimeSpan.FromSeconds(10);
 
     [Test]
+    public async Task AFullJournalReleasesExactlyItsWrappedPrefix()
+    {
+        // A 512-slot budget over 16 stripes on every processor count.
+        var gates = new Gates();
+        using var cache = Create(gates, maximum: 16_384);
+        await using var held = new BlockingTestHook(Watchdog);
+        gates.Maintenance = held.Invoke;
+        Task maintenance = Start(cache.CleanUp);
+        Task writer = Task.CompletedTask;
+        try
+        {
+            await held.Entered.WaitAsync(Watchdog);
+            var filled = new TaskCompletionSource(
+                TaskCreationOptions.RunContinuationsAsynchronously
+            );
+            writer = Start(() =>
+            {
+                for (int i = 0; i < 16; i++)
+                {
+                    cache.Put(2, i);
+                    cache.Invalidate(2).Should().BeTrue();
+                }
+                filled.SetResult();
+                cache.Put(2, 42);
+            });
+            await gates.Full.Task.WaitAsync(Watchdog);
+            filled.Task.IsCompletedSuccessfully.Should().BeTrue();
+            writer.IsCompleted.Should().BeFalse();
+        }
+        finally
+        {
+            held.Release();
+            await Task.WhenAll(maintenance, writer).WaitAsync(Watchdog);
+        }
+
+        held.TimedOut.Should().BeFalse();
+        cache.CleanUp();
+        var stats = cache.GetPolicyWriteBufferStatistics();
+        stats.Enqueued.Should().Be(33);
+        stats.Dequeued.Should().Be(stats.Enqueued);
+        cache.TryGet(2, out int value).Should().BeTrue();
+        value.Should().Be(42);
+        Check(cache);
+    }
+
+    [Test]
+    public async Task InterruptedReplayReturnsOnlyTheAppliedSlots()
+    {
+        var gates = new Gates();
+        int reads = 0;
+        using var cache = Create(gates, maximum: 16_384, onReplay: () =>
+        {
+            if (++reads == 3)
+                throw new InvalidOperationException("interrupted replay");
+        });
+        await WhilePolicyBusy(cache, gates, () =>
+        {
+            for (int i = 0; i < 16; i++)
+            {
+                cache.Put(2, i);
+                cache.Invalidate(2).Should().BeTrue();
+            }
+        });
+
+        Action clean = cache.CleanUp;
+        clean.Should().ThrowExactly<InvalidOperationException>().WithMessage("interrupted replay");
+        cache.GetPolicyWriteBufferStatistics().Queued.Should().Be(30);
+
+        // The next publisher needs both released slots for commit and rollback.
+        cache.Put(2, 42);
+        gates.Full.Task.IsCompleted.Should().BeFalse();
+        cache.GetPolicyWriteBufferStatistics().Queued.Should().Be(31);
+        Check(cache);
+        cache.GetPolicyWriteBufferStatistics().Dequeued.Should().Be(33);
+        cache.TryGet(2, out int value).Should().BeTrue();
+        value.Should().Be(42);
+    }
+
+    [Test]
+    public async Task AWriterCanReplayARefillWithoutAnotherHandoff()
+    {
+        var gates = new Gates();
+        await using var replay = new BlockingTestHook(Watchdog);
+        Action? pause = null;
+        using var cache = Create(gates, maximum: 65_536, onReplay: () =>
+            Interlocked.Exchange(ref pause, null)?.Invoke()
+        );
+
+        // Start a journal for this key and drain the setup records.
+        await WhilePolicyBusy(cache, gates, () =>
+        {
+            cache.Put(2, 0);
+            cache.Invalidate(2);
+        });
+        cache.CleanUp();
+        pause = replay.Invoke;
+        var writer = Start(() =>
+        {
+            for (int i = 0; i < 64 && !replay.Entered.IsCompleted; i++)
+            {
+                cache.Put(2, i);
+                cache.Invalidate(2).Should().BeTrue();
+            }
+        });
+        try
+        {
+            await replay.Entered.WaitAsync(Watchdog);
+            // The policy owner has captured the old identities. An independent
+            // caller can already publish the next one into the same stripe.
+            await Start(() => cache.GetOrAdd(2, static _ => 99).Should().Be(99))
+                .WaitAsync(Watchdog);
+        }
+        finally
+        {
+            replay.Release();
+            await writer.WaitAsync(Watchdog);
+        }
+
+        replay.TimedOut.Should().BeFalse();
+        cache.GetPolicyWriteBufferStatistics().Queued.Should().Be(0);
+        cache.TryGet(2, out int result).Should().BeTrue();
+        result.Should().Be(99);
+        Check(cache);
+    }
+
+    [Test]
+    public async Task ALongRefillLeavesTheNextPublicationForMaintenance()
+    {
+        var gates = new Gates();
+        await using var first = new BlockingTestHook(Watchdog);
+        await using var second = new BlockingTestHook(Watchdog);
+        const int batch = 8;
+        int replayed = -1;
+        using var cache = Create(gates, maximum: 16_384, onReplay: () =>
+        {
+            if (replayed < 0)
+                return;
+            int index = replayed++;
+            if (index == 0)
+                first.Invoke();
+            else if (index == batch)
+                second.Invoke();
+        });
+
+        // Reuse one key to avoid growing the directory. The eighth
+        // change in the 32-slot journal claims the policy gate.
+        await WhilePolicyBusy(cache, gates, () => cache.Put(2, 0));
+        cache.CleanUp();
+        replayed = 0;
+        var writer = Start(() =>
+        {
+            for (int i = 0; i < batch / 2; i++)
+            {
+                cache.Invalidate(2).Should().BeTrue();
+                cache.Put(2, i);
+            }
+        });
+        try
+        {
+            await first.Entered.WaitAsync(Watchdog);
+            await Start(() => cache.Invalidate(2).Should().BeTrue()).WaitAsync(Watchdog);
+            first.Release();
+            await second.Entered.WaitAsync(Watchdog);
+            await Start(() => cache.Put(2, 2)).WaitAsync(Watchdog);
+            // Only the maintenance clock advances. Stay inside the
+            // backstop interval so it cannot consume the next batch.
+            gates.Clock.Advance(TimeSpan.FromMicroseconds(250));
+        }
+        finally
+        {
+            first.Release();
+            second.Release();
+            await writer.WaitAsync(Watchdog);
+        }
+
+        first.TimedOut.Should().BeFalse();
+        second.TimedOut.Should().BeFalse();
+        cache.GetPolicyWriteBufferStatistics().Queued.Should().Be(1);
+        cache.TryGet(2, out int value).Should().BeTrue();
+        value.Should().Be(2);
+        gates.Clock.Advance(TimeSpan.FromMilliseconds(1));
+        cache.GetPolicyWriteBufferStatistics().Queued.Should().Be(0);
+        Check(cache);
+    }
+
+    [Test]
+    public async Task ListenerDeliveryBoundsVoluntaryReplayEvenIfEveryBatchRefills()
+    {
+        const int capacity = 16_384;
+        const int stripes = 16;
+        const int batch = 8 * stripes;
+        // The eighth change on the first stripe starts the helper.
+        const int first = batch - stripes + 1;
+        var gates = new Gates();
+        var stops = Enumerable.Range(0, 10).Select(_ => new BlockingTestHook(Watchdog)).ToArray();
+        int delivered = 0;
+        int replayed = -1;
+        using var cache = Create(
+            gates,
+            maximum: capacity,
+            onReplay: () =>
+            {
+                if (replayed < 0)
+                    return;
+                int offset = replayed++;
+                if (offset % batch == 0 && offset / batch < stops.Length)
+                    stops[offset / batch].Invoke();
+            },
+            listener: _ => Interlocked.Increment(ref delivered)
+        );
+
+        void Insert(int start, int count)
+        {
+            for (int i = start; i < start + count; i++)
+                cache.Put(i, i);
+        }
+
+        // Start a journal on each stripe, then reach capacity without eviction.
+        await WhilePolicyBusy(cache, gates, () => Insert(0, stripes));
+        Insert(stripes, capacity - stripes);
+        cache.CleanUp();
+        replayed = 0;
+        int inserted = first;
+        Task writer = Start(() => Insert(capacity, first));
+        try
+        {
+            foreach (var stop in stops)
+            {
+                await Task.WhenAny(writer, stop.Entered).WaitAsync(Watchdog);
+                if (writer.IsCompleted)
+                    break;
+                await Start(() => Insert(capacity + inserted, batch)).WaitAsync(Watchdog);
+                inserted += batch;
+                stop.Release();
+            }
+            await writer.WaitAsync(Watchdog);
+        }
+        finally
+        {
+            foreach (var stop in stops)
+                await stop.DisposeAsync();
+            await writer.WaitAsync(Watchdog);
+        }
+
+        // Delivery must interrupt the refills, leaving one batch for cleanup.
+        stops.Should().OnlyContain(stop => !stop.TimedOut);
+        delivered.Should().BeInRange(1024, 1024 + batch - 1);
+        delivered.Should().Be(inserted - batch);
+        replayed = -1;
+        cache.CleanUp();
+        delivered.Should().Be(inserted);
+        Check(cache);
+    }
+
+    [Test]
+    public async Task BufferedVictimsKeepTheirOwnValuesThroughListenerReentryAndFailure()
+    {
+        const int capacity = 16_384;
+        const int stripes = 16;
+        const int extra = 7 * stripes;
+        var gates = new Gates();
+        var delivered = new List<RemovalNotification<int, int>>();
+        CacheEngine<int, int>? owner = null;
+        using var cache = Create(gates, maximum: capacity, listener: notice =>
+        {
+            delivered.Add(notice);
+            if (delivered.Count == 1)
+            {
+                owner!.Clear();
+                owner.Put(notice.Key, -1);
+                throw new InvalidOperationException();
+            }
+        });
+        owner = cache;
+
+        await WhilePolicyBusy(cache, gates, () =>
+        {
+            for (int key = 0; key < stripes; key++)
+                cache.Put(key, key);
+        });
+        for (int key = stripes; key < capacity; key++)
+            cache.Put(key, key);
+        cache.CleanUp();
+
+        for (int key = capacity; key < capacity + extra; key++)
+            cache.Put(key, key);
+        delivered.Should().BeEmpty();
+        cache.CleanUp();
+
+        delivered.Should().HaveCount(extra).And.OnlyHaveUniqueItems(n => n.Key);
+        delivered
+            .Should()
+            .OnlyContain(n => n.Cause == RemovalCause.Size && n.Weight == 1 && n.Value == n.Key);
+        cache.GetStatistics().ListenerFailures.Should().Be(1);
+        cache.EstimatedCount.Should().Be(1);
+        cache.TryGet(delivered[0].Key, out int value).Should().BeTrue();
+        value.Should().Be(-1);
+        Check(cache);
+    }
+
+    [Test]
+    public async Task ABufferedStripeLeavesTheServerPoolBehind()
+    {
+        const int capacity = 4096;
+        int generation = -1;
+        int journalled = 0;
+        var gates = new Gates();
+        using var cache = new CacheEngine<int, int>(
+            new CacheEngineOptions<int, int>
+            {
+                MaximumSize = capacity,
+                TestHooks = new()
+                {
+                    WritePacingClock = gates.Clock,
+                    BeforePolicyMaintenance = () =>
+                        Interlocked.Exchange(ref gates.Maintenance, null)?.Invoke(),
+                    BeforeEntryPublicationCommit = item =>
+                        generation = ((PolicyEntry)item).Generation,
+                    AfterPolicyChangeRecorded = () => journalled++,
+                },
+            }
+        );
+        for (int i = 0; i < capacity * 5; i++)
+            cache.Put(i, i);
+        generation.Should().BePositive();
+        journalled.Should().Be(0);
+
+        await WhilePolicyBusy(cache, gates, () =>
+        {
+            // Same stripe. The first write switches it to the journal.
+            cache.Put(capacity * 5, 1);
+            cache.Put(capacity * 6, 2);
+        });
+        journalled.Should().Be(2);
+        if (System.Runtime.GCSettings.IsServerGC)
+            generation.Should().Be(0);
+        else
+            generation.Should().BePositive();
+        cache.CleanUp();
+        cache.AssertInvariants();
+    }
+
+    [Test]
+    [Arguments(64)]
+    [Arguments(65_536)]
+    public async Task ConcurrentFirstUsePreservesCountsAndJournalCapacity(int maximum)
+    {
+        using var cache = Create(new Gates(), maximum: maximum);
+        int capacity = cache.GetPolicyWriteBufferStatistics().Capacity;
+        capacity.Should().BePositive();
+        cache.GetStatistics().Hits.Should().Be(0);
+        cache.Clear();
+        Check(cache);
+
+        var start = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        Task[] writes = Enumerable
+            .Range(1, 32)
+            .Select(async key =>
+            {
+                await start.Task;
+                cache.TryGet(key, out _).Should().BeFalse();
+                cache.Put(key, key);
+                cache.TryGet(key, out int value).Should().BeTrue();
+                value.Should().Be(key);
+            })
+            .ToArray();
+        start.SetResult();
+        await Task.WhenAll(writes).WaitAsync(Watchdog);
+
+        Check(cache);
+        cache.EstimatedCount.Should().Be(writes.Length);
+        cache.GetPolicyWriteBufferStatistics().Capacity.Should().Be(capacity);
+        var stats = cache.GetStatistics();
+        stats.Hits.Should().Be(writes.Length);
+        stats.Misses.Should().Be(writes.Length);
+    }
+
+    [Test]
     [Arguments(null)]
     [Arguments(2)]
     public async Task AStoppedMutationAllowsOtherKeysToCommit(int? limit)
@@ -131,6 +509,78 @@ public sealed class ConcurrentMutationTests
         Check(cache);
         cache.GetPolicyWriteBufferStatistics().Full.Should().BePositive();
         cache.GetStatistics().Evictions.Should().Be(0);
+    }
+
+    [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task AWriterCanUseSpaceReleasedWhileItWasWaitingForThePolicy(bool sharedLoad)
+    {
+        var gates = new Gates();
+        await using var full = new BlockingTestHook(Watchdog);
+        await using var replay = new BlockingTestHook(Watchdog);
+        using var cache = new CacheEngine<int, int>(
+            new CacheEngineOptions<int, int>
+            {
+                MaximumSize = 256,
+                SupportsBulkLoading = false,
+                TestHooks = new()
+                {
+                    WritePacingClock = gates.Clock,
+                    InitialWriteCursor = int.MaxValue - 3,
+                    BeforePolicyMaintenance = () =>
+                        Interlocked.Exchange(ref gates.Maintenance, null)?.Invoke(),
+                    OnWriteStripeFull = full.Invoke,
+                    BetweenPolicyStateReads = replay.Invoke,
+                },
+            }
+        );
+        await WhilePolicyBusy(cache, gates, () =>
+        {
+            for (int i = 0; i < 4; i++)
+            {
+                cache.Put(2, i);
+                cache.Invalidate(2).Should().BeTrue();
+            }
+        });
+
+        async Task CompleteLoad()
+        {
+            var backend = new TaskCompletionSource<int>(
+                TaskCreationOptions.RunContinuationsAsynchronously
+            );
+            var first = cache.GetAsync(2, (_, _) => backend.Task).AsTask();
+            var second = cache
+                .GetAsync(2, static (_, _) => throw new InvalidOperationException())
+                .AsTask();
+            backend.SetResult(42);
+            (await first.WaitAsync(Watchdog)).Should().Be(42);
+            (await second.WaitAsync(Watchdog)).Should().Be(42);
+        }
+
+        Task writer = sharedLoad ? CompleteLoad() : Start(() => cache.Put(2, 42));
+        Task cleanup = Task.CompletedTask;
+        try
+        {
+            await full.Entered.WaitAsync(Watchdog);
+            cleanup = Start(cache.CleanUp);
+            // The consumer has granted the next half, but still owns
+            // the policy lock and is reading the retired identities.
+            await replay.Entered.WaitAsync(Watchdog);
+            full.Release();
+            await writer.WaitAsync(Watchdog);
+        }
+        finally
+        {
+            full.Release();
+            replay.Release();
+            await Task.WhenAll(cleanup, writer).WaitAsync(Watchdog);
+        }
+        full.TimedOut.Should().BeFalse();
+        replay.TimedOut.Should().BeFalse();
+        Check(cache);
+        cache.TryGet(2, out int value).Should().BeTrue();
+        value.Should().Be(42);
     }
 
     [Test]
@@ -693,7 +1143,9 @@ public sealed class ConcurrentMutationTests
         int? limit = null,
         int maximum = 256,
         IEqualityComparer<int>? comparer = null,
-        int? pending = null
+        int? pending = null,
+        Action? onReplay = null,
+        Action<RemovalNotification<int, int>>? listener = null
     ) =>
         new(
             new CacheEngineOptions<int, int>
@@ -704,10 +1156,13 @@ public sealed class ConcurrentMutationTests
                 RecordStatistics = true,
                 MaxConcurrentLoads = limit,
                 MaxPendingLoadKeys = pending,
+                EvictionListener = listener,
                 TestHooks = new LoadingCacheTestHooks
                 {
                     WritePacingClock = gates.Clock,
                     InitialWriteCursor = int.MaxValue - 3,
+                    BetweenPolicyStateReads = onReplay,
+                    SpareCapacity = listener is null ? null : 0,
                     AfterFlightInstalled = () =>
                         Interlocked.Exchange(ref gates.Installed, null)?.Invoke(),
                     BeforeWriteDeadlineDrain = () =>

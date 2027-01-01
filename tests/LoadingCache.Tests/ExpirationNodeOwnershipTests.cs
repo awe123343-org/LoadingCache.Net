@@ -1,6 +1,7 @@
 using System.Collections;
 using System.Reflection;
 using FluentAssertions;
+using LoadingCache.Expiration;
 using Microsoft.Extensions.Time.Testing;
 
 namespace LoadingCache.Tests;
@@ -18,52 +19,39 @@ public sealed class ExpirationNodeOwnershipTests
     )
     {
         var clock = new FakeTimeProvider(DateTimeOffset.UnixEpoch);
-        // Only per-entry deadlines are scheduled on the wheel.
-        var engine = CreateEngine(clock, "variable");
+        var expiry = new ConstantExpiry
+        {
+            Initial = nodeState == "never-scheduled" ? TimeSpan.MaxValue : Duration,
+        };
+        var engine = CreateEngine(clock, "variable", expiry: expiry);
         using var cache = new Cache<int, string>(engine);
         cache.Put(1, "old");
         cache.CleanUp();
         object gate = ReadField(engine, "_gate")!;
         object oldWheel;
         object entry;
-        object node;
+        ITimerItem timer;
         lock (gate)
         {
             object entries = ReadField(engine, "_entries")!;
             entry = ((IEnumerable)Invoke(entries, "Snapshot")!).Cast<object>().Single();
             oldWheel = ReadField(engine, "_expirationWheel")!;
-            node = ReadField(entry, "TimerNode")!;
-            ReadProperty<bool>(node, "IsScheduled").Should().BeTrue();
+            timer = (ITimerItem)entry;
+            if (nodeState == "detached")
+                Invoke(oldWheel, "Deschedule", entry).Should().Be(true);
 
-            if (nodeState != "bucket")
-            {
-                Invoke(oldWheel, "Deschedule", node).Should().Be(true);
-                if (nodeState == "never-scheduled")
-                {
-                    Invoke(oldWheel, "Retire", node).Should().Be(true);
-                    node = Activator.CreateInstance(
-                        node.GetType(),
-                        InstanceMembers,
-                        binder: null,
-                        args: [entry],
-                        culture: null
-                    )!;
-                    entry.GetType().GetField("TimerNode", InstanceMembers)!.SetValue(entry, node);
-                }
-            }
-
-            // Model an old Entry retained by a caller but absent from the Clear/Dispose
-            // map snapshot. Keep its node so teardown and late scheduling are both tested.
+            // Keep an orphan outside the directory during teardown. Its
+            // old slot may be in use in the replacement wheel.
             Invoke(entries, "TryExchangeExact", entry, null).Should().Be(true);
-            ReadField(entry, "TimerNode").Should().BeSameAs(node);
-            ReadProperty<bool>(node, "IsRetired").Should().BeFalse();
-            ReadProperty<bool>(node, "IsScheduled").Should().Be(nodeState == "bucket");
+            (timer.TimerSlot > 0).Should().Be(nodeState == "bucket");
+            timer.TimerSlot.Should().BeGreaterThanOrEqualTo(0);
         }
 
         switch (operation)
         {
             case "clear":
                 cache.Clear();
+                expiry.Initial = Duration;
                 cache.Put(1, "new");
                 cache.CleanUp();
                 break;
@@ -82,18 +70,12 @@ public sealed class ExpirationNodeOwnershipTests
             object newWheel = ReadField(engine, "_expirationWheel")!;
             newWheel.Should().NotBeSameAs(oldWheel);
             ReadProperty<int>(oldWheel, "Count").Should().Be(0);
-            ReadField(entry, "TimerNode").Should().BeSameAs(node);
-            ReadProperty<bool>(node, "IsRetired").Should().Be(nodeState == "bucket");
-            ReadProperty<bool>(node, "IsScheduled").Should().BeFalse();
-            ReadProperty<long>(node, "OwnerId").Should().Be(0);
+            timer.TimerSlot.Should().Be(nodeState == "bucket" ? -1 : 0);
 
             ulong now = ReadProperty<ulong>(newWheel, "CurrentTime");
             Invoke(engine, "ScheduleExpirationNodeLocked", entry, now);
 
-            ReadField(entry, "TimerNode").Should().BeNull();
-            ReadProperty<bool>(node, "IsRetired").Should().BeTrue();
-            ReadProperty<bool>(node, "IsScheduled").Should().BeFalse();
-            ReadProperty<long>(node, "OwnerId").Should().Be(0);
+            timer.TimerSlot.Should().Be(-1);
             ReadProperty<int>(newWheel, "Count").Should().Be(operation == "clear" ? 1 : 0);
             Invoke(oldWheel, "AssertInvariants");
         }
@@ -333,7 +315,8 @@ public sealed class ExpirationNodeOwnershipTests
         FakeTimeProvider clock,
         string expiration,
         bool scheduler = false,
-        LoadingCacheTestHooks? hooks = null
+        LoadingCacheTestHooks? hooks = null,
+        IExpiry<int, string>? expiry = null
     ) =>
         new(
             new CacheEngineOptions<int, string>
@@ -343,7 +326,7 @@ public sealed class ExpirationNodeOwnershipTests
                 TimeProvider = clock,
                 ExpireAfterWrite = expiration is "write" or "both" ? Duration : null,
                 ExpireAfterAccess = expiration is "access" or "both" ? Duration : null,
-                Expiry = expiration == "variable" ? new ConstantExpiry() : null,
+                Expiry = expiry ?? (expiration == "variable" ? new ConstantExpiry() : null),
                 EnableExpirationScheduler = scheduler,
                 TestHooks = hooks,
             }
@@ -382,8 +365,10 @@ public sealed class ExpirationNodeOwnershipTests
 
     private sealed class ConstantExpiry : IExpiry<int, string>
     {
+        internal TimeSpan Initial { get; set; } = Duration;
+
         public TimeSpan ExpireAfterCreate(int key, string value, TimeSpan currentDuration) =>
-            Duration;
+            Initial;
 
         public TimeSpan ExpireAfterUpdate(int key, string value, TimeSpan currentDuration) =>
             Duration;

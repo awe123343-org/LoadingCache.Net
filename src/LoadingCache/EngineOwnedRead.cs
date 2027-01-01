@@ -57,7 +57,8 @@ internal sealed partial class CacheEngine<TKey, TValue>
                 }
                 else
                 {
-                    TouchWithoutLock(entry, sample.Now);
+                    if (_fixedExpiration is { TracksAccess: true })
+                        TouchWithoutLock(entry, sample.Now);
                     value = liveValue!;
                     readyEntry = entry;
                     variableTimestamp = entry.DeadlineTimestamp;

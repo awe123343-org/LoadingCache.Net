@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using System.Runtime.ExceptionServices;
 using System.Security.Cryptography;
+using LoadingCache.Diagnostics;
 using LoadingCache.Maintenance;
 using LoadingCache.Policy;
 
@@ -93,10 +94,11 @@ internal sealed class WindowTinyLfuEnginePolicy : IDisposable
         int writeBufferCapacity = 256,
         object? coordinationGate = null,
         bool enableColdStart = false,
-        bool recordReadStatistics = true,
+        StripedCacheCounters? counters = null,
         bool deferWriteMaintenance = false,
         TimeProvider? readPacingClock = null,
-        bool unitWeight = false
+        bool unitWeight = false,
+        PolicyOwner? owner = null
     )
     {
         Maximum = maximum;
@@ -110,12 +112,12 @@ internal sealed class WindowTinyLfuEnginePolicy : IDisposable
         _coldStartEnabled = enableColdStart;
         _readPacingClock = readPacingClock;
         _accessConsumer = ConsumeAccess;
-        _policy = CreatePolicy();
+        _policy = CreatePolicy(owner);
         _readMode = _coldStartEnabled ? Cold : Buffered;
         _pendingAccesses = new StripedReadBuffer<PolicyEntry>(
             readStripeCount,
             readStripeCapacity,
-            recordReadStatistics
+            counters
         );
         _pendingWrites = new BoundedWriteBuffer<PolicyWriteEvent>(writeBufferCapacity, _policyGate);
         _writeMaintenanceThreshold = deferWriteMaintenance
@@ -124,6 +126,17 @@ internal sealed class WindowTinyLfuEnginePolicy : IDisposable
     }
 
     public long Maximum { get; private set; }
+
+    // Estimate index capacity under the policy gate.
+    // A weight bound may fill long before the resident count limit.
+    internal int EstimateFullCount()
+    {
+        Debug.Assert(Monitor.IsEntered(_policyGate));
+        int limit = _maximumResidentCount.GetValueOrDefault();
+        if (_unitWeight || _policy.WeightedSize == 0)
+            return limit;
+        return (int)Math.Min(limit, (double)_policy.ResidentCount * Maximum / _policy.WeightedSize);
+    }
 
     internal bool IsSketchInitialized => Volatile.Read(ref _policy).IsSketchInitialized;
 
@@ -245,9 +258,18 @@ internal sealed class WindowTinyLfuEnginePolicy : IDisposable
         }
     }
 
-    // On saturation or contention fall back to the ring.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static bool TryCountRecentHit(PolicyEntry token, int generation, int observed)
     {
+        // An already hot, protected mapping can absorb repeated hits
+        // without bouncing its cache line between readers.
+        if (
+            generation == 0
+            && PolicyEntry.IsCapped(observed)
+            && (~observed & PolicyEntry.ProtectedHitMask) >= ProtectedReadWindow.ConcurrentHitLimit
+        )
+            return true;
+
         return (observed & PolicyEntry.HitMask(observed)) != 0
             && (generation == 0 || (~observed >> PolicyEntry.RecentBits) == generation)
             && Interlocked.CompareExchange(ref token.Observed, observed - 1, observed) == observed;
@@ -355,6 +377,9 @@ internal sealed class WindowTinyLfuEnginePolicy : IDisposable
     }
 
     internal long WindowMaximum => _policy.WindowMaximum;
+    internal bool ColdWindow => _policy.ColdWindow;
+
+    internal void ObserveConcurrentWrites() => _protectedReads?.ObserveConcurrentWrites();
 
     internal void BeginPublication(PolicyEntry token)
     {
@@ -404,15 +429,30 @@ internal sealed class WindowTinyLfuEnginePolicy : IDisposable
 
     private void EnableRecentIfEligible()
     {
-        if (
-            _readMode == Buffered
-            && (_unitWeight ? _policy.WindowMaximum : _policy.PositiveWindowCount)
-                >= 2 * RecentCapacity
-        )
+        if (_readMode != Buffered)
+            return;
+
+        // Unit admissions move at most one candidate. Count recent hits
+        // for at most half the window and replay them before transfer.
+        // A single reweigh can still move an entire weighted prefix.
+        int capacity = RecentCapacity;
+        if (_unitWeight)
         {
-            _recent ??= new PolicyEntry?[RecentCapacity];
-            Volatile.Write(ref _readMode, Recent);
+            long half = _policy.WindowMaximum / 2;
+            if (half == 0)
+                return;
+            if (half < RecentCapacity)
+                capacity = 1 << System.Numerics.BitOperations.Log2((uint)half);
         }
+        else if (_policy.PositiveWindowCount < 2 * RecentCapacity)
+            return;
+
+        if (_recent?.Length != capacity)
+        {
+            _recent = new PolicyEntry?[capacity];
+            _nextRecent = 0;
+        }
+        Volatile.Write(ref _readMode, Recent);
     }
 
     // Weight can move a whole prefix of the window into probation. Replay
@@ -504,7 +544,7 @@ internal sealed class WindowTinyLfuEnginePolicy : IDisposable
         if (_readMode == Recent && token.Node is not null)
         {
             _recent![_nextRecent] = token;
-            _nextRecent = (_nextRecent + 1) & (RecentCapacity - 1);
+            _nextRecent = (_nextRecent + 1) & (_recent.Length - 1);
         }
     }
 
@@ -526,7 +566,7 @@ internal sealed class WindowTinyLfuEnginePolicy : IDisposable
             && _unitWeight
             && _writeCapacityPressure != 0
             && _pendingWrites.Queued == 0
-            && token.Owner is null
+            && token.Queue == PolicyQueue.None
             && token.PendingPolicyWrites == 0
             && !_evictionPending
             && !_readDrainRequested
@@ -543,7 +583,7 @@ internal sealed class WindowTinyLfuEnginePolicy : IDisposable
             {
                 _recent![_nextRecent] = token;
                 token.BeginObserving();
-                _nextRecent = (_nextRecent + 1) & (RecentCapacity - 1);
+                _nextRecent = (_nextRecent + 1) & (_recent.Length - 1);
             }
             return;
         }
@@ -604,8 +644,9 @@ internal sealed class WindowTinyLfuEnginePolicy : IDisposable
         if (_readMode != Recent)
             return;
         Volatile.Write(ref _readMode, Buffered);
-        for (int i = 0; i < RecentCapacity; i++)
-            ReplayRecentLocked((_nextRecent + i) & (RecentCapacity - 1));
+        int capacity = _recent!.Length;
+        for (int i = 0; i < capacity; i++)
+            ReplayRecentLocked((_nextRecent + i) & (capacity - 1));
     }
 
     internal void OnRemove(PolicyEntry token)
@@ -639,14 +680,14 @@ internal sealed class WindowTinyLfuEnginePolicy : IDisposable
         EnqueueWriteLocked(PolicyWriteEvent.Remove(token));
     }
 
-    public void Clear()
+    public void Clear(PolicyOwner? owner = null)
     {
         lock (_policyGate)
         {
             _pendingWrites.Clear(ReleasePendingWrite);
             ResetReadBurstLocked();
             DrainAccessesLocked(MaximumReadDrainPerPass);
-            ResetPolicyLocked();
+            ResetPolicyLocked(owner);
             _evictionPending = false;
             UpdateWriteMaintenanceSignalLocked();
             UpdateMaintenanceSignalLocked();
@@ -1151,7 +1192,7 @@ internal sealed class WindowTinyLfuEnginePolicy : IDisposable
     // An entry is its own first node. A retired node cannot be admitted again.
     private static PolicyNode<PolicyEntry> NewNode(PolicyEntry token, long weight)
     {
-        if (token.Owner is not null)
+        if (token.Queue != PolicyQueue.None)
             return new PolicyNode<PolicyEntry>.Standalone(token, weight, token.Hash);
         token.SetWeight(weight);
         return token;
@@ -1227,18 +1268,19 @@ internal sealed class WindowTinyLfuEnginePolicy : IDisposable
         }
     }
 
-    private void ResetPolicyLocked()
+    private void ResetPolicyLocked(PolicyOwner? owner = null)
     {
         _recent = null;
         _nextRecent = 0;
         _protectedReads = null;
         _establishedReads = 0;
-        WindowTinyLfuPolicy<PolicyEntry> replacement = CreatePolicy();
-        while (_policy.RetireFirst() is { } node)
+        WindowTinyLfuPolicy<PolicyEntry> replacement = CreatePolicy(owner);
+        _policy.RetireAll(static node =>
         {
-            if (ReferenceEquals(node.Value.Node, node))
-                node.Value.Node = null;
-        }
+            var token = node.Value;
+            if (ReferenceEquals(token.Node, node))
+                token.Node = null;
+        });
         // Close cold-start read admission before publishing the replacement. An overlapping
         // read that already passed the old flag still carries its exact, retired entry token.
         Volatile.Write(ref _readMode, _coldStartEnabled ? Cold : Buffered);
@@ -1246,14 +1288,15 @@ internal sealed class WindowTinyLfuEnginePolicy : IDisposable
         UpdateRepeatSamplingLocked();
     }
 
-    private WindowTinyLfuPolicy<PolicyEntry> CreatePolicy()
+    private WindowTinyLfuPolicy<PolicyEntry> CreatePolicy(PolicyOwner? owner)
     {
         return new WindowTinyLfuPolicy<PolicyEntry>(
             Maximum,
             seed: _policySeed,
             maximumCount: _maximumResidentCount,
             lazySketch: _coldStartEnabled,
-            unitWeight: _unitWeight
+            unitWeight: _unitWeight,
+            owner: owner
         );
     }
 

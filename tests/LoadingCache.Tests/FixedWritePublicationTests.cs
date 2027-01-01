@@ -10,6 +10,173 @@ public sealed class FixedWritePublicationTests
     private static readonly TimeSpan TimeToLive = TimeSpan.FromSeconds(10);
 
     [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task FixedReplacementCanFinishWhileACollidingKeyPublishes(bool access)
+    {
+        await using var publication = new BlockingTestHook(Watchdog);
+        int writes = 0;
+        var engine = new CacheEngine<int, string>(
+            new CacheEngineOptions<int, string>
+            {
+                MaximumResidentCount = 1024,
+                MaximumWeight = 2048,
+                Weigher = static (_, _) => 2,
+                Comparer = EqualityComparer<int>.Create(static (a, b) => a == b, static _ => 0),
+                ExpireAfterWrite = access ? null : TimeSpan.FromHours(1),
+                ExpireAfterAccess = access ? TimeSpan.FromHours(1) : null,
+                SupportsRefresh = true,
+                RecordStatistics = true,
+                TestHooks = new()
+                {
+                    BeforeEntryPublicationCommit = _ =>
+                    {
+                        if (Interlocked.Increment(ref writes) == 2)
+                            publication.Invoke();
+                    },
+                },
+            }
+        );
+        await using var cache = CreateCache(engine, "initial", "refreshed");
+        cache.Put(1, "initial");
+        cache.CleanUp();
+        cache.TryGetTask(1, out var initial).Should().BeTrue();
+        var insert = Task.Run(() => cache.Put(2, "other"));
+        Task update = Task.CompletedTask;
+        try
+        {
+            await publication.Entered.WaitAsync(Watchdog);
+            update = Task.Run(() => cache.Put(1, "replacement"));
+            await update.WaitAsync(Watchdog);
+            publication.Returned.IsCompleted.Should().BeFalse();
+        }
+        finally
+        {
+            publication.Release();
+            await Task.WhenAll(insert, update).WaitAsync(Watchdog);
+        }
+
+        publication.TimedOut.Should().BeFalse();
+        cache.TryGetTask(1, out var current).Should().BeTrue();
+        (await current!).Should().Be("replacement");
+        (await initial!).Should().Be("initial");
+        cache.TryGet(2, out var other).Should().BeTrue();
+        other.Should().Be("other");
+        cache.CleanUp();
+        cache.Statistics.ReplacedRemovals.Should().Be(1);
+        cache.Statistics.ExpiredRemovals.Should().Be(0);
+        engine.AssertInvariants();
+    }
+
+    [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task FixedPutRetriesWhenItsProbeSpansAReplacement(bool clear)
+    {
+        await using var probe = new BlockingTestHook(Watchdog);
+        int armed = 0;
+        var engine = new CacheEngine<int, string>(
+            new CacheEngineOptions<int, string>
+            {
+                MaximumSize = 1024,
+                Comparer = EqualityComparer<int>.Create(
+                    (left, right) =>
+                    {
+                        if (Interlocked.Exchange(ref armed, 0) == 1)
+                            probe.Invoke();
+                        return left == right;
+                    },
+                    static key => key
+                ),
+                ExpireAfterWrite = TimeSpan.FromHours(1),
+                ExpireAfterAccess = TimeSpan.FromHours(1),
+                RecordStatistics = true,
+            }
+        );
+        await using var cache = CreateCache(engine, "initial", "refreshed");
+        cache.Put(1, "initial");
+        Interlocked.Exchange(ref armed, 1);
+        var update = Task.Run(() => cache.Put(1, "final"));
+        try
+        {
+            await probe.Entered.WaitAsync(Watchdog);
+            if (clear)
+                cache.Clear();
+            else
+                cache.Invalidate(1).Should().BeTrue();
+            cache.Put(1, "intermediate");
+            cache.TryGetTask(1, out var previous).Should().BeTrue();
+            (await previous!).Should().Be("intermediate");
+        }
+        finally
+        {
+            probe.Release();
+            await update.WaitAsync(Watchdog);
+        }
+        probe.TimedOut.Should().BeFalse();
+        cache.TryGetTask(1, out var current).Should().BeTrue();
+        (await current!).Should().Be("final");
+        cache.CleanUp();
+        cache.EstimatedCount.Should().Be(1);
+        cache.Statistics.ReplacedRemovals.Should().Be(1);
+        engine.AssertInvariants();
+    }
+
+    [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task AReadAcrossRefreshAndPutCannotReuseTheOriginalDeadline(bool access)
+    {
+        await using var timestamp = new BlockingTestHook(Watchdog);
+        var clock = new ReaderGatedTimeProvider(timestamp);
+        var engine = new CacheEngine<int, string>(
+            new CacheEngineOptions<int, string>
+            {
+                MaximumResidentCount = 1024,
+                MaximumWeight = 2048,
+                Weigher = static (_, _) => 2,
+                ExpireAfterWrite = access ? null : TimeToLive,
+                ExpireAfterAccess = access ? TimeToLive : null,
+                TimeProvider = clock,
+            }
+        );
+        await using var cache = CreateCache(engine, "initial", "refreshed");
+        cache.Put(1, "initial");
+        cache.TryGetTask(1, out var initial).Should().BeTrue();
+        clock.Advance(TimeSpan.FromSeconds(7));
+        var read = Task.Run(() =>
+            clock.ReadAtNextTimestamp(() => cache.TryGet(1, out var value) ? value : null)
+        );
+        try
+        {
+            // The reader has captured the original value and a null marker.
+            await timestamp.Entered.WaitAsync(Watchdog);
+            (await cache.RefreshAsync(1).AsTask().WaitAsync(Watchdog)).Should().Be("refreshed");
+            cache.TryGetTask(1, out var refreshed).Should().BeTrue();
+            clock.Advance(TimeSpan.FromSeconds(1));
+            cache.Put(1, "last");
+            cache.TryGetTask(1, out var last).Should().BeTrue();
+            (await initial!).Should().Be("initial");
+            (await refreshed!).Should().Be("refreshed");
+            (await last!).Should().Be("last");
+            // The marker is null again. Only the original deadline has passed.
+            clock.Advance(TimeSpan.FromSeconds(3));
+        }
+        finally
+        {
+            timestamp.Release();
+        }
+
+        (await read.WaitAsync(Watchdog)).Should().Be("last");
+        clock.Advance(TimeSpan.FromSeconds(7));
+        engine.Policy.TryGetQuietly(1, out _).Should().Be(access);
+        clock.Advance(TimeSpan.FromSeconds(3));
+        cache.TryGet(1, out _).Should().BeFalse();
+        engine.CleanUp();
+        engine.AssertInvariants();
+    }
+
+    [Test]
     [MatrixDataSource]
     public async Task RenewalFencesTheOldReadTaskAndTimer(
         [Matrix("write", "access", "both")] string expiration,

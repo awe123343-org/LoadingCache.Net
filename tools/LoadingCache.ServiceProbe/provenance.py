@@ -13,7 +13,7 @@ STAGED = Path(__file__).resolve().parents[2]
 # PrepareDeadline stores FlightTimeoutState.StartTimestamp before calling
 # ArmFlightTimeout. Neither execution-context branch asks the provider
 # for a second timestamp before CreateTimer. Re-review on changes.
-TIMEOUT_SOURCE_SHA256 = "e4ade847d7bd66d6c83ff41c2ee2ff1fddbb6798e9418d032c4b7742cdeee2b6"
+TIMEOUT_SOURCE_SHA256 = "7a590c51f879055239f2237806dade4ff8ed8f57da0e1dd595cf2d4b48fd0b4b"
 
 
 def require(condition, message):

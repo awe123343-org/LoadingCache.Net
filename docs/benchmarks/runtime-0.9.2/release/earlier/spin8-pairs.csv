@@ -1,0 +1,16 @@
+kind,first,second,cpuPct,p99Pct
+aa,aa-0-a,aa-0-b,0.4269,18.8153
+aa,aa-1-a,aa-1-b,-0.2467,2.4392
+aa,aa-2-a,aa-2-b,7.726,-14.7754
+pairs,ttl-stats0-0-control,ttl-stats0-0-cache,-5.1107,-2.1048
+pairs,ttl-stats0-1-control,ttl-stats0-1-cache,-1.0114,2094.4086
+pairs,ttl-stats0-2-control,ttl-stats0-2-cache,-1.29,-6.3216
+pairs,ttl-stats1-0-control,ttl-stats1-0-cache,-3.6392,2.8181
+pairs,ttl-stats1-1-control,ttl-stats1-1-cache,-4.3614,-5.0789
+pairs,ttl-stats1-2-control,ttl-stats1-2-cache,-5.0418,6.5072
+pairs,tti-stats0-0-control,tti-stats0-0-cache,-4.3795,4.811
+pairs,tti-stats0-1-control,tti-stats0-1-cache,-4.9476,2.6517
+pairs,tti-stats0-2-control,tti-stats0-2-cache,4.7352,4.8666
+pairs,tti-stats1-0-control,tti-stats1-0-cache,-0.3587,84.7665
+pairs,tti-stats1-1-control,tti-stats1-1-cache,7.8196,296.3011
+pairs,tti-stats1-2-control,tti-stats1-2-cache,2.1359,-39.6711

@@ -7,6 +7,19 @@ namespace LoadingCache.Tests;
 public sealed class StripedCacheCountersTests
 {
     [Test]
+    public void SnapshotKeepsItsSampleAfterFurtherUpdates()
+    {
+        StripedCacheCounters counters = new(4);
+        counters.Add(CacheCounterKind.Misses, 5);
+        var first = counters.Snapshot();
+        counters.Add(CacheCounterKind.Misses, 7);
+
+        first[CacheCounterKind.Misses].Should().Be(5);
+        counters.Snapshot()[CacheCounterKind.Misses].Should().Be(12);
+        default(CacheCounterSnapshot)[CacheCounterKind.Misses].Should().Be(0);
+    }
+
+    [Test]
     public void OverflowingUnitAddsExposeSaturationEvenWhileTheFirstWriterIsPaused()
     {
         long value = long.MaxValue;

@@ -18,7 +18,7 @@ internal enum MaintenanceRequestResult
 /// It is always invoked outside the coordinator lock. The coordinator owns only scheduling state;
 /// it does not own the cache policy lock and does not call user callbacks.
 /// </remarks>
-internal sealed class MaintenanceCoordinator : IDisposable, IThreadPoolWorkItem
+internal sealed class MaintenanceCoordinator : IDisposable
 {
     private const int DefaultMaxPassesPerInvocation = 32;
 
@@ -28,7 +28,8 @@ internal sealed class MaintenanceCoordinator : IDisposable, IThreadPoolWorkItem
     private readonly object _gate = new();
     private readonly Func<bool> _drain;
     private readonly IMaintenanceScheduler _scheduler;
-    private readonly Action _workerCallback;
+    private readonly ScheduledWorker _worker = new();
+    private readonly Action? _workerCallback;
     private readonly Action? _rejectedRemainderFallback;
     private readonly int _maxPassesPerInvocation;
 
@@ -57,7 +58,8 @@ internal sealed class MaintenanceCoordinator : IDisposable, IThreadPoolWorkItem
 
         _drain = drain;
         _scheduler = scheduler ?? ThreadPoolMaintenanceScheduler.Instance;
-        _workerCallback = Worker;
+        if (!ReferenceEquals(_scheduler, ThreadPoolMaintenanceScheduler.Instance))
+            _workerCallback = _worker.Execute;
         _maxPassesPerInvocation = maxPassesPerInvocation;
         _rejectedRemainderFallback = rejectedRemainderFallback;
     }
@@ -97,7 +99,7 @@ internal sealed class MaintenanceCoordinator : IDisposable, IThreadPoolWorkItem
 
                 case MaintenanceCoordinatorState.Idle:
                     ownerGeneration = _ownerGeneration;
-                    _state = MaintenanceCoordinatorState.Scheduled;
+                    SetStateLocked(MaintenanceCoordinatorState.Scheduled);
                     _fallbackRequired = false;
                     break;
 
@@ -106,7 +108,7 @@ internal sealed class MaintenanceCoordinator : IDisposable, IThreadPoolWorkItem
                     return MaintenanceRequestResult.Accepted;
 
                 case MaintenanceCoordinatorState.Running:
-                    _state = MaintenanceCoordinatorState.RunningRequired;
+                    SetStateLocked(MaintenanceCoordinatorState.RunningRequired);
                     SaturatingIncrement(ref _coalescedRequests);
                     return MaintenanceRequestResult.Accepted;
 
@@ -147,7 +149,7 @@ internal sealed class MaintenanceCoordinator : IDisposable, IThreadPoolWorkItem
                 return MaintenanceRequestResult.Accepted;
             }
 
-            _state = MaintenanceCoordinatorState.Idle;
+            SetStateLocked(MaintenanceCoordinatorState.Idle);
             SaturatingIncrement(ref _scheduleRejections);
             return MaintenanceRequestResult.ScheduleRejected;
         }
@@ -172,14 +174,14 @@ internal sealed class MaintenanceCoordinator : IDisposable, IThreadPoolWorkItem
 
                 case MaintenanceCoordinatorState.Running:
                 case MaintenanceCoordinatorState.RunningRequired:
-                    _state = MaintenanceCoordinatorState.RunningRequired;
+                    SetStateLocked(MaintenanceCoordinatorState.RunningRequired);
                     return new MaintenanceCleanupResult(false, true, _fallbackRequired);
 
                 case MaintenanceCoordinatorState.Idle:
                 case MaintenanceCoordinatorState.Scheduled:
                     ownerGeneration = unchecked(++_ownerGeneration);
                     _inlineCallbackObserved = false;
-                    _state = MaintenanceCoordinatorState.Running;
+                    SetStateLocked(MaintenanceCoordinatorState.Running);
                     _fallbackRequired = false;
                     SaturatingIncrement(ref _synchronousCleanUps);
                     break;
@@ -229,7 +231,7 @@ internal sealed class MaintenanceCoordinator : IDisposable, IThreadPoolWorkItem
     {
         lock (_gate)
         {
-            _state = MaintenanceCoordinatorState.Disposed;
+            SetStateLocked(MaintenanceCoordinatorState.Disposed);
         }
     }
 
@@ -237,12 +239,8 @@ internal sealed class MaintenanceCoordinator : IDisposable, IThreadPoolWorkItem
     {
         try
         {
-            if (ReferenceEquals(_scheduler, ThreadPoolMaintenanceScheduler.Instance))
-            {
-                // Reuse the coordinator as the work item. Worker still claims the scheduled
-                // state, so stale callbacks and concurrent re-arms obey the same ownership gate.
-                return ThreadPool.UnsafeQueueUserWorkItem(this, preferLocal: true);
-            }
+            if (_workerCallback is null)
+                return ThreadPool.UnsafeQueueUserWorkItem(_worker, preferLocal: true);
 
             if (ExecutionContext.IsFlowSuppressed())
             {
@@ -260,7 +258,24 @@ internal sealed class MaintenanceCoordinator : IDisposable, IThreadPoolWorkItem
         }
     }
 
-    void IThreadPoolWorkItem.Execute() => Worker();
+    // CleanUp can claim a scheduled pass before a queued callback runs.
+    // A starved pool may hold that stale callback indefinitely. Only a
+    // currently scheduled pass needs a strong reference to the cache.
+    private sealed class ScheduledWorker : IThreadPoolWorkItem
+    {
+        internal volatile MaintenanceCoordinator? Owner;
+
+        public void Execute() => Owner?.Worker();
+    }
+
+    private void SetStateLocked(MaintenanceCoordinatorState state)
+    {
+        if (state == MaintenanceCoordinatorState.Scheduled)
+            _worker.Owner = this;
+        else if (_state == MaintenanceCoordinatorState.Scheduled)
+            _worker.Owner = null;
+        _state = state;
+    }
 
     private void Worker()
     {
@@ -285,7 +300,7 @@ internal sealed class MaintenanceCoordinator : IDisposable, IThreadPoolWorkItem
 
             ownerGeneration = unchecked(++_ownerGeneration);
             _inlineCallbackObserved = false;
-            _state = MaintenanceCoordinatorState.Running;
+            SetStateLocked(MaintenanceCoordinatorState.Running);
         }
 
         MaintenanceCleanupResult result = RunPasses(ownerGeneration);
@@ -344,18 +359,18 @@ internal sealed class MaintenanceCoordinator : IDisposable, IThreadPoolWorkItem
                         {
                             // Keep this worker as owner while budget remains. Each iteration is
                             // one bounded drain pass, not an unbounded queue drain.
-                            _state = MaintenanceCoordinatorState.Running;
+                            SetStateLocked(MaintenanceCoordinatorState.Running);
                             continue;
                         }
 
                         SaturatingIncrement(ref _budgetExhaustions);
-                        _state = MaintenanceCoordinatorState.Scheduled;
+                        SetStateLocked(MaintenanceCoordinatorState.Scheduled);
                         _inlineCallbackObserved = false;
                         rearm = true;
                     }
                     else
                     {
-                        _state = MaintenanceCoordinatorState.Idle;
+                        SetStateLocked(MaintenanceCoordinatorState.Idle);
                         _fallbackRequired = false;
                         return new MaintenanceCleanupResult(true, false, false);
                     }
@@ -398,7 +413,7 @@ internal sealed class MaintenanceCoordinator : IDisposable, IThreadPoolWorkItem
                     // The injected scheduler violated the non-inline scheduling contract. Leave
                     // work explicitly pending for CleanUp instead of recursive re-entry.
                     _inlineCallbackObserved = false;
-                    _state = MaintenanceCoordinatorState.Idle;
+                    SetStateLocked(MaintenanceCoordinatorState.Idle);
                     _fallbackRequired = true;
                     return new MaintenanceCleanupResult(true, true, true);
                 }
@@ -419,7 +434,7 @@ internal sealed class MaintenanceCoordinator : IDisposable, IThreadPoolWorkItem
             switch (_state)
             {
                 case MaintenanceCoordinatorState.Scheduled:
-                    _state = MaintenanceCoordinatorState.Idle;
+                    SetStateLocked(MaintenanceCoordinatorState.Idle);
                     _fallbackRequired = true;
                     return new MaintenanceCleanupResult(true, true, true);
 

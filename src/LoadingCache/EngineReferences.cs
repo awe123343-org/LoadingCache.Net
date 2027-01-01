@@ -1,5 +1,6 @@
 using System.Diagnostics.CodeAnalysis;
 using System.Runtime.CompilerServices;
+using LoadingCache.Policy;
 
 namespace LoadingCache;
 
@@ -15,7 +16,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
         private readonly IEqualityComparer<TKey>? _comparer;
         private Entry?[] _buckets;
         private Entry?[]? _growing;
-        private readonly KeyStripe[] _writers;
+        private KeyStripe[] _writers = [];
 
         // Weak entries store their identity hash in the same directory.
         // Dead keys are removed by entry identity, never by a new key probe.
@@ -25,20 +26,30 @@ internal sealed partial class CacheEngine<TKey, TValue>
         internal EntryStore(
             bool weakKeys,
             IEqualityComparer<TKey> comparer,
-            KeyStripe[] stripes,
+            int stripes,
             bool reusable
         )
         {
             _weakKeys = weakKeys;
             _reusable = reusable;
-            _writers = stripes;
+            WriterCount = stripes;
             _buckets = new Entry?[InitialSize];
-            SetBudgets();
             if (!ReferenceEquals(comparer, EqualityComparer<TKey>.Default))
                 _comparer = comparer;
         }
 
-        private int InitialSize => _writers.Length == 1 ? InitialCapacity : _writers.Length;
+        internal int WriterCount { get; }
+
+        private int InitialSize => WriterCount == 1 ? InitialCapacity : WriterCount;
+
+        internal void Attach(KeyStripe[] stripes)
+        {
+            System.Diagnostics.Debug.Assert(_writers.Length == 0 && stripes.Length == WriterCount);
+            int budget = FreeBudgetPerStripe(0);
+            foreach (var stripe in stripes)
+                stripe.Budget = budget;
+            Volatile.Write(ref _writers, stripes);
+        }
 
         private KeyStripe Writer(uint hash) => _writers[StripeIndex(hash, _writers.Length)];
 
@@ -53,21 +64,32 @@ internal sealed partial class CacheEngine<TKey, TValue>
             }
         }
 
-        internal void CheckCapacity(Action? beforeSwap = null)
+        internal void CheckCapacity(Action? beforeSwap = null, int expectedCount = 0)
         {
             int count = Count;
-            if (count > _buckets.Length - (_buckets.Length >> 2))
-                Grow(count, beforeSwap);
-            else
+            if (count <= _buckets.Length - (_buckets.Length >> 2))
+            {
                 SetBudgets();
+                return;
+            }
+
+            // A grow holds every writer. Combine the last two transfers on
+            // a sustained fill, while keeping sparse directories proportional
+            // to actual occupancy. A poor estimate never limits admission.
+            if (count >= 1024 && count < expectedCount && expectedCount <= 3L * count)
+                Resize(expectedCount, beforeSwap, nearCapacity: true);
+            else
+                Resize(count, beforeSwap);
         }
 
         // Spend only currently unused space. A skewed stripe can ask
         // for more without permanently partitioning directory space.
+        private int FreeBudgetPerStripe(int count) =>
+            Math.Max(1, (_buckets.Length - (_buckets.Length >> 2) - count) / WriterCount);
+
         private void SetBudgets()
         {
-            int free = _buckets.Length - (_buckets.Length >> 2) - Count;
-            int extra = Math.Max(1, free / _writers.Length);
+            int extra = FreeBudgetPerStripe(Count);
             foreach (var stripe in _writers)
                 stripe.Budget = stripe.Count + extra;
         }
@@ -108,7 +130,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
         {
             get
             {
-                var writers = _writers;
+                var writers = Volatile.Read(ref _writers);
                 int count = 0;
                 if (writers.Length <= MinimumStripeCount)
                 {
@@ -134,7 +156,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
 
         // Exclusive access freezes map membership and readiness. An entry-only
         // replacement can still overlap the copy, so acquire each atomic value.
-        internal KeyValuePair<TKey, TValue>[] SnapshotAtomicResidents(long epoch)
+        internal KeyValuePair<TKey, TValue>[] SnapshotAtomicResidents(PolicyOwner epoch)
         {
             int count = ResidentCount;
             if (count == 0)
@@ -240,6 +262,27 @@ internal sealed partial class CacheEngine<TKey, TValue>
             return false;
         }
 
+        // The caller holds the key stripe or the coordinated gate.
+        // Growth and unlink cannot change this chain. A racing reader
+        // can only retain the same identity.
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal bool TryGetLocked(TKey key, uint hash, [NotNullWhen(true)] out Entry? entry)
+        {
+            entry = Search(_buckets, null, 0, key, hash, out _);
+            entry?.KeepIdentityLocked();
+            return entry is not null;
+        }
+
+        // A miss takes the key and probes again before it can publish.
+        // A concurrent resize or unlink need not be retried here.
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal bool TryGetReplacement(TKey key, uint hash, [NotNullWhen(true)] out Entry? entry)
+        {
+            var table = Volatile.Read(ref _buckets);
+            entry = Search(table, null, 0, key, hash, out int generation);
+            return entry is not null && entry.TryKeepIdentity(generation);
+        }
+
         // The caller must validate the snapshot or retain this generation
         // before letting an entry escape. Both read modes share one probe.
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -293,7 +336,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
 
         private Entry? Search(
             Entry?[] table,
-            Entry first,
+            Entry? first,
             int seen,
             TKey key,
             uint hash,
@@ -339,24 +382,30 @@ internal sealed partial class CacheEngine<TKey, TValue>
         {
             if (count <= _buckets.Length - (_buckets.Length >> 2) - Count)
                 return;
-            Grow((long)Count + count);
+            Resize((long)Count + count);
         }
 
-        private void Grow(long requested, Action? beforeSwap = null)
+        // Leave substantial headroom before stopping writers to rehash.
+        internal bool CanTrim(int estimate) =>
+            _buckets.Length >= 16384 && estimate <= _buckets.Length / 8;
+
+        internal void Trim(int estimate, Action? beforeSwap)
         {
-            // The largest usable count is capacity - floor(capacity / 4).
-            int size = HashTableSizes.AtLeast((requested - 1) * 4 / 3 + 1);
-            if (_writers.Length > 1)
-            {
-                // Keep a prime number of buckets per writer so that
-                // regular strides still distribute inside each stripe.
-                long perStripe = HashTableSizes.AtLeast(
-                    (requested - 1) * 4 / (3 * _writers.Length) + 1
-                );
-                size = (int)
-                    Math.Min(Array.MaxLength & -_writers.Length, perStripe * _writers.Length);
-            }
-            if (size <= _buckets.Length)
+            // Weight mixes can change and pending loads also need slots.
+            int count = Math.Max(Count, estimate);
+            if (CanTrim(count))
+                Resize(Math.Max(1, count), beforeSwap, nearCapacity: true);
+        }
+
+        private void Resize(long requested, Action? beforeSwap = null, bool nearCapacity = false)
+        {
+            // Keep a prime number of buckets per writer. The largest
+            // usable count is capacity - floor(capacity / 4).
+            int stripes = _writers.Length;
+            long minimum = (requested - 1) * 4 / (3 * stripes) + 1;
+            long perStripe = HashTableSizes.AtLeast(minimum, nearCapacity);
+            int size = (int)Math.Min(Array.MaxLength & -stripes, perStripe * stripes);
+            if (size == _buckets.Length)
             {
                 foreach (var writer in _writers)
                     writer.Budget = int.MaxValue;
@@ -377,6 +426,16 @@ internal sealed partial class CacheEngine<TKey, TValue>
             Volatile.Write(ref _growing, next);
             foreach (var first in _buckets)
             {
+                if (first is null)
+                    continue;
+                if (first.HashNext is null)
+                {
+                    ref var target = ref next[Index(first.Hash, size)];
+                    if (target is not null)
+                        Volatile.Write(ref first.HashNext, target);
+                    Volatile.Write(ref target, first);
+                    continue;
+                }
                 int depth = 0;
                 for (var current = first; current is not null; current = current.HashNext)
                     bin[depth++] = current;

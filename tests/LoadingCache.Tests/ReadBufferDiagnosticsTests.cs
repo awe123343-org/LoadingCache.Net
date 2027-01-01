@@ -141,6 +141,8 @@ public sealed class ReadBufferDiagnosticsTests
     [Test]
     public void PolicyClearPreservesSharedDropCountersAcrossReadBatches()
     {
+        var counters = new StripedCacheCounters();
+        counters.Add(CacheCounterKind.Hits, 17);
         WindowTinyLfuEnginePolicy policy = new(
             maximum: 1,
             maximumResidentCount: 1,
@@ -149,7 +151,8 @@ public sealed class ReadBufferDiagnosticsTests
             beforeMaintenance: null,
             beforeMaintenanceSignalClear: null,
             readStripeCount: 1,
-            readStripeCapacity: 1
+            readStripeCapacity: 1,
+            counters: counters
         );
         try
         {
@@ -166,6 +169,10 @@ public sealed class ReadBufferDiagnosticsTests
 
             policy.Dispose();
             policy.GetReadBufferStatistics().DroppedFull.Should().Be(2);
+            var snapshot = counters.Snapshot();
+            snapshot[CacheCounterKind.Hits].Should().Be(17);
+            snapshot[CacheCounterKind.DroppedFull].Should().Be(2);
+            snapshot[CacheCounterKind.DroppedFailed].Should().Be(0);
             policy.GetReadBufferStatistics().DroppedFailed.Should().Be(0);
         }
         finally

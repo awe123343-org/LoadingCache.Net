@@ -1,5 +1,39 @@
 # Changelog
 
+## 0.9.2 — experimental
+
+The public API and .NET 8 minimum are unchanged.
+
+- Reduce per-entry storage and allocate counters and key stripes on
+  demand. Reuse a small number of retired entries under sustained
+  cold turnover on Server GC. Lowering the capacity can reclaim
+  oversized indexes.
+- Let callers join a running load without waiting for the key writer.
+  Defer shared state for uncontended loads and avoid an extra dispatch
+  for cancellable waiters. Cancelling a request leaves the backend
+  and other callers running.
+- For successful unshared loads that complete synchronously on the
+  system clock, stop measuring load time after the loader, weigher
+  and expiry callbacks. Publication can still delay the caller.
+- Let concurrent writers use free slots in their stripe's journal
+  and process several batches per turn. Fewer calls perform eviction
+  work. Those calls can take longer. A writer can hand off after a
+  long refill if other writers have room. Synchronous eviction
+  listeners still run outside cache locks.
+- Reuse timer storage and renew covered deadlines in place. A delayed
+  or early wheel visit checks the current deadline. Repeated deadline
+  reductions can share a visit. Correct partial visits when entries
+  move or time advances during a pass.
+- Require stronger admission evidence when a heavy candidate could
+  displace several residents. Eviction order can change.
+- Schedule waiter continuations outside cache locks. Isolate async
+  publication from the caller's execution context. Preserve the
+  original refresh failure when the clock also fails and count only
+  loads that actually started.
+
+See the [Server GC results](docs/benchmarks/runtime-0.9.2/README.md)
+for memory, latency and miss rates, including workloads that regressed.
+
 ## 0.9.1 — experimental
 
 - Give first hits and probation promotions more room in weighted caches.

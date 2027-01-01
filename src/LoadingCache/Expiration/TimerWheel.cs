@@ -22,7 +22,6 @@ internal static class TimerWheelMetadata
 {
     internal static readonly int[] BucketCounts = [64, 64, 32, 4, 1];
     internal static readonly ulong[] BucketSpans = [1, 64, 4_096, 131_072, 524_288];
-    internal static long NextOwnerId;
 }
 
 // Hierarchy and bucket-cascade design adapted from Caffeine 3.2.4's
@@ -36,16 +35,18 @@ internal static class TimerWheelMetadata
 /// </summary>
 /// <typeparam name="T">The value associated with each timer node.</typeparam>
 internal sealed class TimerWheel<T>
-    where T : notnull
+    where T : class, ITimerItem
 {
     // The base unit is one normalized tick. The parent engine converts its
     // TimeProvider timestamp into this unit before crossing the module boundary.
     private readonly Bucket[] _buckets;
-    private readonly Queue<BucketWork> _work = new();
+    private readonly Queue<byte> _work = new();
+    private List<T>? _spare;
     private readonly Level[] _levels;
-    private readonly long _ownerId = Interlocked.Increment(ref TimerWheelMetadata.NextOwnerId);
+    private const int PageShift = 7;
+    private const int PageSize = 1 << PageShift;
+    private Link[]?[] _pages = [];
     internal ulong CurrentTime { get; private set; }
-    private ulong _nextLinkSequence;
     internal int Count { get; private set; }
 
     internal TimerWheel(ulong initialTime = 0)
@@ -69,84 +70,123 @@ internal sealed class TimerWheel<T>
 
     private bool HasPendingWork => _work.Count != 0;
 
-    internal void Schedule(IdentityTimerNode<T> node, ulong deadline)
+    internal void Schedule(T node, ulong deadline)
     {
         ArgumentNullException.ThrowIfNull(node);
         ValidateDeadline(deadline);
-        if (node.IsRetired)
-        {
-            throw new InvalidOperationException("A retired timer node cannot be scheduled.");
-        }
-
-        if (node.IsScheduled || node.OwnerId != 0)
-        {
-            throw new InvalidOperationException("A timer node is already scheduled.");
-        }
-
-        node.SetDeadline(deadline);
-        LinkToWheel(node);
+        if (node.TimerSlot != 0)
+            throw new InvalidOperationException(
+                "A retired or scheduled timer cannot be scheduled."
+            );
+        int id = TakeSlot();
+        node.TimerDeadline = deadline;
+        node.TimerSlot = id;
+        At(id).Item = node;
+        LinkToWheel(id, deadline);
         Count++;
     }
 
-    internal bool Deschedule(IdentityTimerNode<T> node)
+    internal bool Deschedule(T node)
     {
         ArgumentNullException.ThrowIfNull(node);
-        if (!IsOwned(node) || !node.IsScheduled)
-        {
+        int id = node.TimerSlot;
+        if (!Owns(node, id))
             return false;
-        }
-
-        Unlink(node);
-        Count--;
+        Unlink(id);
+        ReleaseSlot(id, node);
         return true;
     }
 
-    internal bool Reschedule(IdentityTimerNode<T> node, ulong deadline)
+    internal bool Reschedule(T node, ulong deadline)
     {
         ArgumentNullException.ThrowIfNull(node);
         ValidateDeadline(deadline);
-        if (node.IsRetired || !IsOwned(node) || !node.IsScheduled)
-        {
+        int id = node.TimerSlot;
+        if (!Owns(node, id))
             return false;
-        }
-
-        Unlink(node);
-        Count--;
-        node.SetDeadline(deadline);
-        LinkToWheel(node);
-        Count++;
+        Unlink(id);
+        node.TimerDeadline = deadline;
+        LinkToWheel(id, deadline);
         return true;
     }
 
-    internal bool Retire(IdentityTimerNode<T> node)
+    internal bool Retire(T node)
     {
         ArgumentNullException.ThrowIfNull(node);
-        if (node.IsRetired || (node.IsScheduled && !IsOwned(node)))
-        {
+        if (node.TimerSlot < 0 || (node.TimerSlot > 0 && !Deschedule(node)))
             return false;
-        }
-
-        Deschedule(node);
-        node.Retire();
+        node.TimerSlot = -1;
         return true;
     }
 
-    // Teardown only: unlike Advance, retiring the entire wheel is deliberately unbounded.
-    // Detached due nodes already belong to the caller and are not reachable through buckets.
     internal void RetireAll()
     {
-        for (int id = 0; id < _buckets.Length; id++)
+        for (int id = 1; id <= Count; id++)
+            At(id).Item!.TimerSlot = -1;
+        foreach (ref var bucket in _buckets.AsSpan())
         {
-            while (_buckets[id].Head is { } node)
-            {
-                Retire(node);
-            }
+            bucket.Head = bucket.Tail = bucket.Frontier = 0;
+            bucket.Visit = Visit.None;
         }
-
+        foreach (ref var level in _levels.AsSpan())
+            level.Occupied = 0;
+        _pages = [];
+        Count = 0;
         _work.Clear();
-        for (int level = 0; level < _levels.Length; level++)
+        _spare = null;
+    }
+
+    // The wheel owns all linkage. Issuing a timer spends one slot, and
+    // repeated reschedules and constant occupancy churn reuse that storage.
+    private ref Link At(int id) => ref _pages[(id - 1) >> PageShift]![(id - 1) & (PageSize - 1)];
+
+    private int TakeSlot()
+    {
+        if ((Count & (PageSize - 1)) == 0)
         {
-            _levels[level].Queued = 0;
+            int index = Count >> PageShift;
+            if (index >= _pages.Length)
+                Array.Resize(ref _pages, Math.Max(1, index * 2));
+            _pages[index] ??= new Link[PageSize];
+        }
+        return checked(Count + 1);
+    }
+
+    private bool Owns(T node, int id) =>
+        id > 0 && id <= Count && ReferenceEquals(At(id).Item, node);
+
+    internal int GetBucketId(T node) => Owns(node, node.TimerSlot) ? node.TimerBucket : -1;
+
+    // The link identity is the entry, never its position. Move the last
+    // link into the hole, preserving bucket order and any pending boundary.
+    // At most one empty page survives a drop in the number of timers.
+    private void ReleaseSlot(int id, T node)
+    {
+        node.TimerSlot = 0;
+        int last = Count--;
+        if (id != last)
+        {
+            ref var moved = ref At(id);
+            moved = At(last);
+            moved.Item!.TimerSlot = id;
+            ref var bucket = ref _buckets[moved.Item.TimerBucket];
+            if (bucket.Frontier == last)
+                bucket.Frontier = id;
+            if (moved.Previous == 0)
+                bucket.Head = id;
+            else
+                At(moved.Previous).Next = id;
+            if (moved.Next == 0)
+                bucket.Tail = id;
+            else
+                At(moved.Next).Previous = id;
+        }
+        At(last) = default;
+        if ((Count & (PageSize - 1)) == 0)
+        {
+            int spare = (Count >> PageShift) + 1;
+            if (spare < _pages.Length)
+                _pages[spare] = null;
         }
     }
 
@@ -175,25 +215,34 @@ internal sealed class TimerWheel<T>
             int current = BucketIndex(0, CurrentTime);
             if (budget > 0 && (_levels[0].Occupied & (1UL << current)) == 0)
             {
-                return new TimerAdvanceResult<T>(Array.Empty<IdentityTimerNode<T>>(), false);
+                return new TimerAdvanceResult<T>(Array.Empty<T>(), false);
             }
             Enqueue(0, current);
         }
 
-        List<IdentityTimerNode<T>>? dueNodes = null;
+        List<T>? dueNodes = null;
 
         while (budget > 0 && _work.Count != 0)
         {
-            BucketWork work = _work.Dequeue();
-            _levels[work.Level].Queued &= ~(1UL << work.Index);
-            ProcessBucket(work, ref budget, ref dueNodes);
+            ProcessBucket(ref _buckets[_work.Dequeue()], ref budget, ref dueNodes);
         }
 
         // A non-empty result owns its list even if a later advance runs before enumeration.
         return new TimerAdvanceResult<T>(
-            dueNodes is null ? Array.Empty<IdentityTimerNode<T>>() : dueNodes,
+            dueNodes is null ? Array.Empty<T>() : dueNodes,
             HasPendingWork
         );
+    }
+
+    // Ownership transfers only when the caller has finished with the
+    // whole result. A nested advance cannot reuse an outstanding batch.
+    internal void ReturnBatch(TimerAdvanceResult<T> result)
+    {
+        if (result.DueNodes is List<T> batch)
+        {
+            batch.Clear();
+            _spare = batch;
+        }
     }
 
     internal ulong GetNextDelay()
@@ -235,119 +284,78 @@ internal sealed class TimerWheel<T>
 
     internal void AssertInvariants()
     {
-        HashSet<IdentityTimerNode<T>> seen = [];
-        int count = 0;
-
+        HashSet<int> seen = [];
+        HashSet<byte> visits = [.. _work];
+        if (visits.Count != _work.Count)
+            throw new InvalidOperationException("A bucket was queued twice.");
         foreach (Bucket bucket in _buckets)
         {
             bool occupied = (_levels[bucket.Level].Occupied & (1UL << bucket.Index)) != 0;
-            if (occupied != (bucket.Head is not null))
-            {
+            if (occupied != (bucket.Head != 0))
                 throw new InvalidOperationException("Timer bucket occupancy is inconsistent.");
-            }
-            IdentityTimerNode<T>? previous = null;
-            ulong previousSequence = 0;
-            for (IdentityTimerNode<T>? node = bucket.Head; node is not null; node = node.Next)
+            int previous = 0;
+            bool foundFrontier = bucket.Frontier == 0;
+            for (int id = bucket.Head; id != 0; id = At(id).Next)
             {
-                if (!seen.Add(node))
-                {
-                    throw new InvalidOperationException("A timer node appears more than once.");
-                }
-
+                ref var link = ref At(id);
                 if (
-                    node.BucketId != bucket.Id
-                    || node.OwnerId != _ownerId
-                    || node.LinkSequence == 0
-                    || node.LinkSequence <= previousSequence
-                    || node.Previous != previous
-                    || node.IsRetired
+                    id > Count
+                    || link.Item?.TimerSlot != id
+                    || !seen.Add(id)
+                    || link.Item.TimerBucket != bucket.Id
+                    || link.Previous != previous
                 )
-                {
                     throw new InvalidOperationException("A timer bucket link is inconsistent.");
-                }
-
-                previous = node;
-                previousSequence = node.LinkSequence;
-                count++;
+                previous = id;
+                foundFrontier |= id == bucket.Frontier;
             }
+
+            if (
+                !foundFrontier
+                || (bucket.Frontier != 0 && bucket.Visit != Visit.Resume)
+                || visits.Remove(bucket.Id) != (bucket.Visit != Visit.None)
+            )
+                throw new InvalidOperationException("A pending timer prefix is inconsistent.");
 
             if (bucket.Tail != previous)
-            {
                 throw new InvalidOperationException("A timer bucket tail is inconsistent.");
-            }
         }
 
-        if (count != Count)
-        {
+        if (seen.Count != Count || visits.Count != 0)
             throw new InvalidOperationException("Timer wheel count is inconsistent.");
-        }
     }
 
-    private void ProcessBucket(
-        BucketWork work,
-        ref int budget,
-        ref List<IdentityTimerNode<T>>? dueNodes
-    )
+    private void ProcessBucket(ref Bucket bucket, ref int budget, ref List<T>? dueNodes)
     {
-        ref Bucket bucket = ref GetBucket(work.Level, work.Index);
-        IdentityTimerNode<T>? node = bucket.Head;
-        ulong frontier = work.FrontierSequence;
-        if (frontier == 0)
+        // One pass stops at its original tail, even when the tail moves
+        // or is unlinked between slices. New links wait for another visit.
+        if (bucket.Visit == Visit.Fresh)
+            bucket.Frontier = bucket.Tail;
+        bucket.Visit = Visit.None;
+        while (bucket.Frontier != 0)
         {
-            frontier = bucket.Tail?.LinkSequence ?? 0;
-        }
-
-        while (node is not null)
-        {
-            IdentityTimerNode<T>? next = node.Next;
-
-            // Nodes linked after this work item was captured belong to a later
-            // logical batch. They must not be consumed by this continuation,
-            // even when the original tail was descheduled or rescheduled.
-            if (node.LinkSequence > frontier)
+            int id = bucket.Head;
+            var node = At(id).Item!;
+            Unlink(id);
+            if (IsDue(node.TimerDeadline, CurrentTime))
             {
-                // Every link is appended at the bucket tail with a strictly
-                // increasing sequence. The first post-frontier node proves
-                // that no later node belongs to this work item, so stop rather
-                // than scanning an unbounded suffix without consuming budget.
+                ReleaseSlot(id, node);
+                if (dueNodes is null)
+                {
+                    dueNodes = _spare ?? [];
+                    _spare = null;
+                }
+                dueNodes.Add(node);
+            }
+            else
+                LinkToWheel(id, node.TimerDeadline);
+            if (--budget == 0)
+            {
+                bucket.Visit = Visit.Resume;
+                _work.Enqueue(bucket.Id);
                 break;
             }
-
-            Unlink(node);
-            Count--;
-
-            budget--;
-            Process(node, ref dueNodes);
-
-            if (budget == 0)
-            {
-                Enqueue(work.Level, work.Index, frontier);
-                break;
-            }
-
-            node = next;
         }
-    }
-
-    private void Process(IdentityTimerNode<T> node, ref List<IdentityTimerNode<T>>? dueNodes)
-    {
-        if (node.IsRetired)
-        {
-            return;
-        }
-
-        if (IsDue(node.Deadline, CurrentTime))
-        {
-            node.BucketId = IdentityTimerNode<T>.NotScheduled;
-            node.OwnerId = 0;
-            node.Previous = null;
-            node.Next = null;
-            (dueNodes ??= []).Add(node);
-            return;
-        }
-
-        LinkToWheel(node);
-        Count++;
     }
 
     private void EnqueueElapsedBuckets(ulong previous, ulong now)
@@ -385,86 +393,60 @@ internal sealed class TimerWheel<T>
         }
     }
 
-    private void Enqueue(int level, int index, ulong frontierSequence = 0)
+    private void Enqueue(int level, int index)
     {
-        ulong mask = 1UL << index;
-        if ((_levels[level].Queued & mask) != 0)
-        {
-            return;
-        }
+        ref Bucket bucket = ref GetBucket(level, index);
+        if (bucket.Visit == Visit.None)
+            _work.Enqueue(bucket.Id);
 
-        _levels[level].Queued |= mask;
-        _work.Enqueue(new BucketWork(level, index, frontierSequence));
+        // Time can move past a partially drained bucket. Refresh its
+        // boundary so recently added timers do not wait a rotation.
+        bucket.Visit = Visit.Fresh;
+        bucket.Frontier = 0;
     }
 
-    private void LinkToWheel(IdentityTimerNode<T> node)
+    private void LinkToWheel(int id, ulong deadline)
     {
-        int level = FindLevel(node.Deadline);
-        int index = IsDue(node.Deadline, CurrentTime)
+        int level = FindLevel(deadline);
+        int index = IsDue(deadline, CurrentTime)
             ? BucketIndex(0, CurrentTime)
-            : BucketIndex(level, node.Deadline);
+            : BucketIndex(level, deadline);
         ref Bucket bucket = ref GetBucket(level, index);
-
-        if (_nextLinkSequence == ulong.MaxValue)
+        ref var link = ref At(id);
+        link.Item!.TimerBucket = bucket.Id;
+        link.Previous = bucket.Tail;
+        link.Next = 0;
+        if (bucket.Tail == 0)
         {
-            throw new InvalidOperationException("Timer link sequence exhausted.");
-        }
-
-        node.BucketId = bucket.Id;
-        node.OwnerId = _ownerId;
-        node.LinkSequence = ++_nextLinkSequence;
-        node.Previous = bucket.Tail;
-        node.Next = null;
-        if (bucket.Tail is null)
-        {
-            bucket.Head = node;
+            bucket.Head = id;
             _levels[level].Occupied |= 1UL << index;
         }
         else
-        {
-            bucket.Tail.Next = node;
-        }
+            At(bucket.Tail).Next = id;
 
-        bucket.Tail = node;
+        bucket.Tail = id;
     }
 
-    private void Unlink(IdentityTimerNode<T> node)
+    private void Unlink(int id)
     {
-        if (node.BucketId < 0)
+        ref var link = ref At(id);
+        ref Bucket bucket = ref _buckets[link.Item!.TimerBucket];
+        // Shrink only the captured prefix. If the last eligible item
+        // was its head, the next slice must leave all newcomers alone.
+        if (bucket.Frontier == id)
+            bucket.Frontier = link.Previous;
+        if (link.Previous == 0)
         {
-            return;
-        }
-
-        ref Bucket bucket = ref _buckets[node.BucketId];
-        IdentityTimerNode<T>? previousNode = node.Previous;
-        IdentityTimerNode<T>? nextNode = node.Next;
-        if (previousNode is null)
-        {
-            bucket.Head = nextNode;
-            if (nextNode is null)
-            {
+            bucket.Head = link.Next;
+            if (link.Next == 0)
                 _levels[bucket.Level].Occupied &= ~(1UL << bucket.Index);
-            }
         }
         else
-        {
-            previousNode.Next = nextNode;
-        }
-
-        if (nextNode is null)
-        {
-            bucket.Tail = previousNode;
-        }
+            At(link.Previous).Next = link.Next;
+        if (link.Next == 0)
+            bucket.Tail = link.Previous;
         else
-        {
-            nextNode.Previous = previousNode;
-        }
-
-        node.BucketId = IdentityTimerNode<T>.NotScheduled;
-        node.OwnerId = 0;
-        node.LinkSequence = 0;
-        node.Previous = null;
-        node.Next = null;
+            At(link.Next).Previous = link.Previous;
     }
 
     private ref Bucket GetBucket(int level, int index) =>
@@ -507,11 +489,6 @@ internal sealed class TimerWheel<T>
         return unchecked((long)(current - previous)) >= 0;
     }
 
-    private bool IsOwned(IdentityTimerNode<T> node)
-    {
-        return node.OwnerId == _ownerId;
-    }
-
     private void ValidateDeadline(ulong deadline)
     {
         if (deadline > CurrentTime && deadline - CurrentTime > long.MaxValue)
@@ -536,23 +513,35 @@ internal sealed class TimerWheel<T>
         }
     }
 
-    private readonly record struct BucketWork(int Level, int Index, ulong FrontierSequence);
+    private enum Visit : byte
+    {
+        None,
+        Fresh,
+        Resume,
+    }
 
-    // The wheel has at most 64 buckets at each level. Queued continuations
-    // outlive unlinks, so occupancy and the work queue need independent masks.
     private struct Level
     {
         internal int Offset;
         internal ulong Occupied;
-        internal ulong Queued;
+    }
+
+    private struct Link
+    {
+        internal T? Item;
+        internal int Previous;
+        internal int Next;
     }
 
     private struct Bucket(int id, int level, int index)
     {
-        internal readonly int Id = id;
+        // The five levels have 165 buckets in total.
+        internal readonly byte Id = checked((byte)id);
+        internal Visit Visit;
         internal readonly byte Level = checked((byte)level);
         internal readonly byte Index = checked((byte)index);
-        internal IdentityTimerNode<T>? Head;
-        internal IdentityTimerNode<T>? Tail;
+        internal int Head;
+        internal int Tail;
+        internal int Frontier;
     }
 }

@@ -1,11 +1,243 @@
 using System.Runtime.CompilerServices;
 using FluentAssertions;
+using Microsoft.Extensions.Time.Testing;
 
 namespace LoadingCache.Tests;
 
 /// <summary>Checks selected live-root boundaries without relying on allocation counts.</summary>
 public sealed class EngineRetentionTests
 {
+    [Test]
+    public void LongLivedCallerTokenDoesNotRetainACompletedLoad()
+    {
+        using var caller = new CancellationTokenSource();
+        var released = FinishWithLiveToken(caller.Token);
+        CollectTargets([released]);
+        released.IsAlive.Should().BeFalse();
+        GC.KeepAlive(caller);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static WeakReference FinishWithLiveToken(CancellationToken token)
+    {
+        var flight = new LoadCompletion<Payload>();
+        var first = flight.WaitAsync(token);
+        var second = flight.WaitAsync(token);
+        var value = new Payload();
+        flight.SetResult(value);
+        first.IsCompletedSuccessfully.Should().BeTrue();
+        second.IsCompletedSuccessfully.Should().BeTrue();
+        return new WeakReference(value);
+    }
+
+    [Test]
+    [Arguments("load")]
+    [Arguments("refresh")]
+    [Arguments("bulk")]
+    [Arguments("mixed")]
+    public async Task OutstandingLoaderDoesNotRetainUnrelatedResidents(string operation)
+    {
+        var gate = new TaskCompletionSource<Payload>(
+            TaskCreationOptions.RunContinuationsAsynchronously
+        );
+        var (engine, residents, request, pending) = AbandonWhileLoading(operation, gate.Task);
+        var result = new Payload();
+        try
+        {
+            pending.IsCompleted.Should().BeFalse();
+            CollectTargets([engine, request, .. residents]);
+            engine.IsAlive.Should().BeFalse();
+            residents.Count(reference => reference.IsAlive).Should().Be(0);
+            request.IsAlive.Should().BeFalse();
+        }
+        finally
+        {
+            gate.TrySetResult(result);
+        }
+        (await pending.WaitAsync(TimeSpan.FromSeconds(10))).Should().BeSameAs(result);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static (
+        WeakReference Engine,
+        WeakReference[] Residents,
+        WeakReference Request,
+        Task<Payload> Pending
+    ) AbandonWhileLoading(string operation, Task<Payload> gate)
+    {
+        // Force the pending placeholder to point at a populated bucket. No
+        // Clear or Dispose runs before the engine becomes unreachable.
+        var builder = CacheBuilder
+            .Create<int, Payload>(128)
+            .Comparer(EqualityComparer<int>.Create(static (x, y) => x == y, static _ => 0))
+            .MaximumBulkKeys(8);
+        if (operation == "mixed")
+            builder.ExpireAfterWrite(TimeSpan.FromHours(1));
+        var engine = builder.CreateEngine(
+            hasFixedLoader: true,
+            isAsync: true,
+            supportsBulkLoading: operation is "bulk" or "mixed"
+        );
+        engine.Put(0, new Payload());
+        var residents = new WeakReference[64];
+        for (int i = 0; i < residents.Length; i++)
+        {
+            var value = new Payload();
+            residents[i] = new WeakReference(value);
+            engine.Put(i + 1, value);
+        }
+        engine.CleanUp();
+        var request = new Payload();
+        Task<Payload> Invoke()
+        {
+            GC.KeepAlive(request);
+            return gate;
+        }
+        Task<Payload> pending = operation switch
+        {
+            "load" => engine.GetAsync(-1, (_, _) => Invoke()).AsTask(),
+            "refresh" => engine
+                .RefreshAsync(
+                    0,
+                    static (_, _) => throw new InvalidOperationException(),
+                    (_, _, _) => Invoke()
+                )
+                .AsTask(),
+            "bulk" or "mixed" => SelectFirst(
+                engine.GetAllAsync(
+                    static (_, _) => throw new InvalidOperationException(),
+                    null,
+                    (_, _) => Reply(Invoke()),
+                    operation == "mixed" ? [0, -1, -2] : [-1, -2],
+                    CancellationToken.None
+                )
+            ),
+            _ => throw new ArgumentOutOfRangeException(nameof(operation)),
+        };
+        return (new WeakReference(engine), residents, new WeakReference(request), pending);
+
+        static async Task<IReadOnlyDictionary<int, Payload>> Reply(Task<Payload> task) =>
+            new Dictionary<int, Payload> { [-1] = await task, [-2] = new Payload() };
+
+        static async Task<Payload> SelectFirst(
+            ValueTask<IReadOnlyDictionary<int, Payload>> group
+        ) => (await group)[-1];
+    }
+
+    [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task SuspendedBackendReleasesTheManualFactory(bool weighted)
+    {
+        var gate = new TaskCompletionSource<Payload>(
+            TaskCreationOptions.RunContinuationsAsynchronously
+        );
+        await using var cache = (
+            weighted
+                ? CacheBuilder.CreateWeighted<int, Payload>(4, 4, static (_, _) => 1)
+                : CacheBuilder.Create<int, Payload>(4)
+        ).BuildAsync();
+        var (request, pending) = StartManualLoad(cache, gate.Task);
+        var value = new Payload();
+        try
+        {
+            pending.IsCompleted.Should().BeFalse();
+            CollectTargets([request]);
+            request.IsAlive.Should().BeFalse();
+            cache.ReservedLoadCount.Should().Be(1);
+        }
+        finally
+        {
+            gate.TrySetResult(value);
+        }
+        (await pending.WaitAsync(TimeSpan.FromSeconds(10))).Should().BeSameAs(value);
+        cache.TryGetTask(1, out var resident).Should().BeTrue();
+        resident.Should().BeSameAs(pending);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static (WeakReference Request, Task<Payload> Pending) StartManualLoad(
+        IAsyncCache<int, Payload> cache,
+        Task<Payload> backend
+    )
+    {
+        var request = new Payload();
+        var pending = cache
+            .GetOrAddAsync(1, (_, _) =>
+            {
+                GC.KeepAlive(request);
+                return backend;
+            })
+            .AsTask();
+        return (new WeakReference(request), pending);
+    }
+
+    [Test]
+    public async Task AQuietCacheReleasesTheCompletedBackendAndItsKey()
+    {
+        await using var cache = CacheBuilder.Create<Payload, Payload>(16).BuildAsync();
+        var (pending, references) = RetireBeforeCompletion(cache);
+        await pending.WaitAsync(TimeSpan.FromSeconds(10));
+        cache.CleanUp();
+        cache.ReservedLoadCount.Should().Be(0);
+        CollectTargets(references);
+        references.Should().OnlyContain(reference => !reference.IsAlive);
+        GC.KeepAlive(cache);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static (Task<Payload> Pending, WeakReference[] References) RetireBeforeCompletion(
+        IAsyncCache<Payload, Payload> cache
+    )
+    {
+        var gate = new TaskCompletionSource<Payload>();
+        var key = new Payload();
+        var pending = cache.GetOrAddAsync(key, (_, _) => gate.Task).AsTask();
+        cache.Clear();
+        gate.SetResult(new Payload());
+        return (pending, [new WeakReference(gate.Task), new WeakReference(key)]);
+    }
+
+    [Test]
+    public async Task ReentrantPublicationKeepsEachBackendWithItsOwnWaiters()
+    {
+        var gates = Enumerable
+            .Range(0, 3)
+            .Select(_ => new TaskCompletionSource<Payload>())
+            .ToArray();
+        IAsyncLoadingCache<int, Payload>? owner = null;
+        Task<Payload>? nested = null;
+        await using var cache = CacheBuilder
+            .CreateWeighted<int, Payload>(8, 8, (key, _) =>
+            {
+                if (key == 1)
+                    nested = owner!.GetAsync(2).AsTask();
+                return 1;
+            })
+            .Comparer(EqualityComparer<int>.Create(static (x, y) => x == y, static _ => 0))
+            .BuildAsyncLoading((key, _) => gates[key].Task);
+        owner = cache;
+        var oldest = cache.GetAsync(0).AsTask();
+        var first = cache.GetAsync(1).AsTask();
+        var result = new Payload();
+        gates[1].SetResult(result);
+        (await first.WaitAsync(TimeSpan.FromSeconds(10))).Should().BeSameAs(result);
+        nested.Should().NotBeNull();
+        nested!.IsCompleted.Should().BeFalse();
+        var joined = cache.GetAsync(2).AsTask();
+        var last = new Payload();
+        gates[2].SetResult(last);
+        (await nested.WaitAsync(TimeSpan.FromSeconds(10))).Should().BeSameAs(last);
+        (await joined).Should().BeSameAs(last);
+        oldest.IsCompleted.Should().BeFalse();
+        gates[0].SetCanceled();
+        await FluentActions
+            .Awaiting(() => oldest)
+            .Should()
+            .ThrowAsync<OperationCanceledException>();
+        cache.ReservedLoadCount.Should().Be(0);
+    }
+
     [Test]
     public async Task PendingBackendAndCapturedLoadChainDoNotKeepTheirCacheAlive()
     {
@@ -110,7 +342,68 @@ public sealed class EngineRetentionTests
         GC.KeepAlive(cache);
     }
 
-    /// <summary>A detached refresh may retain its old value, but not an old policy chain.</summary>
+    [Test]
+    [Arguments("invalidate")]
+    [Arguments("clear")]
+    [Arguments("replace")]
+    [Arguments("timeout")]
+    public async Task RevokedRefreshReleasesPreviousValueWhileTheBackendStillOwnsItsPermit(
+        string operation
+    )
+    {
+        var clock = new FakeTimeProvider();
+        var backend = new TaskCompletionSource<Payload>(
+            TaskCreationOptions.RunContinuationsAsynchronously
+        );
+        var builder = CacheBuilder.Create<int, Payload>(16).MaxConcurrentLoads(1);
+        if (operation == "timeout")
+            builder.TimeProvider(clock).LoadTimeout(TimeSpan.FromSeconds(1));
+        await using var cache = builder.BuildAsyncLoading((_, _) => backend.Task);
+        var (previous, pending) = StartRefresh(cache);
+        var replacement = new Payload();
+        try
+        {
+            if (operation == "timeout")
+            {
+                clock.Advance(TimeSpan.FromSeconds(1));
+                await FluentActions
+                    .Awaiting(() => pending.WaitAsync(TimeSpan.FromSeconds(10)))
+                    .Should()
+                    .ThrowExactlyAsync<TimeoutException>();
+                pending.IsFaulted.Should().BeTrue();
+            }
+            if (operation == "clear")
+                cache.Clear();
+            else if (operation == "replace")
+                cache.Put(1, replacement);
+            else
+                cache.Invalidate(1).Should().BeTrue();
+            cache.CleanUp();
+            CollectTargets([previous]);
+            previous.IsAlive.Should().BeFalse();
+            cache.ReservedLoadCount.Should().Be(1);
+        }
+        finally
+        {
+            backend.TrySetResult(new Payload());
+            if (operation != "timeout")
+                await pending.WaitAsync(TimeSpan.FromSeconds(10));
+        }
+        cache.TryGet(1, out var current).Should().Be(operation == "replace");
+        if (operation == "replace")
+            current.Should().BeSameAs(replacement);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static (WeakReference Value, Task<Payload> Pending) StartRefresh(
+        IAsyncLoadingCache<int, Payload> cache
+    )
+    {
+        var value = new Payload();
+        cache.Put(1, value);
+        return (new WeakReference(value), cache.RefreshAsync(1).AsTask());
+    }
+
     [Test]
     [Arguments("none")]
     [Arguments("write")]
@@ -160,6 +453,96 @@ public sealed class EngineRetentionTests
 
         cache.EstimatedCount.Should().Be(0);
         GC.KeepAlive(cache);
+    }
+
+    [Test]
+    public void CompletedEvictionBatchesDoNotRetainValues()
+    {
+        int delivered = 0;
+        using var cache = CacheBuilder
+            .Create<int, Payload>(1024)
+            .EvictionListener(_ => delivered++)
+            .Build();
+        var values = ShrinkAndClear(cache);
+        delivered.Should().Be(1023);
+        CollectTargets(values);
+        values.Should().OnlyContain(reference => !reference.IsAlive);
+        GC.KeepAlive(cache);
+    }
+
+    [Test]
+    public async Task BufferedShrinkPreservesOrderAndReleasesBothKindsOfNotifications()
+    {
+        // Exceed the limit on held identities in a single synchronous delivery.
+        const int capacity = 8_192;
+        var selected = new List<int>();
+        var delivered = new List<int>();
+        var values = new List<WeakReference>();
+        var watchdog = TimeSpan.FromSeconds(10);
+        await using var held = new BlockingTestHook(watchdog);
+        using var cache = new CacheEngine<int, Payload>(
+            new CacheEngineOptions<int, Payload>
+            {
+                MaximumSize = capacity,
+                SupportsBulkLoading = false,
+                EvictionListener = notice =>
+                {
+                    delivered.Add(notice.Key);
+                    values.Add(new WeakReference(notice.Value));
+                },
+                TestHooks = new LoadingCacheTestHooks
+                {
+                    SpareCapacity = 0,
+                    WritePacingClock = new WriteMaintenanceBackstopTests.TrackingClock(),
+                    BeforePolicyMaintenance = held.Invoke,
+                    BeforeVictimRetirement = key => selected.Add((int)key),
+                },
+            }
+        );
+        // Put once on each stripe while maintenance holds the policy lock.
+        var maintenance = Task.Run(cache.CleanUp);
+        try
+        {
+            await held.Entered.WaitAsync(watchdog);
+            for (int key = 0; key < 16; key++)
+                cache.Put(key, new Payload());
+        }
+        finally
+        {
+            held.Release();
+            await maintenance.WaitAsync(watchdog);
+        }
+        held.TimedOut.Should().BeFalse();
+        FillAndShrink(cache, capacity);
+        delivered.Should().HaveCount(capacity - 1).And.Equal(selected);
+        var references = values.ToArray();
+        CollectTargets(references);
+        references.Should().OnlyContain(reference => !reference.IsAlive);
+        GC.KeepAlive(cache);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void FillAndShrink(CacheEngine<int, Payload> cache, int capacity)
+    {
+        for (int key = 16; key < capacity; key++)
+            cache.Put(key, new Payload());
+        cache.CleanUp();
+        cache.Policy.Eviction!.SetMaximum(1);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static WeakReference[] ShrinkAndClear(ICache<int, Payload> cache)
+    {
+        var values = new WeakReference[1024];
+        for (int key = 0; key < values.Length; key++)
+        {
+            var value = new Payload();
+            cache.Put(key, value);
+            values[key] = new WeakReference(value);
+        }
+        cache.Policy.Eviction!.SetMaximum(1);
+        cache.Clear();
+        return values;
     }
 
     /// <summary>Explicit removal releases both mapping and policy references to old values.</summary>

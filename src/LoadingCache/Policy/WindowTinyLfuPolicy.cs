@@ -20,7 +20,7 @@ internal sealed class WindowTinyLfuPolicy<T>
     private const int AdmitHashDosThreshold = 6;
     private const int QueueTransferThreshold = 1_000;
 
-    private readonly PolicyOwner _owner = new();
+    private readonly PolicyOwner _owner;
     private readonly PolicyDeque<T> _window;
     private readonly PolicyDeque<T> _probation;
     private readonly PolicyDeque<T> _protected;
@@ -57,9 +57,11 @@ internal sealed class WindowTinyLfuPolicy<T>
         bool adaptive = true,
         int? maximumCount = null,
         bool lazySketch = false,
-        bool unitWeight = false
+        bool unitWeight = false,
+        PolicyOwner? owner = null
     )
     {
+        _owner = owner ?? new();
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maximum);
         if (maximumCount is <= 0)
         {
@@ -134,6 +136,11 @@ internal sealed class WindowTinyLfuPolicy<T>
     internal bool IsSketchInitialized => _sketch.IsInitialized;
 
     internal bool SampleRepeats { get; private set; }
+
+    // Allocation hint only. A complete eviction interval with no window
+    // hits suggests that fresh mappings may turn over without being read.
+    private volatile bool _coldWindow;
+    internal bool ColdWindow => _coldWindow;
 
     internal int Frequency(uint hash) => _sketch.Frequency(hash);
 
@@ -278,16 +285,16 @@ internal sealed class WindowTinyLfuPolicy<T>
         return true;
     }
 
-    // Clear owns every queue. Retire in cold snapshot order without copying the
-    // queues or retaining a second array of references to the whole cache.
-    internal PolicyNode<T>? RetireFirst()
+    // The engine has replaced the epoch. No admission can observe the
+    // intermediate state, so drop the positive index and candidate run
+    // together instead of repairing their links after each removal.
+    internal void RetireAll(Action<PolicyNode<T>> release)
     {
-        PolicyNode<T>? node = _probation.Head ?? _window.Head ?? _protected.Head;
-        if (node is not null)
-        {
-            RetireNode(node);
-        }
-        return node;
+        _candidateHead = null;
+        _probation.RetireAll(release);
+        _window.RetireAll(release);
+        _protected.RetireAll(release);
+        WeightedSize = 0;
     }
 
     internal IReadOnlyList<PolicyNode<T>> UpdateWeight(PolicyNode<T> node, long weight)
@@ -538,7 +545,7 @@ internal sealed class WindowTinyLfuPolicy<T>
         Maximum = maximum;
         WindowMaximum = targetWindow;
         ProtectedMaximum = Math.Min(targetProtected, targetMain);
-        _sketch.EnsureCapacity(EstimatedEntryCount(maximum, _maximumCount));
+        EnsureSketchInitialized();
         _sketch.ResetSampleCount();
         ResetSample();
         ResetPressure();
@@ -759,7 +766,7 @@ internal sealed class WindowTinyLfuPolicy<T>
 
     private void EnsureSketchInitialized()
     {
-        _sketch.EnsureCapacity(EstimatedEntryCount(Maximum, _maximumCount));
+        _sketch.EnsureCapacity(EstimatedEntryCount(Maximum, _maximumCount), ResidentCount);
     }
 
     private bool IsOverCapacity()
@@ -987,6 +994,7 @@ internal sealed class WindowTinyLfuPolicy<T>
         int protectedCount = _protected.PositiveCount;
         int positive = _window.PositiveCount + _probation.PositiveCount + protectedCount;
         int interval = Math.Clamp(positive / 4, 64, 16_384);
+        _coldWindow = _evictionsUntilProbe == 0 && !_windowReused;
         bool reuse = _evictionsUntilProbe == 0 && _adaptive && positive > 512 && _windowReused;
         // One large admission can displace an entire window of small
         // entries. Keep their frequency evidence through the next interval.
@@ -1003,6 +1011,7 @@ internal sealed class WindowTinyLfuPolicy<T>
     private void ResetPressure()
     {
         _evictionsUntilProbe = 0;
+        _coldWindow = false;
         _largestAdmission = 0;
         SampleRepeats = false;
         _replaceProtected = false;
@@ -1014,7 +1023,21 @@ internal sealed class WindowTinyLfuPolicy<T>
     {
         int candidateFrequency = _sketch.Frequency(candidate.Hash);
         int victimFrequency = _sketch.Frequency(victim.Hash);
-        if (candidateFrequency > victimFrequency)
+        // A single extra sketch count can come from a collision. Without
+        // recent window reuse, treat that lead as a tie when one heavier
+        // candidate would displace several positive-weight residents.
+        int lead = candidateFrequency - victimFrequency;
+        if (
+            lead > 0
+            && (
+                _unitWeight
+                || lead > 1
+                || _windowReused
+                || candidate.Weight <= victim.Weight
+                || victim.Weight == 0
+                || WeightedSize - Maximum <= victim.Weight
+            )
+        )
         {
             return true;
         }
@@ -1326,6 +1349,21 @@ internal sealed class WindowTinyLfuPolicy<T>
         internal int PositiveCount => Count - _zeros;
         internal PolicyNode<TValue>? PositiveTail => _zeros == 0 ? Tail : _lastPositive;
         internal PolicyNode<TValue>? PositiveHead => _zeros == 0 ? Head : _firstPositive;
+
+        internal void RetireAll(Action<PolicyNode<TValue>> release)
+        {
+            var node = Head;
+            Head = Tail = _firstPositive = _lastPositive = null;
+            Count = Candidates = _zeros = 0;
+            WeightedSize = 0;
+            while (node is not null)
+            {
+                var next = node.Next;
+                node.Retire();
+                release(node);
+                node = next;
+            }
+        }
 
         internal void CopyOrdered(List<PolicyNode<TValue>> destination, int limit, bool newestFirst)
         {

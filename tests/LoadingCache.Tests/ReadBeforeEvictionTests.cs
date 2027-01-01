@@ -22,6 +22,7 @@ public sealed class ReadBeforeEvictionTests
             null,
             readStripeCount: 1,
             readStripeCapacity: 64,
+            counters: new(),
             coordinationGate: gate,
             unitWeight: false
         );
@@ -98,6 +99,7 @@ public sealed class ReadBeforeEvictionTests
             null,
             readStripeCount: 8,
             readStripeCapacity: 128,
+            counters: new(),
             coordinationGate: gate,
             unitWeight: unitWeight
         );
@@ -188,7 +190,7 @@ public sealed class ReadBeforeEvictionTests
             beforeMaintenanceSignalClear: null,
             readStripeCount: 1,
             readStripeCapacity: 4,
-            recordReadStatistics: recordStatistics
+            counters: recordStatistics ? new() : null
         );
         PolicyEntry hot = new(0);
         PolicyEntry growing = new(0);
