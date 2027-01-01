@@ -2,7 +2,8 @@
 
 Use Release builds and an idle host. Run one process at a time, rotate the
 order of the engines, and reverse the workload order on alternate passes.
-Take the median of the retained rounds within each process, then the median
+The [coverage notes](README.md#coverage) identify unchanged control processes
+carried over from the first run. Take the median of the retained rounds within each process, then the median
 of the process medians. The reports keep the individual process medians.
 Fractions of requests served and bytes retained have separate denominators.
 
@@ -221,8 +222,8 @@ with one process of seven rounds per released baseline and candidate.
 ## End-to-end fan-out
 
 For the [extended comparison](release.md#fan-out-latency), set
-`before` to the core built from `1cd4eb0`, the parent of the last
-journal change. Apply the [timing patch](FanBurst-detail.patch) to
+`before` to the core built from `eb5461a`, before the remaining runtime
+changes. Apply the [timing patch](FanBurst-detail.patch) to
 the scratch copy **after** collecting the primary matrix.
 
 ```bash
@@ -252,6 +253,103 @@ Keep the last ten rounds per process. Take medians within and then across
 processes. Sum event counts over retained rounds. Percentiles describe
 typical windows. For the absolute frequency of long waits, divide the
 total over 1 ms by the number of keys or batches, as appropriate.
+
+## Additional writer distributions
+
+For [put tails](release/put-summary.csv), use `before` from the
+fan-out section. Keep the same clocks, cleanup and accounting as
+WriterControl. Collect the one-writer `weight-ttl` **load** first,
+before applying the [put-only change](WriterControl-put.patch)
+to the two driver copies.
+
+```bash
+cp "$d/WriterControl.java" "$o/"
+patch -d "$o" -p0 < "$d/WriterControl-put.patch"
+dotnet build "$o/WriterControl" -c Release
+javac -cp "$jar" -d "$o" "$o/WriterControl.java"
+run_probe WriterControl "$previous" 10 weight-ttl "$o/old-put"
+run_probe WriterControl "$before" 10 weight-ttl "$o/before-put"
+run_probe WriterControl "$current" 10 weight-ttl "$o/new-put"
+java -cp "$o:$jar" WriterControl 10 weight-ttl "$o/java-put" default
+```
+
+Repeat for `plain`, `listener` and `weight` with ten writers.
+Use unique file prefixes per run. Number the arms 0 to 3 as above.
+Run each case in orders 0123, 3210, 2301 and 1032. The recorded run
+used separate load and put driver directories and reversed the five
+case order on alternate passes. Use the same tail rules as for loads.
+Each arm contributes 16,777,216 calls per case. The [process table](release/put-control.csv)
+includes the hash of each CSV and a digest of the eight retained
+tail hashes concatenated as lowercase hex in round order.
+
+## Scheduled writes
+
+Use the stand-alone builds of [PacedWriters.cs](PacedWriters.cs)
+and [PacedWriters.java](PacedWriters.java). Set the .NET driver to
+Server GC. Leave Caffeine on its default executor.
+
+```bash
+for rate in 1000000 3000000
+do
+  for op in idle put load
+  do
+    run_probe PacedWriters "$current" "$rate" "$op"
+    if [ "$op" != idle ]; then
+      run_probe PacedWriters "$previous" "$rate" "$op"
+    fi
+    java -cp "$o:$jar" PacedWriters "$rate" "$op"
+  done
+done
+```
+
+One coordinator signals a worker every 64 scheduled requests.
+The ten queues receive bursts in round-robin order. All 64 requests
+in a burst keep their original arrival time even if the coordinator
+or a previous burst on that lane is late. Dispatch measures the
+coordinator lag at the signal, once per burst. Queue covers the
+time from scheduled arrival through key allocation to call start.
+Total includes queue and call time. Only means can be added.
+The idle control keeps signalling and recording times with no
+cache operation. Both runtimes create an identity key per request.
+The JIT can optimize away unused objects in the idle control.
+
+Start with 65,536 residents of weight two and a 20-minute TTL.
+Keep the cache across 12 windows of 327,680 scheduled requests.
+After joining the workers in each window, stop timing and check
+loads, evictions, size and weight after cleanup. Drop four warmups.
+Use the element at index `floor((n - 1) × p)` of the sorted latencies
+for each percentile p. Report the median across windows, then across
+four processes. Sum threshold counts over all retained windows,
+including those with GC pauses.
+
+For each rate and operation, rotate the three engines and a second
+copy of the candidate so each takes each position once. Starting with
+reference, candidate, Caffeine, duplicate in positions 0 through 3,
+the four orders are 0123, 3210, 2301 and 1032. Reverse each order
+for loads. Alternate the order of workloads between repetitions.
+Idle only needs one .NET and one Java process per rate and repetition.
+The driver times the cache and its callers together. It does not
+model request parsing, a network or a downstream service.
+
+For the [pooled percentiles](release/arrival-tails.csv), pass a
+different unused file name as the last argument to each process,
+for example `"$o/current-load-3-$i.bin"` with `i` from 0 through 3.
+Both drivers create the file after the last timed round. Combine
+only processes for the same engine, workload, rate and build.
+
+```bash
+uv run --no-project python "$d/pool-arrivals.py" "$o"/current-load-3-{0..3}.bin
+```
+
+The first little-endian signed 64-bit integer is ticks per second.
+Each retained window contributes the largest sorted tick counts
+in dispatch, call, queue and total order. For a phase with n samples
+per window we keep `1 + ceil(32 × n / 1000)` per window. Even if one
+window contained the whole slowest 0.1% of the 32 windows, it would
+include the boundary. Pool the retained samples and index from the
+slow end using the **full** sample count. This gives exact p99.9 and
+p99.99 for all 10,485,760 requests or 163,840 dispatches. The pooled
+totals include long stalls that can disappear from a median window.
 
 ## Workload checks
 

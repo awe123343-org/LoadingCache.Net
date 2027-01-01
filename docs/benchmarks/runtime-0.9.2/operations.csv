@@ -1,0 +1,202 @@
+runtime,suite,workload,n,unit,engine,fan,processes,rounds,ns,bytes,byteUnit,cpuNs,pauseNs,earlyCount,maxEarlyUs,nsSeries
+net10-s,clear,plain,4096,entry,0.9.1,,2,6,65.434,720.000,clear,,,,,61.637 69.231
+net10-s,clear,plain,4096,entry,Caffeine,,2,6,38.167,311392.000,clear,,,,,38.230 38.104
+net10-s,clear,plain,4096,entry,0.9.2,,2,6,47.388,728.000,clear,,,,,54.933 39.843
+net10-s,clear,plain,262144,entry,0.9.1,,2,6,35.736,1104.000,clear,,,,,36.134 35.338
+net10-s,clear,plain,262144,entry,Caffeine,,2,6,34.203,19923040.000,clear,,,,,33.930 34.475
+net10-s,clear,plain,262144,entry,0.9.2,,2,6,26.892,1112.000,clear,,,,,27.762 26.022
+net10-s,clear,ttl,4096,entry,0.9.1,,2,6,98.941,33512.000,clear,,,,,95.653 102.230
+net10-s,clear,ttl,4096,entry,Caffeine,,2,6,68.125,311362.500,clear,,,,,63.770 72.480
+net10-s,clear,ttl,4096,entry,0.9.2,,2,6,88.085,33520.000,clear,,,,,81.944 94.226
+net10-s,clear,ttl,262144,entry,0.9.1,,2,6,51.898,2098280.000,clear,,,,,52.327 51.469
+net10-s,clear,ttl,262144,entry,Caffeine,,2,6,83.165,19923040.000,clear,,,,,84.633 81.697
+net10-s,clear,ttl,262144,entry,0.9.2,,2,6,44.635,1192.000,clear,,,,,44.184 45.085
+net10-s,clear,weight,4096,entry,0.9.1,,2,6,63.447,53010.500,clear,,,,,63.081 63.813
+net10-s,clear,weight,4096,entry,Caffeine,,2,6,71.766,311392.000,clear,,,,,90.344 53.188
+net10-s,clear,weight,4096,entry,0.9.2,,2,6,53.857,33520.000,clear,,,,,62.981 44.733
+net10-s,clear,weight,262144,entry,0.9.1,,2,6,58.407,2098280.000,clear,,,,,59.130 57.683
+net10-s,clear,weight,262144,entry,Caffeine,,2,6,41.639,19923040.000,clear,,,,,42.416 40.862
+net10-s,clear,weight,262144,entry,0.9.2,,2,6,38.013,1192.000,clear,,,,,37.782 38.245
+net10-s,load,async-hit,8192,hit,0.9.1,1.000,3,7,26.720,0.000,hit,64.100,0.000,,,25.940 26.720 26.950
+net10-s,load,async-hit,8192,hit,Caffeine,1.000,3,7,22.810,0.550,hit,44.400,,,,23.040 21.940 22.810
+net10-s,load,async-hit,8192,hit,0.9.2,1.000,3,7,28.220,0.000,hit,64.330,0.000,,,27.600 28.690 28.220
+net10-s,load,fan,8192,key,0.9.1,8.000,3,7,757.990,656.000,key,762.490,0.000,,,769.420 757.990 748.330
+net10-s,load,fan,8192,key,Caffeine,8.000,3,7,470.870,620.960,key,1216.480,,,,470.870 488.100 465.180
+net10-s,load,fan,8192,key,0.9.2,8.000,3,7,573.020,438.910,key,579.310,0.000,,,571.880 576.080 573.020
+net10-s,load,fanC,8192,key,0.9.1,8.000,3,7,4278.960,1920.010,key,24037.160,19.320,,,4270.400 4375.810 4278.960
+net10-s,load,fanC,8192,key,Caffeine,8.000,3,7,750.320,1135.150,key,2023.490,,,,738.030 750.320 774.470
+net10-s,load,fanC,8192,key,direct,8.000,2,7,845.215,1135.995,key,862.800,,,,832.480 857.950
+net10-s,load,fanC,8192,key,0.9.2,8.000,3,7,754.530,486.980,key,756.480,0.000,,,758.590 754.530 753.640
+net10-s,load,fanC,65536,key,0.9.1,8.000,2,7,4354.475,1920.030,key,24170.250,0.000,,,4387.700 4321.250
+net10-s,load,fanC,65536,key,Caffeine,8.000,2,7,745.855,1133.450,key,1956.310,,,,777.460 714.250
+net10-s,load,fanC,65536,key,0.9.2,8.000,2,7,760.630,487.675,key,761.600,0.000,,,759.720 761.540
+net10-s,load,fanC+pool,8192,key,0.9.1,8.000,2,7,4978.490,1920.050,key,29167.160,0.000,,,4887.730 5069.250
+net10-s,load,fanC+pool,8192,key,0.9.2,8.000,2,7,2190.940,527.835,key,9139.955,0.000,,,2202.730 2179.150
+net10-s,load,instant,8192,key,0.9.1,1.000,3,7,325.880,504.000,key,365.070,6.870,,,325.880 335.940 317.980
+net10-s,load,instant,8192,key,Caffeine,1.000,3,7,211.050,485.600,key,444.360,,,,186.430 212.320 211.050
+net10-s,load,instant,8192,key,direct,1.000,2,7,296.650,485.490,key,297.995,,,,294.370 298.930
+net10-s,load,instant,8192,key,0.9.2,1.000,3,7,221.490,162.550,key,223.240,0.000,,,231.140 221.490 219.610
+net10-s,load,instant,65536,key,0.9.1,1.000,2,7,324.315,504.030,key,327.915,0.000,,,326.320 322.310
+net10-s,load,instant,65536,key,Caffeine,1.000,2,7,225.335,482.860,key,465.540,,,,264.720 185.950
+net10-s,load,instant,65536,key,0.9.2,1.000,2,7,222.020,164.305,key,222.940,0.000,,,223.310 220.730
+net10-s,load,instant+ambient,8192,key,0.9.1,1.000,2,7,313.735,520.010,key,314.735,0.000,,,317.880 309.590
+net10-s,load,instant+ambient,8192,key,0.9.2,1.000,2,7,218.315,180.375,key,220.885,0.000,,,218.400 218.230
+net10-s,load,instant+eviction,8192,key,0.9.1,1.000,3,7,423.720,600.010,key,499.840,13.350,,,425.300 423.720 421.850
+net10-s,load,instant+eviction,8192,key,Caffeine,1.000,3,7,188.330,443.660,key,396.870,,,,188.330 166.260 197.910
+net10-s,load,instant+eviction,8192,key,0.9.2,1.000,3,7,316.300,302.200,key,317.760,0.000,,,319.410 315.070 316.300
+net10-s,load,instant+eviction+weighted+ttl,8192,key,0.9.1,1.000,3,7,528.890,640.010,key,601.790,11.910,,,531.010 528.890 511.940
+net10-s,load,instant+eviction+weighted+ttl,8192,key,Caffeine,1.000,3,7,244.390,498.870,key,522.810,,,,200.370 244.390 255.050
+net10-s,load,instant+eviction+weighted+ttl,8192,key,0.9.2,1.000,3,7,422.710,343.840,key,427.440,0.000,,,419.510 423.860 422.710
+net10-s,load,instant+nostats,65536,key,0.9.1,1.000,2,7,278.275,504.030,key,279.060,0.000,,,278.750 277.800
+net10-s,load,instant+nostats,65536,key,Caffeine,1.000,2,7,136.460,458.855,key,229.740,,,,136.820 136.100
+net10-s,load,instant+nostats,65536,key,0.9.2,1.000,2,7,193.320,162.155,key,194.110,0.000,,,193.730 192.910
+net10-s,load,instant+removal,8192,key,0.9.1,1.000,3,7,436.930,504.110,key,993.320,0.000,,,554.480 436.930 404.880
+net10-s,load,instant+removal,8192,key,Caffeine,1.000,3,7,281.490,572.480,key,2201.400,,,,281.490 295.940 264.020
+net10-s,load,instant+removal,8192,key,0.9.2,1.000,3,7,490.500,164.760,key,1469.230,0.000,,,1044.690 490.500 268.410
+net10-s,load,instant+removal+weighted+ttl,8192,key,0.9.1,1.000,3,7,504.630,544.070,key,1072.440,0.000,,,513.360 486.250 504.630
+net10-s,load,instant+removal+weighted+ttl,8192,key,Caffeine,1.000,3,7,319.410,587.220,key,2558.910,,,,287.330 368.020 319.410
+net10-s,load,instant+removal+weighted+ttl,8192,key,0.9.2,1.000,3,7,440.580,208.960,key,964.610,0.000,,,429.030 455.010 440.580
+net10-s,load,instant+weighted+ttl,8192,key,0.9.1,1.000,3,7,414.290,544.000,key,456.520,6.950,,,423.300 414.290 413.000
+net10-s,load,instant+weighted+ttl,8192,key,Caffeine,1.000,3,7,237.780,460.250,key,521.530,,,,237.780 243.610 228.410
+net10-s,load,instant+weighted+ttl,8192,key,direct,1.000,2,7,344.770,500.080,key,351.175,,,,340.310 349.230
+net10-s,load,instant+weighted+ttl,8192,key,0.9.2,1.000,3,7,338.620,204.900,key,342.980,0.000,,,333.830 346.540 338.620
+net10-s,load,instant+weighted+ttl+ambient,8192,key,0.9.1,1.000,2,7,399.855,560.010,key,403.260,0.000,,,395.660 404.050
+net10-s,load,instant+weighted+ttl+ambient,8192,key,0.9.2,1.000,2,7,328.750,224.755,key,335.175,0.000,,,326.600 330.900
+net10-s,load,instantC,8192,key,0.9.1,1.000,3,7,330.050,504.000,key,370.360,6.750,,,323.610 334.840 330.050
+net10-s,load,instantC,8192,key,Caffeine,1.000,3,7,196.820,485.480,key,403.520,,,,166.250 235.400 196.820
+net10-s,load,instantC,8192,key,0.9.2,1.000,3,7,221.350,162.510,key,223.790,0.000,,,221.110 221.350 224.870
+net10-s,load,pending,8192,key,0.9.1,1.000,3,7,443.470,656.000,key,445.740,0.000,,,425.460 443.470 443.750
+net10-s,load,pending,8192,key,Caffeine,1.000,3,7,355.100,613.780,key,732.140,,,,355.100 327.730 365.040
+net10-s,load,pending,8192,key,direct,1.000,2,7,386.215,613.490,key,393.875,,,,382.070 390.360
+net10-s,load,pending,8192,key,0.9.2,1.000,3,7,389.620,438.980,key,390.350,0.000,,,389.620 390.190 386.340
+net10-s,load,pending,65536,key,0.9.1,1.000,2,7,446.400,656.030,key,448.105,0.000,,,443.330 449.470
+net10-s,load,pending,65536,key,Caffeine,1.000,2,7,304.685,610.980,key,645.380,,,,313.130 296.240
+net10-s,load,pending,65536,key,0.9.2,1.000,2,7,391.990,439.570,key,394.060,0.000,,,392.400 391.580
+net10-s,load,pending+eviction,8192,key,0.9.1,1.000,3,7,471.090,656.010,key,472.850,0.000,,,471.090 470.230 471.490
+net10-s,load,pending+eviction,8192,key,Caffeine,1.000,3,7,324.630,611.730,key,720.670,,,,324.630 309.490 338.170
+net10-s,load,pending+eviction,8192,key,0.9.2,1.000,3,7,436.100,438.210,key,439.060,0.000,,,436.350 435.140 436.100
+net10-s,load,pending+removal,8192,key,0.9.1,1.000,3,7,557.720,656.080,key,1155.000,0.000,,,547.720 557.720 566.940
+net10-s,load,pending+removal,8192,key,Caffeine,1.000,3,7,343.230,739.970,key,2509.500,,,,342.750 343.230 420.840
+net10-s,load,pending+removal,8192,key,0.9.2,1.000,3,7,484.240,439.240,key,984.480,0.000,,,499.460 478.600 484.240
+net10-s,load,pending+weighted+ttl,8192,key,0.9.1,1.000,3,7,530.780,696.000,key,533.810,0.000,,,526.670 530.780 532.300
+net10-s,load,pending+weighted+ttl,8192,key,Caffeine,1.000,3,7,370.600,628.560,key,806.710,,,,370.600 365.240 383.660
+net10-s,load,pending+weighted+ttl,8192,key,0.9.2,1.000,3,7,473.930,479.920,key,473.880,0.000,,,473.930 471.690 476.130
+net10-s,load,ready,8192,key,0.9.1,1.000,3,7,322.640,432.000,key,362.000,7.160,,,326.400 322.640 319.200
+net10-s,load,ready,8192,key,Caffeine,1.000,3,7,198.940,461.590,key,423.980,,,,190.080 206.620 198.940
+net10-s,load,ready,8192,key,direct,1.000,2,7,289.955,441.490,key,293.990,,,,292.550 287.360
+net10-s,load,ready,8192,key,0.9.2,1.000,3,7,218.000,90.600,key,218.670,0.000,,,215.830 218.000 218.950
+net10-s,load,request,8192,key,0.9.1,1.000,3,7,888.080,792.010,key,3397.690,0.000,,,810.740 888.080 928.870
+net10-s,load,request,8192,key,Caffeine,1.000,3,7,330.230,678.030,key,759.590,,,,329.340 371.710 330.230
+net10-s,load,request,8192,key,0.9.2,1.000,3,7,401.970,487.060,key,406.080,0.000,,,405.810 401.970 395.760
+net10-s,load,request+pool,8192,key,0.9.1,1.000,2,7,3588.555,792.050,key,14051.850,0.000,,,3146.700 4030.410
+net10-s,load,request+pool,8192,key,0.9.2,1.000,2,7,2908.200,527.830,key,9391.630,0.000,,,3058.170 2758.230
+net10-s,load,sync,8192,key,0.9.1,1.000,3,7,215.240,200.000,key,215.600,0.000,,,212.060 215.240 218.110
+net10-s,load,sync,8192,key,Caffeine,1.000,3,7,126.180,309.590,key,254.930,,,,118.360 141.020 126.180
+net10-s,load,sync,8192,key,direct,1.000,2,7,218.570,309.490,key,222.275,,,,220.500 216.640
+net10-s,load,sync,8192,key,0.9.2,1.000,3,7,209.700,90.560,key,211.540,0.000,,,209.700 210.110 205.460
+net10-s,load,sync,65536,key,0.9.1,1.000,2,7,215.630,200.000,key,217.350,0.000,,,216.570 214.690
+net10-s,load,sync,65536,key,Caffeine,1.000,2,7,146.070,306.840,key,278.220,,,,130.190 161.950
+net10-s,load,sync,65536,key,0.9.2,1.000,2,7,208.350,89.650,key,209.300,0.000,,,205.510 211.190
+net10-s,load,sync+ambient,8192,key,0.9.1,1.000,2,7,217.955,216.000,key,219.135,0.000,,,217.660 218.250
+net10-s,load,sync+ambient,8192,key,0.9.2,1.000,2,7,208.540,108.690,key,211.880,0.000,,,211.390 205.690
+net10-s,load,sync+nostats,65536,key,0.9.1,1.000,2,7,178.515,200.000,key,178.760,0.000,,,177.700 179.330
+net10-s,load,sync+nostats,65536,key,Caffeine,1.000,2,7,114.490,282.815,key,167.350,,,,114.240 114.740
+net10-s,load,sync+nostats,65536,key,0.9.2,1.000,2,7,180.830,90.210,key,181.865,0.000,,,180.830 180.830
+net10-s,load,sync-hit,8192,hit,0.9.1,1.000,3,7,24.720,0.000,hit,64.350,0.000,,,25.620 24.720 24.220
+net10-s,load,sync-hit,8192,hit,Caffeine,1.000,3,7,22.200,0.530,hit,43.520,,,,20.720 22.390 22.200
+net10-s,load,sync-hit,8192,hit,0.9.2,1.000,3,7,26.860,0.000,hit,63.820,0.000,,,26.860 24.960 28.540
+net10-s,replacement,combined-both,65536,iteration,0.9.1,,2,8,167.348,80.000,iteration,429.609,,,,162.676 172.019
+net10-s,replacement,combined-both,65536,iteration,Caffeine,,2,8,109.730,24.098,iteration,204.649,,,,107.969 111.490
+net10-s,replacement,combined-both,65536,iteration,0.9.2,,2,8,120.590,0.000,iteration,303.415,,,,121.458 119.722
+net10-s,replacement,combined-read,65536,iteration,0.9.1,,2,8,59.395,0.000,iteration,177.835,,,,58.451 60.339
+net10-s,replacement,combined-read,65536,iteration,Caffeine,,2,8,52.158,0.036,iteration,95.648,,,,52.044 52.272
+net10-s,replacement,combined-read,65536,iteration,0.9.2,,2,8,58.525,0.000,iteration,175.133,,,,58.657 58.392
+net10-s,replacement,combined-write,65536,iteration,0.9.1,,2,8,132.423,80.000,iteration,399.683,,,,132.796 132.050
+net10-s,replacement,combined-write,65536,iteration,Caffeine,,2,8,58.460,24.054,iteration,111.790,,,,55.163 61.758
+net10-s,replacement,combined-write,65536,iteration,0.9.2,,2,8,81.666,0.000,iteration,243.990,,,,79.862 83.469
+net10-s,replacement,plain-both,65536,iteration,0.9.1,,2,8,76.238,0.000,iteration,207.679,,,,75.719 76.757
+net10-s,replacement,plain-both,65536,iteration,Caffeine,,2,8,64.280,24.608,iteration,94.784,,,,65.931 62.629
+net10-s,replacement,plain-both,65536,iteration,0.9.2,,2,8,82.329,0.000,iteration,223.957,,,,81.345 83.314
+net10-s,replacement,plain-read,65536,iteration,0.9.1,,2,8,37.341,0.000,iteration,117.075,,,,37.359 37.323
+net10-s,replacement,plain-read,65536,iteration,Caffeine,,2,8,26.309,0.513,iteration,50.157,,,,26.527 26.090
+net10-s,replacement,plain-read,65536,iteration,0.9.2,,2,8,40.239,0.000,iteration,125.933,,,,40.003 40.474
+net10-s,replacement,plain-write,65536,iteration,0.9.1,,2,8,45.829,0.000,iteration,126.224,,,,50.314 41.344
+net10-s,replacement,plain-write,65536,iteration,Caffeine,,2,8,41.025,24.086,iteration,54.699,,,,43.742 38.308
+net10-s,replacement,plain-write,65536,iteration,0.9.2,,2,8,46.938,0.000,iteration,130.533,,,,52.529 41.346
+net10-s,replacement,tti-both,65536,iteration,0.9.1,,2,8,166.299,80.000,iteration,430.558,,,,171.284 161.314
+net10-s,replacement,tti-both,65536,iteration,Caffeine,,2,8,103.531,24.055,iteration,181.950,,,,103.103 103.959
+net10-s,replacement,tti-both,65536,iteration,0.9.2,,2,8,119.315,0.000,iteration,300.711,,,,122.500 116.130
+net10-s,replacement,tti-read,65536,iteration,0.9.1,,2,8,63.666,0.000,iteration,188.823,,,,61.053 66.278
+net10-s,replacement,tti-read,65536,iteration,Caffeine,,2,8,50.212,0.026,iteration,89.547,,,,49.309 51.114
+net10-s,replacement,tti-read,65536,iteration,0.9.2,,2,8,60.552,0.000,iteration,178.719,,,,58.465 62.640
+net10-s,replacement,tti-write,65536,iteration,0.9.1,,2,8,133.632,80.000,iteration,383.281,,,,125.979 141.286
+net10-s,replacement,tti-write,65536,iteration,Caffeine,,2,8,49.047,24.027,iteration,91.660,,,,49.080 49.015
+net10-s,replacement,tti-write,65536,iteration,0.9.2,,2,8,77.257,0.000,iteration,231.771,,,,76.094 78.419
+net10-s,replacement,ttl-both,65536,iteration,0.9.1,,2,8,151.869,80.000,iteration,363.625,,,,152.752 150.987
+net10-s,replacement,ttl-both,65536,iteration,Caffeine,,2,8,87.407,24.143,iteration,102.800,,,,87.096 87.718
+net10-s,replacement,ttl-both,65536,iteration,0.9.2,,2,8,109.381,0.000,iteration,274.974,,,,108.688 110.075
+net10-s,replacement,ttl-read,65536,iteration,0.9.1,,2,8,55.875,0.000,iteration,168.352,,,,56.498 55.252
+net10-s,replacement,ttl-read,65536,iteration,Caffeine,,2,8,37.973,0.077,iteration,45.243,,,,38.233 37.712
+net10-s,replacement,ttl-read,65536,iteration,0.9.2,,2,8,50.013,0.000,iteration,150.988,,,,49.733 50.293
+net10-s,replacement,ttl-write,65536,iteration,0.9.1,,2,8,133.469,80.000,iteration,381.656,,,,130.549 136.390
+net10-s,replacement,ttl-write,65536,iteration,Caffeine,,2,8,49.878,24.063,iteration,60.166,,,,50.147 49.609
+net10-s,replacement,ttl-write,65536,iteration,0.9.2,,2,8,78.742,0.000,iteration,235.735,,,,80.194 77.291
+net10-s,variable,edit,65536,operation,0.9.1,,3,11,88.398,0.003,operation,,,0.000,0.000,88.764 88.398 87.625
+net10-s,variable,edit,65536,operation,Caffeine,,3,11,60.655,,operation,,,0.000,0.000,64.326 59.096 60.655
+net10-s,variable,edit,65536,operation,0.9.2,,3,11,78.072,0.009,operation,,,0.000,0.000,78.072 78.450 76.912
+net10-s,variable,edit-system,65536,operation,0.9.1,,3,11,120.273,0.005,operation,,,0.000,0.000,119.291 120.273 120.442
+net10-s,variable,edit-system,65536,operation,Caffeine,,3,11,63.125,,operation,,,0.000,0.000,63.125 64.045 59.111
+net10-s,variable,edit-system,65536,operation,0.9.2,,3,11,96.696,0.010,operation,,,0.000,0.000,96.558 96.696 98.665
+net10-s,variable,explicit,65536,operation,0.9.1,,3,11,174.598,256.000,operation,,,0.000,0.000,174.895 172.216 174.598
+net10-s,variable,explicit,65536,operation,Caffeine,,3,11,65.525,,operation,,,0.000,0.000,64.339 65.525 65.552
+net10-s,variable,explicit,65536,operation,0.9.2,,3,11,61.510,0.009,operation,,,0.000,0.000,60.753 61.852 61.510
+net10-s,variable,explicit-system,65536,operation,0.9.1,,3,11,179.170,256.000,operation,,,0.000,0.000,179.170 181.091 179.004
+net10-s,variable,explicit-system,65536,operation,Caffeine,,3,11,61.899,,operation,,,0.000,0.000,61.899 60.252 63.717
+net10-s,variable,explicit-system,65536,operation,0.9.2,,3,11,68.684,0.010,operation,,,0.000,0.000,69.087 68.684 68.357
+net10-s,variable,read,65536,operation,0.9.1,,3,11,75.513,0.003,operation,,,0.000,0.000,74.746 75.513 76.975
+net10-s,variable,read,65536,operation,Caffeine,,3,11,27.943,,operation,,,0.000,0.000,28.193 27.896 27.943
+net10-s,variable,read,65536,operation,0.9.2,,3,11,56.802,0.009,operation,,,0.000,0.000,58.138 56.141 56.802
+net10-s,variable,read-2s,65536,operation,0.9.1,,3,11,76.463,0.003,operation,,,0.000,0.000,76.354 76.463 81.155
+net10-s,variable,read-2s,65536,operation,Caffeine,,3,11,32.584,,operation,,,0.000,0.000,32.265 32.910 32.584
+net10-s,variable,read-2s,65536,operation,0.9.2,,3,11,56.653,0.009,operation,,,0.000,0.000,56.563 56.956 56.653
+net10-s,variable,read-edit,65536,operation,0.9.1,,3,11,77.198,0.003,operation,,,0.000,0.000,77.198 80.368 75.967
+net10-s,variable,read-edit,65536,operation,Caffeine,,3,11,32.486,,operation,,,0.000,0.000,32.794 32.486 30.005
+net10-s,variable,read-edit,65536,operation,0.9.2,,3,11,61.323,0.009,operation,,,0.000,0.000,61.421 60.797 61.323
+net10-s,variable,read-edit-system,65536,operation,0.9.1,,3,11,105.980,0.005,operation,,,0.000,0.000,105.980 108.801 104.362
+net10-s,variable,read-edit-system,65536,operation,Caffeine,,3,11,35.388,,operation,,,0.000,0.000,34.804 35.388 35.732
+net10-s,variable,read-edit-system,65536,operation,0.9.2,,3,11,96.113,0.010,operation,,,0.000,0.000,94.576 96.113 98.707
+net10-s,variable,read-system,65536,operation,0.9.1,,3,11,107.346,0.005,operation,,,0.000,0.000,107.346 119.272 105.455
+net10-s,variable,read-system,65536,operation,Caffeine,,3,11,34.966,,operation,,,65536.000,45159.459,34.464 35.943 34.966
+net10-s,variable,read-system,65536,operation,0.9.2,,3,11,90.500,0.010,operation,,,0.000,0.000,90.350 92.527 90.500
+net10-s,variable,renew,65536,operation,0.9.1,,3,11,88.707,0.003,operation,,,0.000,0.000,86.482 94.448 88.707
+net10-s,variable,renew,65536,operation,Caffeine,,3,11,37.914,,operation,,,0.000,0.000,27.869 37.914 39.310
+net10-s,variable,renew,65536,operation,0.9.2,,3,11,76.117,0.009,operation,,,0.000,0.000,74.676 76.117 78.215
+net10-s,variable,renew-system,65536,operation,0.9.1,,3,11,113.305,0.005,operation,,,0.000,0.000,110.276 120.728 113.305
+net10-s,variable,renew-system,65536,operation,Caffeine,,3,11,49.961,,operation,,,0.000,0.000,49.961 52.520 44.456
+net10-s,variable,renew-system,65536,operation,0.9.2,,3,11,99.272,0.010,operation,,,0.000,0.000,99.361 99.272 98.695
+net10-s,variable,set,65536,operation,0.9.1,,3,11,39.417,0.002,operation,,,0.000,0.000,39.299 39.442 39.417
+net10-s,variable,set,65536,operation,Caffeine,,3,11,41.966,,operation,,,0.000,0.000,41.966 43.528 41.870
+net10-s,variable,set,65536,operation,0.9.2,,3,11,23.792,0.002,operation,,,0.000,0.000,23.847 23.792 23.723
+net10-s,variable,set-system,65536,operation,0.9.1,,3,11,52.757,0.000,operation,,,0.000,0.000,52.879 52.757 52.637
+net10-s,variable,set-system,65536,operation,Caffeine,,3,11,41.881,,operation,,,0.000,0.000,37.856 41.881 44.355
+net10-s,variable,set-system,65536,operation,0.9.2,,3,11,34.185,0.000,operation,,,0.000,0.000,34.185 34.284 34.094
+net10-w,load,fanC,8192,key,0.9.1,8.000,2,7,4206.405,1920.010,key,22508.845,133.500,,,4202.420 4210.390
+net10-w,load,fanC,8192,key,0.9.2,8.000,2,7,805.625,481.725,key,811.540,53.165,,,801.550 809.700
+net10-w,load,instant,8192,key,0.9.1,1.000,2,7,343.615,504.010,key,346.665,24.600,,,338.760 348.470
+net10-w,load,instant,8192,key,0.9.2,1.000,2,7,226.420,160.155,key,229.540,12.950,,,226.350 226.490
+net10-w,load,pending,8192,key,0.9.1,1.000,2,7,499.120,656.010,key,503.090,64.320,,,503.040 495.200
+net10-w,load,pending,8192,key,0.9.2,1.000,2,7,448.155,434.020,key,455.045,60.810,,,448.510 447.800
+net10-w,load,ready,8192,key,0.9.1,1.000,2,7,338.330,432.010,key,339.120,25.675,,,338.660 338.000
+net10-w,load,ready,8192,key,0.9.2,1.000,2,7,221.740,88.160,key,225.410,10.880,,,220.990 222.490
+net10-w,load,request,8192,key,0.9.1,1.000,2,7,845.140,792.010,key,2673.300,75.595,,,868.170 822.110
+net10-w,load,request,8192,key,0.9.2,1.000,2,7,454.700,482.230,key,455.260,52.240,,,461.910 447.490
+net8-s,load,fanC,8192,key,0.9.1,8.000,2,7,5142.320,1920.010,key,37614.855,19.035,,,5309.630 4975.010
+net8-s,load,fanC,8192,key,0.9.2,8.000,2,7,969.165,486.675,key,975.245,0.000,,,975.450 962.880
+net8-s,load,instant,8192,key,0.9.1,1.000,2,7,366.395,504.010,key,376.480,0.000,,,365.540 367.250
+net8-s,load,instant,8192,key,0.9.2,1.000,2,7,278.290,164.425,key,278.550,0.000,,,278.000 278.580
+net8-s,load,pending,8192,key,0.9.1,1.000,2,7,507.145,656.010,key,507.450,0.000,,,511.040 503.250
+net8-s,load,pending,8192,key,0.9.2,1.000,2,7,463.995,438.015,key,464.265,0.000,,,460.770 467.220
+net8-s,load,ready,8192,key,0.9.1,1.000,2,7,362.400,432.010,key,366.120,0.000,,,363.390 361.410
+net8-s,load,ready,8192,key,0.9.2,1.000,2,7,275.095,92.580,key,275.595,0.000,,,273.690 276.500
+net8-s,load,request,8192,key,0.9.1,1.000,2,7,1120.870,792.010,key,5154.815,0.000,,,1092.060 1149.680
+net8-s,load,request,8192,key,0.9.2,1.000,2,7,495.515,486.780,key,498.820,0.000,,,496.280 494.750

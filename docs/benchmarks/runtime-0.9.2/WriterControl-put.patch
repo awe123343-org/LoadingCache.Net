@@ -1,0 +1,34 @@
+--- WriterControl/Program.cs
++++ WriterControl/Program.cs
+@@ -7 +7 @@
+-// Separate diagnostic lane. Every load pays for two timestamps.
++// Separate diagnostic lane. Every put pays for two timestamps.
+@@ -77 +77 @@
+-            var result = cache.Get(key);
++            cache.Put(key, key);
+@@ -79,2 +78,0 @@
+-            if (!ReferenceEquals(key, result))
+-                throw new InvalidOperationException("Wrong value.");
+@@ -111 +109 @@
+-        || after.Misses - before.Misses != Length
++        || after.Misses != before.Misses
+@@ -113,2 +111,2 @@
+-        || after.LoadSuccesses - before.LoadSuccesses != Length
+-        || after.LoadsStarted - before.LoadsStarted != Length
++        || after.LoadSuccesses != before.LoadSuccesses
++        || after.LoadsStarted != before.LoadsStarted
+--- WriterControl.java
++++ WriterControl.java
+@@ -17 +17 @@
+-// Mirror WriterControl.cs. Both timestamp every get and retain the slowest
++// Mirror WriterControl.cs. Both timestamp every put and retain the slowest
+@@ -84 +84 @@
+-                            var value = cache.get(key);
++                            cache.put(key, key);
+@@ -86 +85,0 @@
+-                            if (key != value) throw new IllegalStateException("Wrong value.");
+@@ -112,2 +111,2 @@
+-                    || delta.missCount() != LENGTH || delta.hitCount() != 0
+-                    || delta.loadSuccessCount() != LENGTH || delta.loadFailureCount() != 0
++                    || delta.missCount() != 0 || delta.hitCount() != 0
++                    || delta.loadSuccessCount() != 0 || delta.loadFailureCount() != 0
