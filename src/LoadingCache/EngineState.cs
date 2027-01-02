@@ -413,6 +413,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
                 || stripe.SpareCount >= limit
                 || PublicationPending
                 || Observed < 0
+                || this is VariableOrRefreshEntry { TimerSlot: not -1 }
                 || !TryReserveNextGeneration(generation)
             )
                 return;
@@ -422,6 +423,13 @@ internal sealed partial class CacheEngine<TKey, TValue>
             System.Diagnostics.Debug.Assert(
                 Retired && IsEvicted && HashNext is null && _load is null
             );
+            // Capacity eviction retired this timer. Only a new generation
+            // may use the slot again, with its own first visit.
+            if (this is VariableOrRefreshEntry variable)
+            {
+                variable.TimerSlot = 0;
+                variable.TimerDeadline = 0;
+            }
             Atomic<TKey>.Write(ref _strongKey, default!);
             Atomic<TValue>.Write(ref _strongValue, default!);
             Next = stripe.Spare;
@@ -437,6 +445,8 @@ internal sealed partial class CacheEngine<TKey, TValue>
             && HashNext is null
             && this is not TimedEntry { PublishedWrite: not null }
             && this is not TimedEntry { ExpirationSlot: not 0 }
+            && this is not TimedEntry { DeadlineVersion: not 0 }
+            && this is not VariableOrRefreshEntry { TimerDeadline: not 0 }
             && _load is null
             && (typeof(TKey).IsValueType || _strongKey is null)
             && (typeof(TValue).IsValueType || _strongValue is null);

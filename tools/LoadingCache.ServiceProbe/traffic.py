@@ -95,7 +95,11 @@ def summarise(result, profile, expiry, assembly):
         if expiry == "ttl":
             require(counts["expiredRemovals"] > 0, "No expiry pressure")
     timings, modes, origin = server["lookups"], server["immediate"], server["originOverlap"]
-    require(len(timings) == len(modes) == len(origin) == n, "Incomplete lookup samples")
+    before_origin = server["beforeOrigin"]
+    require(
+        len(timings) == len(modes) == len(origin) == len(before_origin) == n,
+        "Incomplete lookup samples",
+    )
     require(server["cpuSeconds"] > 0 and server["bytes"] > 0, "Invalid CPU or allocation")
     require(
         server["gen0"] >= server["gen1"] >= server["gen2"] >= 0 and server["pauseSeconds"] >= 0,
@@ -115,6 +119,8 @@ def summarise(result, profile, expiry, assembly):
         "gen1": server["gen1"],
         "gen2": server["gen2"],
         "immediate": sum(modes),
+        "pendingAtDispatchP99": sorted(p["PendingAtDispatch"])[math.ceil(0.99 * n) - 1],
+        "pendingAtDispatchMax": max(p["PendingAtDispatch"]),
     }
     row.update(percentiles(p["LatencyTicks"], result["stopwatchFrequency"], "http"))
     row.update(percentiles(p["DispatchTicks"], result["stopwatchFrequency"], "dispatch"))
@@ -144,6 +150,10 @@ def summarise(result, profile, expiry, assembly):
     # The residual includes scheduling the waiter's continuation. It is
     # wall time in the handler, not CPU time spent by the cache.
     residual = [t - o for t, o in zip(timings, origin, strict=True)]
+    require(
+        all(0 <= b <= t for b, t in zip(before_origin, residual, strict=True)),
+        "Origin intervals exceed the lookup",
+    )
     transport = [t - h for t, h in zip(after_dispatch, timings, strict=True)]
     for name, samples in (
         ("Dispatch", p["DispatchTicks"]),
@@ -156,12 +166,22 @@ def summarise(result, profile, expiry, assembly):
             sum(samples[i] for i in slow) / sum(p["LatencyTicks"][i] for i in slow), 6
         )
     row.update(percentiles(transport, server["frequency"], "transport"))
-    row.update(
-        percentiles(
-            [t for t, done in zip(residual, modes, strict=True) if not done],
-            server["frequency"],
-            "suspendedResidual",
-        )
+    # Before the origin starts, the owner reserves a key and starts the loader.
+    # After it finishes, the cache publishes and the caller resumes. A waiter
+    # joining an active load sees only the part overlapping its own lookup.
+    suspended = [i for i in range(n) if not modes[i]]
+    for name, samples in (
+        ("Residual", [residual[i] for i in suspended]),
+        ("BeforeOrigin", [before_origin[i] for i in suspended]),
+        ("AfterOrigin", [residual[i] - before_origin[i] for i in suspended]),
+    ):
+        row.update(percentiles(samples, server["frequency"], "suspended" + name))
+    slow = sorted(suspended, key=residual.__getitem__, reverse=True)[
+        : math.ceil(len(suspended) / 100)
+    ]
+    total = sum(residual[i] for i in slow)
+    row["suspendedTailAfterOriginShare"] = (
+        round(sum(residual[i] - before_origin[i] for i in slow) / total, 6) if total else None
     )
     for ms in (10, 50):
         row[f"over{ms}ms"] = sum(1000 * t > ms * server["frequency"] for t in p["LatencyTicks"])
@@ -236,6 +256,8 @@ def paired(rows, smoke):
             "afterDispatchP99Us",
             "immediateP99Us",
             "suspendedResidualP99Us",
+            "suspendedBeforeOriginP99Us",
+            "suspendedAfterOriginP99Us",
             "originP99Us",
         ):
 

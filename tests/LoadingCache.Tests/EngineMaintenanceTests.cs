@@ -14,6 +14,59 @@ public sealed class EngineMaintenanceTests
     [Test]
     [Arguments(false)]
     [Arguments(true)]
+    public void AReaderCanProtectNewKeysBetweenCohortExpiryAndAShrink(bool weighted)
+    {
+        const int count = 1024;
+        var clock = new FakeTimeProvider();
+        var scheduler = new ManualMaintenanceScheduler();
+        using var engine = new CacheEngine<int, string>(
+            new CacheEngineOptions<int, string>
+            {
+                MaximumSize = weighted ? null : 2 * count,
+                MaximumWeight = weighted ? 4 * count : null,
+                MaximumResidentCount = weighted ? 2 * count : null,
+                Weigher = weighted ? static (_, _) => 2 : null,
+                ExpireAfterWrite = TimeSpan.FromSeconds(10),
+                TimeProvider = clock,
+                MaintenanceScheduler = scheduler,
+                MaintenanceReadStripeCount = 1,
+                MaintenanceReadStripeCapacity = 4,
+            }
+        );
+        for (int i = 1; i <= count / 2; i++)
+            engine.Put(-i, "old");
+        clock.Advance(TimeSpan.FromSeconds(5));
+        for (int i = 0; i < count; i++)
+            engine.Put(i, "live");
+        engine.CleanUp();
+        engine.EstimatedCount.Should().Be(3 * count / 2);
+        clock.Advance(TimeSpan.FromSeconds(5));
+        for (int i = 0; i < 8 && engine.EstimatedCount > count; i++)
+            engine.CleanUp();
+        engine.EstimatedCount.Should().Be(count);
+
+        // Let one reader fill the ring twice. No worker can replay the
+        // next group of hits before the application cuts the capacity.
+        for (int pass = 0; pass < 2; pass++)
+        {
+            for (int i = 0; i < 5; i++)
+                engine.TryGet(5 * pass + i, out _).Should().BeTrue();
+            scheduler.RunNext();
+        }
+        for (int key = 20; key < 44; key++)
+            engine.TryGet(key, out _).Should().BeTrue();
+        engine.Policy.Eviction!.SetMaximum(weighted ? 256 : 128);
+        for (int key = 20; key < 44; key++)
+            engine.TryGet(key, out _).Should().BeTrue();
+        clock.Advance(TimeSpan.FromSeconds(5));
+        engine.TryGet(20, out _).Should().BeFalse();
+        engine.CleanUp();
+        engine.AssertInvariants();
+    }
+
+    [Test]
+    [Arguments(false)]
+    [Arguments(true)]
     public void UnseenKeysWakeAPacedConsumerBeforeItsTimer(bool reject)
     {
         var clock = new FakeTimeProvider();

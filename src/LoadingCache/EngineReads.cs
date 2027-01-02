@@ -116,7 +116,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
                         observed.At
                     );
                     RecordHit();
-                    _policy.OnAccess(entry);
+                    _policy.OnAccess(entry, renewal: true);
                     return true;
                 }
                 if (entry.RefreshFlight is null)
@@ -473,6 +473,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
             DispatchSynchronousEviction(eviction);
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private void ApplyReadExpiryUpdate(
         Entry entry,
         TKey key,

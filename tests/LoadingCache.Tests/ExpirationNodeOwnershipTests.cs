@@ -12,6 +12,60 @@ public sealed class ExpirationNodeOwnershipTests
     private static readonly TimeSpan Watchdog = TimeSpan.FromSeconds(10);
 
     [Test]
+    public async Task VariableAdmissionReusesTheSelectedTimersBeforeRetiringTheBatch()
+    {
+        const int capacity = 512;
+        var clock = new FakeTimeProvider();
+        await using var held = new BlockingTestHook(Watchdog);
+        Action? pause = null;
+        object? wheel = null;
+        var scheduled = new List<int>();
+        await using var engine = CreateEngine(
+            clock,
+            "variable",
+            hooks: new LoadingCacheTestHooks
+            {
+                BeforePolicyMaintenance = () => Interlocked.Exchange(ref pause, null)?.Invoke(),
+                BeforeVictimRetirement = _ => scheduled.Add(ReadProperty<int>(wheel!, "Count")),
+            }
+        );
+        wheel = ReadField(engine, "_expirationWheel");
+        for (int key = 0; key < capacity; key++)
+            engine.Put(key, "original");
+        engine.CleanUp();
+        clock.Advance(Duration / 2);
+
+        pause = held.Invoke;
+        Task owner = Task.Run(engine.CleanUp);
+        try
+        {
+            await held.Entered.WaitAsync(Watchdog);
+            for (int key = capacity; key < capacity + 16; key++)
+                engine.Put(key, "new");
+        }
+        finally
+        {
+            held.Release();
+            await owner.WaitAsync(Watchdog);
+        }
+        held.TimedOut.Should().BeFalse();
+        engine.CleanUp();
+        scheduled.Should().HaveCount(16).And.OnlyContain(count => count <= capacity);
+        engine.AssertInvariants();
+
+        clock.Advance(Duration / 2);
+        for (int pass = 0; pass < 5; pass++)
+            engine.CleanUp();
+        var remaining = engine.DictionarySnapshot();
+        remaining.Should().NotBeEmpty().And.OnlyContain(pair => pair.Value == "new");
+        engine.AssertInvariants();
+        clock.Advance(Duration / 2);
+        engine.CleanUp();
+        engine.EstimatedCount.Should().Be(0);
+        engine.AssertInvariants();
+    }
+
+    [Test]
     [MatrixDataSource]
     public async Task OrphanedEntryCannotAttachItsNodeToTheWheelAfterLifecycleChange(
         [Matrix("bucket", "detached", "never-scheduled")] string nodeState,

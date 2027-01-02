@@ -957,22 +957,28 @@ public sealed class AsyncLoadOwnershipTests
     }
 
     [Test]
-    public async Task AWaiterInALargeFlightCanCancelWhileTheFlightMonitorIsBusy()
+    public async Task CallersCanJoinAndCancelWhileTheFlightMonitorIsBusy()
     {
         var flight = new LoadCompletion<int>();
         var callers = Enumerable.Range(0, 20).Select(_ => new CancellationTokenSource()).ToArray();
         try
         {
-            var waits = callers.Select(caller => flight.WaitContendedAsync(caller.Token)).ToArray();
             await using var held = new BlockingTestHook(Timeout);
             var owner = Task.Run(() =>
             {
                 lock (flight)
                     held.Invoke();
             });
+            Task<int>[] waits;
             try
             {
                 await held.Entered.WaitAsync(Timeout);
+                // Another registration can be blocked inside a shared token
+                // source. The first independent group must also make progress.
+                waits = await Task.Run(() =>
+                        callers.Select(caller => flight.WaitAsync(caller.Token)).ToArray()
+                    )
+                    .WaitAsync(Timeout / 2);
                 await callers[^1].CancelAsync().WaitAsync(Timeout / 2);
                 await AssertCanceled(waits[^1], callers[^1].Token);
             }
@@ -991,6 +997,42 @@ public sealed class AsyncLoadOwnershipTests
             foreach (var caller in callers)
                 caller.Dispose();
         }
+    }
+
+    [Test]
+    public async Task CreatingGroupsDuringCommitCannotStrandAWaiter()
+    {
+        const int rounds = 128;
+        var flights = Enumerable.Range(0, rounds).Select(_ => new LoadCompletion<int>()).ToArray();
+        using var start = new Barrier(3);
+        using var caller = new CancellationTokenSource();
+
+        Task<Task<int>[]> Join() =>
+            Task.Factory.StartNew(
+                () =>
+                {
+                    var waits = new Task<int>[rounds];
+                    for (int i = 0; i < rounds; i++)
+                    {
+                        start.SignalAndWait(Timeout).Should().BeTrue();
+                        waits[i] = flights[i].WaitContendedAsync(caller.Token);
+                    }
+                    return waits;
+                },
+                CancellationToken.None,
+                TaskCreationOptions.LongRunning,
+                TaskScheduler.Default
+            );
+        var joined = Task.WhenAll(Join(), Join());
+        for (int i = 0; i < rounds; i++)
+        {
+            start.SignalAndWait(Timeout).Should().BeTrue();
+            flights[i].SetResult(i);
+        }
+        foreach (var waits in await joined.WaitAsync(Timeout))
+            (await Task.WhenAll(waits).WaitAsync(Timeout))
+                .Should()
+                .Equal(Enumerable.Range(0, rounds));
     }
 
     [Test]
@@ -1124,6 +1166,33 @@ public sealed class AsyncLoadOwnershipTests
         (await other.WaitAsync(Timeout)).Should().Be(23);
         cache.Statistics.LoadsStarted.Should().Be(1);
         cache.Statistics.CoalescedWaiters.Should().Be(3);
+    }
+
+    [Test]
+    public async Task RepeatedJoinsRespectTheTokenLifetimeAcrossAllGroups()
+    {
+        using var request = new UnhashableSource();
+        var flight = new LoadCompletion<int>();
+        var first = flight.WaitAsync(request.Token);
+        var previous = flight.WaitContendedAsync(request.Token);
+        flight.WaitAsync(request.Token).Should().BeSameAs(previous);
+
+        request.TryReset().Should().BeTrue();
+        var next = flight.WaitAsync(request.Token);
+        flight.WaitAsync(request.Token).Should().BeSameAs(next);
+        await request.CancelAsync().WaitAsync(Timeout);
+
+        await AssertCanceled(next, request.Token);
+        first.IsCompleted.Should().BeFalse();
+        previous.IsCompleted.Should().BeFalse();
+        flight.SetResult(91);
+        (await first.WaitAsync(Timeout)).Should().Be(91);
+        (await previous.WaitAsync(Timeout)).Should().Be(91);
+    }
+
+    private sealed class UnhashableSource : CancellationTokenSource
+    {
+        public override int GetHashCode() => throw new InvalidOperationException();
     }
 
     [Test]

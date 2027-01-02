@@ -7,9 +7,9 @@ internal sealed partial class CacheEngine<TKey, TValue>
     where TValue : notnull
 {
     // Publication and retirement are already committed under the key
-    // lock. Try the policy gate once, never wait for it here. From the
-    // first failed attempt onward this stripe always appends, so a
-    // later change can never overtake an earlier one for the same key.
+    // lock. Try the policy gate once, never wait for it here. A failed
+    // attempt binds this stripe to its journal until the policy owner
+    // observes an empty prefix under both locks.
     // The policy owner may lock a victim in another stripe. No other
     // stripe owner blocks for policy or takes a second stripe.
     private void CommitPolicyChange(Entry token, bool retired)
@@ -30,7 +30,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
                         AdvanceExpirationForChangesLocked(token);
                         // An edit may already have made this entry due.
                         ReconcileLatestLocked(token);
-                        _policy.FinishChanges();
+                        _policy.FinishChanges(_hasExpiration);
                     }
                 }
                 finally
@@ -39,7 +39,14 @@ internal sealed partial class CacheEngine<TKey, TValue>
                 }
                 return;
             }
-            stripe.Changes = new Entry?[_stripeCapacity];
+            if (stripe.Changes.Length == 0)
+            {
+                // Index by a power-of-two mask even when the producer
+                // borrows extra slots. Storage alone grants no capacity.
+                int slots = _stripeCapacity;
+                stripe.Changes = new Entry?[slots >= FullJournalThreshold ? 2 * slots : slots];
+            }
+            stripe.Buffered = true;
             if (_reuseColdEntriesOnly)
             {
                 stripe.Spare = null;
@@ -63,22 +70,44 @@ internal sealed partial class CacheEngine<TKey, TValue>
 
     private void ReconcileLocked(Entry entry, bool retired)
     {
-        _policy.Reconcile(entry, retired);
+        if (_policy.ApplyChange(entry, retired) is Entry victim && RetireSelected(victim, entry))
+            return;
         if (!_hasExpiration)
             return;
         if (retired)
             RetireExpirationNodeLocked(entry);
+        else if (entry.Node is null)
+            return; // Admission selected the new mapping itself.
         else if (_fixedExpiration is { } index)
         {
             // A stripe records the exact published mapping. Indexing
             // needs only its timestamps. A racing detach or rollback
             // follows in the journal. Expiration rechecks membership,
             // both clocks and the value version under the key owner.
-            if (entry.Node is not null)
-                index.Schedule((TimedEntry)entry);
+            index.Schedule((TimedEntry)entry);
         }
         else
-            ScheduleExpirationNodeLocked(entry, _expirationNow);
+            ReconcileVariableLocked((VariableOrRefreshEntry)entry);
+    }
+
+    // The policy gate excludes Clear. The entry lock covers both the
+    // observed deadline and its wheel position, including a slot handoff.
+    private void ReconcileVariableLocked(
+        VariableOrRefreshEntry entry,
+        VariableOrRefreshEntry? previous = null
+    )
+    {
+        lock (entry.Sync)
+        {
+            if (entry.Retired || entry.PolicyDetached || !entry.IsReady)
+            {
+                if (previous is not null)
+                    _expirationWheel!.Retire(previous);
+                _expirationWheel!.Retire(entry);
+            }
+            else
+                ScheduleVariableVisitLocked(entry, _expirationNow, previous);
+        }
     }
 
     private void PublishPolicyWriteLocked(Entry token, long weight)

@@ -29,7 +29,7 @@ collapse into the last. Weight and deadline are published before the journal
 slot, so the final slot always sees the final state.
 
 The policy owner also owns the timer wheel. A writer touches it only while
-it holds the policy gate, on a stripe that has not needed a journal yet. For each
+it holds the policy gate on an inline stripe. For each
 due node the owner takes the key's stripe, checks the exact entry and its
 current deadline, then removes or reschedules it. Freshness on lookup never
 depended on the wheel, so a deferred schedule cannot serve an expired value.
@@ -70,9 +70,11 @@ chunks of at most 64.
 
 ### Per-entry expiry
 
-A read that extends a deadline records nothing. The wheel visits the entry at
-its old deadline, finds it fresh and moves it. A read that shortens the
-deadline, and a direct change, record the entry like any other write.
+An edit covered by an existing visit can update the live deadline
+under the entry monitor. The visit can move the entry later if it
+still has time left. A shortening that needs an earlier visit follows
+the key owner and journal. [ADR 0024](0024-weighted-admission-and-renewal.md)
+describes the coverage check.
 
 ### Private loads
 
@@ -86,6 +88,13 @@ expiry callback have run by then or run once later, never twice for one value.
 
 An advance visits only occupied buckets, using the mask that already finds the
 next deadline. It used to queue every elapsed bucket, empty ones included.
+
+In 0.9.5 an opportunistic pass that detaches a due visit and cannot
+acquire both owners puts it back at the current tick. The original
+deadline stays on the visit so a racing editor can rely on the same
+bound. A striped capacity victim gives up its timer at selection.
+The policy owner can reuse that slot before it retires the exact
+mapping under the victim's stripe.
 
 ### Oversized values
 

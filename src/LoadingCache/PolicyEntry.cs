@@ -69,17 +69,19 @@ internal class PolicyEntry(uint hash = 0, PolicyOwner? owner = null)
         return Interlocked.CompareExchange(ref _claims, parked, expected) == expected;
     }
 
-    // The key owner excludes retirement, so the only competing store is
-    // a reader retaining the same identity.
+    // The key owner or the policy gate excludes recycling. A racing
+    // directory lookup can only retain the same identity.
     internal void KeepIdentityLocked()
     {
         if (_claims < 0)
             Volatile.Write(ref _claims, 0);
     }
 
-    // Positive stamps track locality. Negative stamps complement an
-    // observation id and hit count. Recent admissions use their generation.
+    // Reserve the first three positive stamps for pending renewals.
+    // Negative stamps complement an observation id and hit count.
+    // Recent admissions use their generation.
     // Protected mappings use their slot in the owner's FIFO.
+    internal const int MaxDeferredRenewals = 3;
     internal int Observed;
 
     internal void BeginObserving() =>

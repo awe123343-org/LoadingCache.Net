@@ -13,6 +13,140 @@ public sealed class DynamicExpirationTests
     [Arguments(true, false)]
     [Arguments(false, true)]
     [Arguments(true, true)]
+    public async Task LateAdmissionCanLowerTheSelectedVictimsExpirationBound(
+        bool weighted,
+        bool access
+    )
+    {
+        const int capacity = 512;
+        var clock = new FakeTimeProvider();
+        await using var paused = new BlockingTestHook(Watchdog);
+        Action? pause = null;
+        await using var engine = new CacheEngine<int, int>(
+            new CacheEngineOptions<int, int>
+            {
+                MaximumSize = weighted ? null : capacity,
+                MaximumWeight = weighted ? 2 * capacity : null,
+                MaximumResidentCount = weighted ? 2 * capacity : null,
+                Weigher = weighted ? static (_, _) => 2 : null,
+                TimeProvider = clock,
+                ExpireAfterAccess = 20 * Second,
+                ExpireAfterWrite = 20 * Second,
+                RecordStatistics = true,
+                TestHooks = new LoadingCacheTestHooks
+                {
+                    BeforeEntryPublicationCommit = _ =>
+                        Interlocked.Exchange(ref pause, null)?.Invoke(),
+                },
+            }
+        );
+        // Grow the directory before stopping a writer. Empty the index so
+        // every occupied slot will have a later lower bound than key 1.
+        for (int i = 0; i < capacity; i++)
+            engine.Put(2 * i, i);
+        for (int i = 0; i < capacity; i++)
+            engine.Invalidate(2 * i);
+        engine.CleanUp();
+
+        pause = paused.Invoke;
+        var first = Task.Run(() => engine.Put(1, 1));
+        try
+        {
+            await paused.Entered.WaitAsync(Watchdog);
+            clock.Advance(2 * Second);
+            await Task.Run(() =>
+                {
+                    for (int i = 0; i < capacity; i++)
+                        engine.Put(2 * (capacity + i), i);
+                })
+                .WaitAsync(Watchdog);
+            first.IsCompleted.Should().BeFalse();
+        }
+        finally
+        {
+            paused.Release();
+            await first.WaitAsync(Watchdog);
+        }
+        paused.TimedOut.Should().BeFalse();
+        engine.CleanUp();
+        engine.EstimatedCount.Should().Be(capacity);
+        engine.Policy.TryGetQuietly(1, out _).Should().BeTrue();
+        Policy(engine, access).SetDuration(3 * Second);
+        clock.Advance(Second);
+        engine.CleanUp();
+        engine.GetStatistics().ExpiredRemovals.Should().Be(1);
+        engine.EstimatedCount.Should().Be(capacity - 1);
+        Policy(engine, access).SetDuration(20 * Second);
+        engine.Policy.TryGetQuietly(1, out _).Should().BeFalse();
+        engine.AssertInvariants();
+    }
+
+    [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public void RepeatedTimedHitsKeepDeadlinesAndRecoverFullFeedbackUnderPressure(bool shrink)
+    {
+        var clock = new FakeTimeProvider();
+        var engine = new CacheEngine<int, int>(
+            new CacheEngineOptions<int, int>
+            {
+                MaximumWeight = 4096,
+                MaximumResidentCount = 2048,
+                Weigher = static (_, _) => 1,
+                TimeProvider = clock,
+                ExpireAfterAccess = 3 * Second,
+                ExpireAfterWrite = 8 * Second,
+                RecordStatistics = true,
+            }
+        );
+        using var cache = new Cache<int, int>(engine);
+        for (int key = 0; key < 1200; key++)
+            cache.Put(key, key);
+        cache.CleanUp();
+
+        long Offers() => engine.GetPolicyReadBufferStatistics().Enqueued;
+        long first = Offers();
+        cache.TryGet(0, out _).Should().BeTrue();
+        Offers().Should().Be(first + 1);
+        cache.CleanUp();
+
+        long warm = Offers();
+        for (int i = 0; i < 32; i++)
+        {
+            clock.Advance(Second / 16);
+            cache.TryGet(0, out _).Should().BeTrue();
+            cache.Policy.ExpireAfterAccess!.GetExpiresAfter(0).Should().Be(3 * Second);
+        }
+        cache.Statistics.Hits.Should().Be(33);
+        (Offers() - warm).Should().BeInRange(1, 8);
+        cache.CleanUp();
+
+        if (shrink)
+            cache.Policy.Eviction.SetMaximum(1500);
+        else
+            for (int key = 1200; key < 1600; key++)
+                cache.Put(key, key);
+        cache.CleanUp();
+
+        long busy = Offers();
+        for (int i = 0; i < 32; i++)
+        {
+            clock.Advance(3 * Second / 16);
+            bool found = cache.TryGet(0, out _);
+            found.Should().Be(i != 31);
+        }
+        (Offers() - busy).Should().Be(31);
+        cache.Statistics.Hits.Should().Be(64);
+        cache.Statistics.Misses.Should().Be(1);
+        cache.CleanUp();
+        engine.AssertInvariants();
+    }
+
+    [Test]
+    [Arguments(false, false)]
+    [Arguments(true, false)]
+    [Arguments(false, true)]
+    [Arguments(true, true)]
     public async Task ADelayedWriterCannotBlockAnEditOrHideAnOlderDeadline(
         bool access,
         bool scheduler
@@ -1110,6 +1244,49 @@ public sealed class DynamicExpirationTests
             engine.Policy.TryGetQuietly(i, out var value).Should().BeTrue();
             value.Should().Be(access ? i : i + renewed);
         }
+        engine.AssertInvariants();
+    }
+
+    [Test]
+    public void SparseSurvivorsKeepBothDeadlinesAcrossShrinkAndRefill()
+    {
+        var clock = new FakeTimeProvider();
+        using var engine = Create(clock, maximumSize: 16384);
+        for (int key = 0; key < 10240; key++)
+            engine.Put(key, key);
+        engine.CleanUp();
+
+        for (int key = 0; key < 10240; key++)
+            if (key % 32 != 0)
+                engine.Invalidate(key).Should().BeTrue();
+        clock.Advance(2 * Second);
+        for (int key = 0; key < 10240; key += 64)
+            engine.TryGet(key, out _).Should().BeTrue();
+        engine.Policy.Eviction.SetMaximum(1024);
+        engine.Policy.ExpireAfterWrite!.SetDuration(4 * Second);
+        engine.Policy.ExpireAfterAccess!.SetDuration(3 * Second);
+        for (int key = -704; key < 0; key++)
+            engine.Put(key, key);
+        engine.CleanUp();
+        engine.EstimatedCount.Should().Be(1024);
+        engine.AssertInvariants();
+
+        clock.Advance(Second);
+        engine.CleanUp();
+        engine.CleanUp();
+        engine.GetStatistics().ExpiredRemovals.Should().Be(160);
+        for (int key = 0; key < 10240; key += 32)
+            engine.Policy.TryGetQuietly(key, out _).Should().Be(key % 64 == 0);
+
+        clock.Advance(Second);
+        engine.CleanUp();
+        engine.CleanUp();
+        engine.GetStatistics().ExpiredRemovals.Should().Be(320);
+        engine.EstimatedCount.Should().Be(704);
+        for (int key = -704; key < 0; key++)
+            engine.Policy.TryGetQuietly(key, out _).Should().BeTrue();
+        engine.AssertInvariants();
+        engine.Clear();
         engine.AssertInvariants();
     }
 

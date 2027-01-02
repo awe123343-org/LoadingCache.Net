@@ -249,13 +249,14 @@ internal sealed partial class CacheEngine<TKey, TValue>
     // The next wheel visit can predate the live deadline after a renewal.
     // A subsequent reduction can still use that visit. Round both terms
     // down so a sub-millisecond reduction cannot be lost.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private bool IsVariableDeadlineCovered(
         VariableOrRefreshEntry entry,
         long now,
         TimeSpan duration
     )
     {
-        var remaining = GetRemainingDuration(entry, now, ExpirationKind.Variable);
+        var remaining = Remaining(entry.VariableTimestamp, now, entry.VariableDuration.Ticks);
         if (remaining <= TimeSpan.Zero)
             return false;
         if (duration >= remaining)
@@ -270,6 +271,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
                     + (ulong)(duration.Ticks / TimeSpan.TicksPerMillisecond);
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private bool TryChangeCoveredDeadlineLocked(
         VariableOrRefreshEntry entry,
         TimeSpan duration,
@@ -340,6 +342,8 @@ internal sealed partial class CacheEngine<TKey, TValue>
                     TimeSpan.MaxValue
                 );
                 duration = ComputeCreateDuration(key, value);
+                if (_directPublication && TryPutFresh(key, hash, value, weight, duration, epoch))
+                    return;
             }
             else if (
                 HasKeyStripes
@@ -358,7 +362,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
                     && TryRenewCoveredPublication(entry, key, value, weight, duration, observed)
                 )
                 {
-                    _policy.OnAccess(entry);
+                    _policy.OnAccess(entry, renewal: true);
                     return;
                 }
 
@@ -393,6 +397,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
     // The next visit covers the new publication. All structural changes
     // retire this identity under the entry monitor or advance the epoch.
     // Explicit durations have no callback input to validate (revision zero).
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private bool TryRenewCoveredPublication(
         VariableOrRefreshEntry entry,
         TKey key,
@@ -633,10 +638,14 @@ internal sealed partial class CacheEngine<TKey, TValue>
         return TimeSpan.FromTicks(elapsed <= 0 ? ticks : Math.Max(0, ticks - elapsed));
     }
 
-    private void AdvanceExpirationLocked()
+    private bool CleanUpExpirationLocked(bool opportunistic = false)
     {
-        if (_hasExpiration)
-            AdvanceExpirationLocked(_timeProvider.GetTimestamp());
+        if (!_hasExpiration)
+            return false;
+        bool more = AdvanceExpirationLocked(_timeProvider.GetTimestamp(), opportunistic);
+        // Cleanup can free space without a write batch to refresh the read policy.
+        _policy.ObserveResidencyLocked();
+        return more;
     }
 
     // The changes behind this pass are already visible to readers. A custom
@@ -656,7 +665,24 @@ internal sealed partial class CacheEngine<TKey, TValue>
                 && unchecked(timed.WriteTimestamp - _expirationTimestamp) >= 0
                     ? timed.WriteTimestamp
                     : _timeProvider.GetTimestamp();
-            AdvanceExpirationLocked(sample, opportunistic: true);
+            if (publication is null)
+            {
+                AdvanceCapturedExpirationLocked(sample);
+                return;
+            }
+
+            // Keep the rest of the pass for a heavy admission or stale
+            // minima that left too little room for this publication.
+            const int inlineBudget = 8;
+            if (
+                AdvanceExpirationLocked(sample, opportunistic: true, budget: inlineBudget)
+                && !_policy.HasRoomFor(publication)
+            )
+                AdvanceExpirationLocked(
+                    sample,
+                    opportunistic: true,
+                    budget: ExpirationAdvanceBudget - inlineBudget
+                );
         }
         catch (Exception)
         {
@@ -664,15 +690,34 @@ internal sealed partial class CacheEngine<TKey, TValue>
         }
     }
 
-    private void AdvanceExpirationLocked(long timestamp, bool opportunistic = false)
+    private void AdvanceCapturedExpirationLocked(long sample)
+    {
+        // The fixed index already budgets for the captured prefixes. The
+        // wheel reuses a bounded list, so a large batch may need more slices.
+        if (!AdvanceExpirationLocked(sample, opportunistic: true) || _expirationWheel is null)
+            return;
+
+        int remaining = ExpirationBudgetForBatch() - ExpirationAdvanceBudget;
+        while (remaining > 0)
+        {
+            int slice = Math.Min(remaining, ExpirationAdvanceBudget);
+            if (!AdvanceExpirationLocked(sample, opportunistic: true, budget: slice))
+                break;
+            remaining -= slice;
+        }
+    }
+
+    // A true result allows the same owner to spend any remaining budget.
+    private bool AdvanceExpirationLocked(
+        long timestamp,
+        bool opportunistic = false,
+        int budget = ExpirationAdvanceBudget
+    )
     {
         _expirationTimestamp = timestamp;
         TimerWheel<VariableOrRefreshEntry>? wheel = _expirationWheel;
         if (wheel is null)
-        {
-            _fixedExpiration!.Advance(this, timestamp, opportunistic);
-            return;
-        }
+            return _fixedExpiration!.Advance(this, timestamp, opportunistic, budget);
 
         ulong now = GetWheelTimeLocked(timestamp);
         if (now < wheel.CurrentTime)
@@ -680,14 +725,15 @@ internal sealed partial class CacheEngine<TKey, TValue>
             now = wheel.CurrentTime;
         }
 
-        TimerAdvanceResult<VariableOrRefreshEntry> advanced = wheel.Advance(
-            now,
-            ExpirationAdvanceBudget
-        );
+        var advanced = wheel.Advance(now, budget);
         if (advanced.DueNodes.Count == 0)
-        {
-            return;
-        }
+            return advanced.HasPending;
+        // A nested eviction during the first visit can retire a later timer.
+        // Retain the whole detached batch while the gate excludes recycling,
+        // before a retired object can stand for a different key on this list.
+        if (_spareCapacity != 0)
+            for (int i = 0; i < advanced.DueNodes.Count; i++)
+                advanced.DueNodes[i].KeepIdentityLocked();
         for (int i = 0; i < advanced.DueNodes.Count; i++)
         {
             var entry = advanced.DueNodes[i];
@@ -697,25 +743,14 @@ internal sealed partial class CacheEngine<TKey, TValue>
                 continue;
             if (HasKeyStripes && TryRearmLiveVariableLocked(wheel, entry, now))
                 continue;
-            if (!_entries.IsCurrent(entry))
-            {
-                wheel.Retire(entry);
-                continue;
-            }
-
-            // Hold the key from the check to the removal. A refresh could
-            // otherwise publish a fresh value in between.
-            lock (KeyOwner(entry.Hash))
-            {
-                lock (entry.Sync)
-                {
-                    if (TryRetireVariableLocked(entry, _expirationTimestamp))
-                        continue;
-                }
-                ScheduleExpirationNodeLocked(entry, now);
-            }
+            // Advance detached this visit. If the key or entry is busy,
+            // requeue its already due visit at the current tick. Keep the
+            // original bound while an editor may be using it for coverage.
+            if (!TryExpireLocked(entry, _expirationTimestamp, opportunistic))
+                wheel.Schedule(entry, entry.TimerDeadline);
         }
         wheel.ReturnBatch(advanced);
+        return advanced.HasPending;
     }
 
     // Striped entries are strong. The gate excludes Clear and the entry
@@ -727,9 +762,9 @@ internal sealed partial class CacheEngine<TKey, TValue>
         ulong now
     )
     {
-        if (IsVariableDue(entry, _expirationTimestamp))
+        if (IsVariableDue(entry, _expirationTimestamp) || !Monitor.TryEnter(entry.Sync))
             return false;
-        lock (entry.Sync)
+        try
         {
             if (
                 !entry.IsReady
@@ -747,6 +782,10 @@ internal sealed partial class CacheEngine<TKey, TValue>
                 return false;
             ScheduleDeadlineLocked(wheel, entry, now, remaining);
             return true;
+        }
+        finally
+        {
+            Monitor.Exit(entry.Sync);
         }
     }
 
@@ -786,7 +825,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
             _fixedAlarm?.Observe((TimedEntry)entry, Volatile.Read(ref _durations));
             return;
         }
-        AdvanceExpirationLocked();
+        AdvanceExpirationLocked(_timeProvider.GetTimestamp());
         ScheduleExpirationNodeLocked(entry, _expirationNow);
     }
 
@@ -847,24 +886,39 @@ internal sealed partial class CacheEngine<TKey, TValue>
             {
                 // Publish the wheel position with the exact deadline we
                 // sampled. A concurrent edit can then rely on that visit.
-                var wheel = _expirationWheel!;
-                var remaining = GetRemainingDuration(
-                    entry,
-                    _expirationTimestamp,
-                    ExpirationKind.Variable
-                );
-                ScheduleDeadlineLocked(
-                    wheel,
-                    entry,
-                    Math.Max(normalizedNow, wheel.CurrentTime),
-                    remaining
-                );
+                ScheduleVariableVisitLocked(entry, normalizedNow);
                 return;
             }
         }
 
         RetireExpirationNodeLocked(entry);
         RemoveCurrentEntryLocked(entry, collected: true);
+    }
+
+    private void ScheduleVariableVisitLocked(
+        Entry entry,
+        ulong normalizedNow,
+        VariableOrRefreshEntry? previous = null
+    )
+    {
+        var wheel = _expirationWheel!;
+        var remaining = GetRemainingDuration(entry, _expirationTimestamp, ExpirationKind.Variable);
+        ulong now = Math.Max(normalizedNow, wheel.CurrentTime);
+        if (previous is not null)
+        {
+            if (
+                remaining > TimeSpan.Zero
+                && remaining != TimeSpan.MaxValue
+                && wheel.TrySubstitute(
+                    previous,
+                    (VariableOrRefreshEntry)entry,
+                    AddExpirationTicks(now, remaining)
+                )
+            )
+                return;
+            wheel.Retire(previous);
+        }
+        ScheduleDeadlineLocked(wheel, entry, now, remaining);
     }
 
     private void ScheduleDeadlineLocked(
@@ -902,9 +956,9 @@ internal sealed partial class CacheEngine<TKey, TValue>
         }
     }
 
-    // Renewals and TTI touches can advance without updating the index.
-    // Validate the identity and both live clocks before any retirement.
-    private bool TryExpireFixedLocked(TimedEntry entry, long now, bool opportunistic)
+    // Renewals and touches can advance without updating the index. Keep
+    // both owners from the deadline check through removal or rescheduling.
+    private bool TryExpireLocked(TimedEntry entry, long now, bool opportunistic)
     {
         // A writer can leave a busy candidate for a later pass. Explicit
         // cleanup and the scheduler still guarantee progress.
@@ -917,7 +971,14 @@ internal sealed partial class CacheEngine<TKey, TValue>
                 return false;
             try
             {
-                if (entry.Retired || entry.PolicyDetached || !_entries.IsCurrent(entry))
+                if (_expirationWheel is { } wheel)
+                {
+                    if (!_entries.IsCurrent(entry))
+                        wheel.Retire((VariableOrRefreshEntry)entry);
+                    else if (!TryRetireVariableLocked(entry, now))
+                        ScheduleExpirationNodeLocked(entry, wheel.CurrentTime);
+                }
+                else if (entry.Retired || entry.PolicyDetached || !_entries.IsCurrent(entry))
                     RetireExpirationNodeLocked(entry);
                 else if (
                     (_weakKeys && !entry.TryGetKey(out _))

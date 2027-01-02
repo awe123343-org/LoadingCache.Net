@@ -351,13 +351,23 @@ internal sealed partial class CacheEngine<TKey, TValue> : IDisposable
                 && options.RemovalListener is null
                 && ReferenceEquals(_timeProvider, TimeProvider.System)
             );
+        // Configuration permits the shortcut. The stripe still validates
+        // ownership independently before and after user code runs.
+        _directPublication =
+            independent
+            && _deferSyncFlight
+            && (_canReplaceUnderEntry || _expiry is not null)
+            && !_hasAutomaticRefresh
+            && options is { EnableExpirationScheduler: false, RemovalListener: null }
+            && ReferenceEquals(_timeProvider, TimeProvider.System);
         // Server GC can afford fresh entries under concurrent pressure.
         // Use a small pool only on stripes still applying writes inline
         // after a whole eviction interval without a window hit.
-        bool fixedExpiry = _useFixedResidentReads && !_hasAutomaticRefresh;
+        bool reusableExpiry =
+            !_hasAutomaticRefresh && (_useFixedResidentReads || _expiry is not null);
         if (
             independent
-            && (_useAtomicResidentReads || fixedExpiry)
+            && (_useAtomicResidentReads || reusableExpiry)
             && Entry.SupportsAtomicStrongValue
             && Atomic<TKey>.Supported
         )
@@ -430,6 +440,10 @@ internal sealed partial class CacheEngine<TKey, TValue> : IDisposable
                 _expirationTimer = CreateExpirationTimer();
             }
         }
+
+        // A fixed alarm or listener can require a handoff after
+        // publication. Diagnostics installs the listener below.
+        _publishUnderKey = independent && _fixedAlarm is null && options.EvictionListener is null;
 
         if (options.MemoryPressureSamplingInterval is { } samplingInterval)
         {
@@ -609,6 +623,25 @@ internal sealed partial class CacheEngine<TKey, TValue> : IDisposable
         using (EnterExclusive())
         {
             _policy.AssertInvariants();
+            if (_stripeCapacity >= FullJournalThreshold)
+            {
+                int slots = _unclaimedSlots;
+                foreach (var stripe in _stripes)
+                {
+                    int charged = stripe.Charged;
+                    if (
+                        stripe.Borrowed < 0
+                        || (!stripe.Buffered && stripe.Borrowed != 0)
+                        || charged < 0
+                        || charged > stripe.Changes.Length
+                        || charged > stripe.Dedicated + stripe.Borrowed
+                    )
+                        throw new InvalidOperationException("Invalid journal reservation.");
+                    slots += stripe.Borrowed;
+                }
+                if (_unclaimedSlots < 0 || slots != _stripes.Length * SharedSlotsPerStripe)
+                    throw new InvalidOperationException("Inconsistent shared journal budget.");
+            }
             WriteBufferStatistics writes = ChangesSnapshot();
             if (
                 writes.Queued > writes.Capacity

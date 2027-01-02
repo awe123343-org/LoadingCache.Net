@@ -57,9 +57,9 @@ retiring it.
 
 ## Physical cleanup
 
-The two clocks share one dense array of references. The timestamps
-stay on the entry. Each configured clock has a tree of lower bounds
-over groups of 16 slots. Out-of-order insertions and rollback lower
+The two clocks share one array of references. The timestamps stay
+on the entry. Each configured clock has a tree of lower bounds over
+groups of 16 slots. Out-of-order insertions and rollback lower
 the affected path as their journal records arrive. Renewal, read touches
 and removal can leave an earlier bound behind. That can wake maintenance
 early. It cannot postpone checking an older timestamp. Timestamp
@@ -68,20 +68,29 @@ comparisons use signed differences across clock wrap.
 The policy owner indexes a published entry directly from the journal.
 It can sample the two clocks independently because each tree tracks
 one lower bound. Only a check under the key owner can authorize expiry.
-Removal fills a hole from the last slot and changes at most one other
-entry's index. A striped eviction releases its slot on selection so a
-new admission can use that space before directory retirement completes.
+In 0.9.5 each group stays dense independently. Removal fills a hole
+from the same group's last occupied slot. Moving the global tail into
+each hole used to scatter newer entries through a cohort that was
+about to expire. A count and a link per group let the next insertion
+find free space in constant time. Empty groups clear both lower
+bounds. A striped eviction releases its slot on selection so a new
+admission can use that space before directory retirement completes.
 
-The policy owner tests the roots in constant time. A due bound triggers
-a descent. An expiration pass budgets 128 candidates, including work spent
-repairing stale bounds. The owner verifies the mapping and current
-deadlines under the key and entry before removal. A writer doing
-opportunistic maintenance leaves a busy key for a later pass.
+The policy owner tests the roots in constant time. A due root starts
+a depth-first walk, older child first. When a whole group is busy,
+the walk can still reach other due subtrees. Each removal attempt or
+repair of a stale group costs one unit of the pass budget. The owner
+checks the mapping and both deadlines under the key and entry before
+removal. A writer skips a busy candidate while preserving its bound.
 Explicit cleanup and the optional scheduler can wait for that key.
-Reclaiming thousands of expired entries still takes multiple passes.
 
-[ADR 0024](0024-weighted-admission-and-renewal.md) adjusts the budget
-for opportunistic expiry while replaying captured journal batches.
+An inline publication starts with eight units. If more work may
+remain and the publication would exceed either capacity limit,
+it can use the balance of 128 units at the same clock sample.
+[ADR 0024](0024-weighted-admission-and-renewal.md) describes the
+larger budget for captured batches. Standalone cleanup and scheduled
+passes keep 128 units. Reclaiming thousands of expired entries can
+still take multiple passes.
 
 Renewing most keys can leave a single cold key behind many stale bounds.
 When the owner drains reads without replaying journal writes, it checks
@@ -133,6 +142,15 @@ fails. Repeating the submission for every equivalent request could
 keep the timer owner busy indefinitely. Only a successful submission
 can publish a confirmation. An overdue batch gets a separate timer
 tick to avoid synchronous cleanup in the setter on a custom clock.
+
+Starting with 0.9.5 the first scheduled cleanup of an overdue fixed
+cohort can continue for up to 16 extra slices of 128 units each.
+It releases the policy gate between slices, checks for capacity waiters
+and tries each lock without waiting. It checks a 250 μs time budget
+after each slice. A slow slice or a descheduled worker can exceed it.
+Listeners and value retirement callbacks exclude the extra work.
+Every slice samples the clock and current limits again. Explicit
+cleanup retains its own budget.
 
 An uncontended synchronous load can keep the result on its stack.
 After journaling the publication and lowering any earlier alarm bounds,

@@ -23,12 +23,25 @@ string expiry = Read("--expiry", "ttl");
 bool statistics = args.Contains("--statistics", StringComparer.Ordinal);
 bool mixed = args.Contains("--mixed", StringComparer.Ordinal);
 bool paced = args.Contains("--paced", StringComparer.Ordinal);
-bool recordDispatch = mixed || paced || args.Contains("--record-dispatch", StringComparer.Ordinal);
+int pairs = ReadInt("--block-pairs", 0, 0, 64);
+bool recordDispatch =
+    mixed || paced || pairs != 0 || args.Contains("--record-dispatch", StringComparer.Ordinal);
 int rate = ReadInt("--rate", 2000, 1, 100000);
 int seconds = ReadInt("--seconds", 30, 1, 300);
 int warmupSeconds = ReadInt("--warmup-seconds", 10, 1, 60);
 int maxPending = ReadInt("--max-pending", 256, 1, 4096);
 int timeoutMilliseconds = ReadInt("--timeout-ms", 5000, 1, 60000);
+if (
+    pairs > 0
+    && (
+        mixed
+        || rate != 2000
+        || maxPending != 256
+        || timeoutMilliseconds != 5000
+        || (mode == "client" && !paced)
+    )
+)
+    throw new ArgumentException("The resident crossover requires its fixed paced profile.");
 string output = Read("--output", "service-result.json");
 if (mixed && mode == "server")
 {
@@ -98,6 +111,27 @@ builder.Logging.ClearProviders();
 builder.WebHost.UseUrls("http://127.0.0.1:0");
 await using WebApplication app = builder.Build();
 using ProcessCpuClock cpuClock = new();
+if (pairs > 0)
+{
+    ResidentBlocks.Map(
+        app,
+        values,
+        cache,
+        cpuClock,
+        DrainCache,
+        () => Interlocked.Read(ref loads),
+        backend,
+        expiry,
+        statistics,
+        pairs,
+        args.Contains("--paired-requests", StringComparer.Ordinal),
+        Hash(typeof(CacheBuilder).Assembly.Location),
+        Hash(typeof(TenantConfig).Assembly.Location)
+    );
+    await ServeAsync().ConfigureAwait(false);
+    return;
+}
+
 Func<TimeSpan> readCpuTime = cpuClock.Read;
 TimeSpan cpuStart = TimeSpan.Zero;
 long wallStart = 0;
@@ -169,34 +203,54 @@ app.MapPost("/end", async () =>
         }
     );
 });
-await app.StartAsync().ConfigureAwait(false);
-try
-{
-    string address = app
-        .Services.GetRequiredService<IServer>()
-        .Features.Get<IServerAddressesFeature>()!
-        .Addresses.Single();
-    await File.WriteAllTextAsync(Read("--ready-file", "service-ready.txt"), address)
-        .ConfigureAwait(false);
-    await app.WaitForShutdownAsync().ConfigureAwait(false);
-}
-finally
-{
-    if (cache is not null)
-        await cache.DisposeAsync().ConfigureAwait(false);
-}
-
+await ServeAsync().ConfigureAwait(false);
 return;
+
+async Task ServeAsync()
+{
+    await app.StartAsync().ConfigureAwait(false);
+    try
+    {
+        string address = app
+            .Services.GetRequiredService<IServer>()
+            .Features.Get<IServerAddressesFeature>()!
+            .Addresses.Single();
+        await File.WriteAllTextAsync(Read("--ready-file", "service-ready.txt"), address)
+            .ConfigureAwait(false);
+        await app.WaitForShutdownAsync().ConfigureAwait(false);
+    }
+    finally
+    {
+        if (cache is not null)
+            await cache.DisposeAsync().ConfigureAwait(false);
+    }
+}
 
 async Task RunClient()
 {
     using var handler = new SocketsHttpHandler();
-    if (mixed)
+    if (mixed || pairs > 0)
         handler.UseProxy = false;
     handler.MaxConnectionsPerServer = maxPending;
     using var client = new HttpClient(handler);
     client.BaseAddress = new Uri(Read("--url", "http://127.0.0.1:5000"), UriKind.Absolute);
     client.Timeout = Timeout.InfiniteTimeSpan;
+    if (pairs > 0)
+    {
+        await ResidentBlocks
+            .RunAsync(
+                client,
+                RunPhase,
+                output,
+                rate,
+                warmupSeconds,
+                pairs,
+                paced,
+                ReadInt("--reverse", 0, 0, 1) != 0
+            )
+            .ConfigureAwait(false);
+        return;
+    }
     // A bound port does not establish that the first complete HTTP/JSON
     // exchange can finish before a full arrival window. Validate one request
     // on this connection pool, then start the entire fixed warmup schedule.
@@ -238,6 +292,7 @@ async Task<Phase> RunPhase(HttpClient client, int offered)
 {
     long[] elapsedTicks = new long[offered];
     long[]? dispatch = recordDispatch ? new long[offered] : null;
+    int[]? pending = recordDispatch ? new int[offered] : null;
     string[] outcomes = new string[offered];
     Task[] requests = new Task[offered];
     PhaseConcurrency concurrency = new();
@@ -259,7 +314,10 @@ async Task<Phase> RunPhase(HttpClient client, int offered)
         }
         if (dispatch is not null)
             dispatch[index] = Stopwatch.GetTimestamp() - scheduled;
-        if (Volatile.Read(ref concurrency.Pending) >= maxPending)
+        int active = Volatile.Read(ref concurrency.Pending);
+        if (pending is not null)
+            pending[index] = active;
+        if (active >= maxPending)
         {
             outcomes[index] = "rejected";
             elapsedTicks[index] = Stopwatch.GetTimestamp() - scheduled;
@@ -285,7 +343,8 @@ async Task<Phase> RunPhase(HttpClient client, int offered)
         Stopwatch.GetElapsedTime(origin).TotalSeconds,
         elapsedTicks,
         outcomes,
-        dispatch
+        dispatch,
+        pending
     );
 
     async Task Send(int index, long scheduled)
@@ -306,8 +365,8 @@ async Task<Phase> RunPhase(HttpClient client, int offered)
             using HttpResponseMessage response = await client
                 .GetAsync(
                     new Uri(
-                        mixed
-                            ? FormattableString.Invariant($"/config/{key}/{index}")
+                        mixed ? FormattableString.Invariant($"/config/{key}/{index}")
+                            : pairs > 0 ? FormattableString.Invariant($"/sample/{key}/{index}")
                             : $"/config/{key.ToString(CultureInfo.InvariantCulture)}",
                         UriKind.Relative
                     ),
@@ -432,7 +491,9 @@ internal sealed record Phase(
     [property: JsonInclude] long[] LatencyTicks,
     [property: JsonInclude] string[] Outcomes,
     [property: JsonInclude, JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
-        long[]? DispatchTicks
+        long[]? DispatchTicks,
+    [property: JsonInclude, JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        int[]? PendingAtDispatch
 );
 
 internal sealed class ProcessCpuClock : IDisposable

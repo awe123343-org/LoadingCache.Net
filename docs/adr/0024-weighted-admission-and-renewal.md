@@ -1,6 +1,8 @@
 # ADR 0024 — Weighted admission, hot reads and variable renewal
 
 Implemented in 0.9.0 and refined in 0.9.1 and 0.9.2.
+The local 0.9.5 candidate adds bounded renewal feedback and accounts
+for failed frequency comparisons under size or weight pressure.
 [Measurements](../benchmarks/weighted-0.9/README.md) ·
 [Admission](0002-adaptive-policy.md) ·
 [Policy ownership](0020-latest-state-policy.md) ·
@@ -113,6 +115,45 @@ The interval can outlive a short burst. The
 [policy replays](../benchmarks/weighted-0.9/shifts.csv) include this
 cost alongside the gains on sustained changes of demand.
 
+## Count repeated challenges in the 0.9.5 candidate
+
+In a full cache, a new working set can lose comparisons to
+the old one for several intervals before it earns any probation
+promotions. Keep a saturating count of losses or ties by candidates
+with frequency above one. A protected hit pays down four losses,
+a window hit one. A repeated scan can also lose many comparisons.
+Keep the population and current window reuse requirements above.
+A net count of at least N can substitute for the promotion balance.
+Clear the count when the population test fails, replacement begins or
+pressure resets. In a weighted cache count a challenge only when
+resident weight exceeds the maximum and both entries have positive
+weight. A count-only limit or a zero-weight mapping supplies no such
+evidence. Each qualifying comparison contributes one, independent of
+the size of either entry. Keep the existing frequency increment for a
+combined renewal. The [partial return tests](../benchmarks/runtime-0.9.5/admission-signals.md)
+show how much demand can be lost by discounting that increment.
+
+The same experiments tested returning to an old hot set after training
+a new one. Relaxing the window requirement evicted too many useful
+residents. The [measurements](../benchmarks/runtime-0.9.5/renewal-quality.md)
+include the short returns and longer transitions.
+
+## Keep learning after a cohort expires
+
+Recheck headroom after cleanup on timed caches even when there are
+no writes. A reader with two full stripes can replay first
+hits and selected samples using the same nonblocking path as a renewal.
+The gate protects policy state. A mapping awaiting admission still
+needs a buffered observation. A new reader or writer can revoke the
+preference without moving any entries.
+
+Both the consumer and a local reader age the locality hints used to
+identify a returning key. Keep the preceding window as a grace period.
+Aging on the direct path alone loses the return signal after a burst
+of concurrent readers. [Same-cache tests](../benchmarks/runtime-0.9.5/read-learning.md)
+cover the gain on shrink, the cost of protecting a working set that
+never returns and the latency of the first visits after handover.
+
 ## Reserve feedback for new demand in 0.9.1
 
 With a weighted limit, a burst of reads of the same resident can fill
@@ -174,17 +215,28 @@ or join a flight. None requires a journal slot. Reserve space at
 publication. Execution limits, shutdown, shared completion and recursion
 detection across logical contexts still apply. A lookup capable of
 retiring an expired or collected entry reserves space before the lookup.
+A fresh synchronous install can use the same split on an eligible timed
+cache once the stripe proves the hash absent. A private load reserves
+both publication and possible rollback at completion. The configured
+timer and delivery obligations select the route once at construction.
+Contention affects journal and inline admission at each commit.
 
-One captured batch can admit 2,048 changes in 0.9.2. A fixed 128-candidate sweep
-could let expired mappings compete with live admissions for many passes
-on a busy cache. For fixed expiry, once a root is due, allow the larger
-of half the ring and the captured prefix for each contributing stripe,
-bounded to 128–2,048 candidates in total. This covers the current batch and allows a partial
-batch to catch up. Only the policy owner reads the captured cursors.
-Independent writers do no extra accounting. A busy key can still stop
-opportunistic work. A single cleanup can leave expired entries behind.
-Inline sweeps, standalone cleanup passes and the wheel retain the
-128-candidate budget.
+One captured batch can admit 2,048 changes. Sweeping only 128 candidates
+can leave expired mappings competing with live admissions. For each
+contributing stripe, take the larger of half its nominal share and its
+captured prefix. Clamp the sum to 128–2,048. Only the policy owner reads
+the captured cursors. The fixed index calculates this budget only when
+a root is due. In 0.9.5 the variable wheel starts with 128 visits. If
+work remains it uses the same budget in slices of at most 128, reusing
+the due list and the original clock sample. A stale minimum, cascade or
+busy candidate may consume work without freeing a slot. A single pass
+can leave expired entries behind.
+
+An [inline publication](0023-fixed-expiration.md#physical-cleanup)
+starts with eight visits on either index. The policy tests room for
+the whole incoming weight and one entry before stopping early. A heavy
+write may need many retirements even if several entries just expired.
+The final admission still enforces both limits.
 
 For striped variable expiry, a scheduled visit can occur earlier than
 the live deadline. Publish the wheel position under the entry monitor

@@ -64,6 +64,23 @@ internal sealed partial class CacheEngine<TKey, TValue>
             }
         }
 
+        // A collision can exhaust a stripe's allowance long before the
+        // directory needs to grow. Its owner can renew that hint locally.
+        // The table is stable under this stripe. Other counts can move,
+        // so only a later exclusive recount can authorize a resize.
+        internal bool NeedsGrowth(KeyStripe owner)
+        {
+            if (owner.Count <= owner.Budget)
+                return false;
+            int free = _buckets.Length - (_buckets.Length >> 2);
+            foreach (var stripe in _writers)
+                free -= Volatile.Read(ref stripe.Count);
+            if (free < 0)
+                return true;
+            owner.Budget = owner.Count + Math.Max(1, free / _writers.Length);
+            return false;
+        }
+
         internal void CheckCapacity(Action? beforeSwap = null, int expectedCount = 0)
         {
             int count = Count;
@@ -355,6 +372,21 @@ internal sealed partial class CacheEngine<TKey, TValue>
             }
             generation = 0;
             return null;
+        }
+
+        // Under the stripe, prove absence without calling a comparer. An
+        // equal hash, including a collision, needs the full key lookup.
+        internal bool HasHashLocked(uint hash)
+        {
+            var table = _buckets;
+            for (
+                var item = table[Index(hash, table.Length)];
+                item is not null;
+                item = item.HashNext
+            )
+                if (item.Hash == hash)
+                    return true;
+            return false;
         }
 
         // The caller has excluded any earlier mapping for this key.

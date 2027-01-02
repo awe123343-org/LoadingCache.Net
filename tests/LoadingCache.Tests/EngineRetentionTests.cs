@@ -504,8 +504,7 @@ public sealed class EngineRetentionTests
         try
         {
             await held.Entered.WaitAsync(watchdog);
-            for (int key = 0; key < 16; key++)
-                cache.Put(key, new Payload());
+            FillRange(cache, 0, 16);
         }
         finally
         {
@@ -521,11 +520,19 @@ public sealed class EngineRetentionTests
         GC.KeepAlive(cache);
     }
 
+    // If maintenance has already completed, the await above can continue on
+    // the same stack. Keep the last payload out of that frame during collection.
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void FillRange(CacheEngine<int, Payload> cache, int start, int end)
+    {
+        for (int key = start; key < end; key++)
+            cache.Put(key, new Payload());
+    }
+
     [MethodImpl(MethodImplOptions.NoInlining)]
     private static void FillAndShrink(CacheEngine<int, Payload> cache, int capacity)
     {
-        for (int key = 16; key < capacity; key++)
-            cache.Put(key, new Payload());
+        FillRange(cache, 16, capacity);
         cache.CleanUp();
         cache.Policy.Eviction!.SetMaximum(1);
     }

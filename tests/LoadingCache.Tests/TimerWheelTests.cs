@@ -18,6 +18,53 @@ public sealed class TimerWheelTests
     }
 
     [Test]
+    public void AReplacementTakesOnlyItsOwnFutureBucketAndDeadline()
+    {
+        var wheel = new TimerWheel<TestTimer<int>>();
+        var previous = new TestTimer<int>(1);
+        var incoming = new TestTimer<int>(2);
+        var other = new TestTimer<int>(3);
+        wheel.Schedule(previous, 70);
+        wheel.Schedule(other, 140);
+        wheel.TrySubstitute(previous, other, 80).Should().BeFalse();
+        wheel.TrySubstitute(previous, incoming, 0).Should().BeFalse();
+        wheel.TrySubstitute(previous, incoming, 140).Should().BeFalse();
+        wheel.TrySubstitute(previous, incoming, 80).Should().BeTrue();
+        previous.IsRetired.Should().BeTrue();
+        wheel.Count.Should().Be(2);
+        wheel.Retire(previous).Should().BeFalse();
+        wheel.AssertInvariants();
+
+        wheel.Advance(70, 8).DueNodes.Should().BeEmpty();
+        wheel.Advance(80, 8).DueNodes.Should().Equal(incoming);
+        wheel.Advance(140, 8).DueNodes.Should().Equal(other);
+        wheel.AssertInvariants();
+    }
+
+    [Test]
+    public void AQueuedOrResumingBucketKeepsItsOriginalFrontier()
+    {
+        const ulong span = 524_288;
+        var wheel = new TimerWheel<TestTimer<int>>();
+        var first = new TestTimer<int>(1);
+        var last = new TestTimer<int>(2);
+        var incoming = new TestTimer<int>(3);
+        wheel.Schedule(first, span);
+        wheel.Schedule(last, span);
+        wheel.Advance(span, 0).HasPending.Should().BeTrue();
+        wheel.TrySubstitute(last, incoming, 2 * span).Should().BeFalse();
+        wheel.Advance(span, 1).DueNodes.Should().Equal(first);
+        wheel.TrySubstitute(last, incoming, 2 * span).Should().BeFalse();
+        wheel.AssertInvariants();
+
+        wheel.Retire(last).Should().BeTrue();
+        wheel.Schedule(incoming, 2 * span);
+        wheel.Advance(span, 1).DueNodes.Should().BeEmpty();
+        wheel.Advance(2 * span, 8).DueNodes.Should().Equal(incoming);
+        wheel.AssertInvariants();
+    }
+
+    [Test]
     public void RemovingAMovedFrontierLeavesTheRestOfThePassFrozen()
     {
         var wheel = new TimerWheel<TestTimer<int>>();

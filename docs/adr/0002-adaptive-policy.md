@@ -117,6 +117,12 @@ continues to age normally throughout.
 
 Hash arithmetic explicitly wraps with `unchecked`. Age every nibble by halving, correct observation count for odd counters and clamp it non-negative. When shrinking the sample, set count to `min(count,S-1)` to retain ageing progress and avoid premature or unreachable reset under repeated weighted estimates.
 
+On severe shrink, keep the index mask until the next growth would
+normally replace it. Aging can [compact surviving blocks](../resource-model.md)
+without changing their indices, the hash seed, the sample count or
+the admission rule. Dense vector and scalar aging must produce the
+same odd counter correction as the unpacked model.
+
 ## Ownership, evidence and attribution
 
 One maintenance owner mutates identity/epoch-bearing nodes, deques, sketch and bounded snapshots. Policy never owns the authoritative map, removes by key or calls loaders, listeners, weighers, expiry callbacks or user comparers. Read observations may be lost; lifecycle/weight writes may not. Ordinary hits do not acquire the global eviction lock.

@@ -15,7 +15,7 @@ internal class LoadCompletion<TValue>
     private Exception? _error;
     private bool _canceled;
     private bool _hasWaiters;
-    private bool _committed;
+    private volatile bool _committed;
 
     private bool _manyTokens;
 
@@ -24,6 +24,11 @@ internal class LoadCompletion<TValue>
     // A registered callback always keeps its original list and monitor.
     private const int GroupCount = 16;
     private Group?[]? _groups;
+
+    // Keep no flight or caller alive on a worker. A collision can only
+    // serialize a registration that would otherwise run independently.
+    [ThreadStatic]
+    private static int _recentJoin;
 
     private sealed class Group(LoadCompletion<TValue> owner)
     {
@@ -34,8 +39,7 @@ internal class LoadCompletion<TValue>
 
     // A timer may release a reservation on this observation. The
     // selected result alone does not imply that the shared task is terminal.
-    internal bool IsCompleted =>
-        Volatile.Read(ref _committed) && ExistingTask is not { IsCompleted: false };
+    internal bool IsCompleted => _committed && ExistingTask is not { IsCompleted: false };
 
     internal Task<TValue>? ExistingTask => Volatile.Read(ref _mirror)?.Task;
 
@@ -78,7 +82,7 @@ internal class LoadCompletion<TValue>
             {
                 var group = gate as Group;
                 var flight = group?.Owner ?? (LoadCompletion<TValue>)gate;
-                if (Volatile.Read(ref flight._committed))
+                if (flight._committed)
                     return;
                 if (Previous is null)
                     flight.Head(group) = Next;
@@ -111,21 +115,49 @@ internal class LoadCompletion<TValue>
     {
         int index = Environment.CurrentManagedThreadId & (GroupCount - 1);
         var groups = Volatile.Read(ref _groups);
-        var group = groups is null ? null : Volatile.Read(ref groups[index]);
-        group ??= GetOrCreateGroup(index);
+        if (groups is null)
+        {
+            if (_committed)
+                return SharedTask;
+            var table = new Group?[GroupCount];
+            groups = Interlocked.CompareExchange(ref _groups, table, null) ?? table;
+        }
+        // The first waiter can still be registering with its token source
+        // under the flight monitor. Publish each group independently.
+        var group = Volatile.Read(ref groups[index]);
         if (group is null)
-            return SharedTask;
+        {
+            var created = new Group(this);
+            group = Interlocked.CompareExchange(ref groups[index], created, null) ?? created;
+        }
+        // Many producers can repeatedly join one flight with one token.
+        // Keep distinct waiter lists for delivery, but avoid making all
+        // of them spin on the same cancellation source. Hash only our
+        // table, since a caller can override the source's GetHashCode.
+        object? registrationGate = null;
+        if (Volatile.Read(ref _first) is { } first && first.Token == token)
+        {
+            int id = System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(groups);
+            if (_recentJoin == id)
+                registrationGate = groups;
+            _recentJoin = id;
+        }
         Monitor.Enter(group);
-        return RegisterAndExit(group, token);
+        return RegisterAndExit(group, token, registrationGate);
     }
 
-    private Task<TValue> RegisterAndExit(Group? group, CancellationToken token)
+    private Task<TValue> RegisterAndExit(
+        Group? group,
+        CancellationToken token,
+        object? registrationGate = null
+    )
     {
         object gate = (object?)group ?? this;
         Waiter waiter;
+        bool serial = false;
         try
         {
-            if (Volatile.Read(ref _committed))
+            if (_committed)
                 return SharedTask;
             ref var head = ref Head(group);
             var candidate = head;
@@ -135,6 +167,10 @@ internal class LoadCompletion<TValue>
                 candidate = many ? null : FindOther(candidate.Next, ref many, token);
             }
 
+            // Take the extra gate only on a repeat within this group.
+            // Cancellation and completion need only the group's monitor.
+            if (registrationGate is not null && candidate is not null)
+                Monitor.Enter(registrationGate, ref serial);
             // A reset can leave the same token with a new lifetime.
             if (candidate is not null && candidate.Registration.Unregister())
                 waiter = candidate;
@@ -158,27 +194,12 @@ internal class LoadCompletion<TValue>
         }
         finally
         {
+            if (serial)
+                Monitor.Exit(registrationGate!);
             Monitor.Exit(gate);
         }
         waiter.SetCanceled(token);
         return waiter.Task;
-    }
-
-    private Group? GetOrCreateGroup(int index)
-    {
-        // Only install groups before commit. All previously attached
-        // callbacks keep their original monitor, even across expansion.
-        lock (this)
-        {
-            if (_committed)
-                return null;
-            if (_groups is null)
-                Volatile.Write(ref _groups, new Group?[GroupCount]);
-            var current = _groups[index];
-            if (current is null)
-                Volatile.Write(ref _groups[index], current = new Group(this));
-            return current;
-        }
     }
 
     // A reset or an unrelated join can leave a matching token deeper
@@ -255,7 +276,11 @@ internal class LoadCompletion<TValue>
             _value = error is null ? value : default!;
             _error = error;
             _canceled = canceled;
-            Volatile.Write(ref _committed, true);
+            _committed = true;
+            // Order commit before delivery scans the groups. The group CAS
+            // orders installation before the join checks _committed. At
+            // least one side must see the other even on a weakly ordered CPU.
+            Interlocked.MemoryBarrier();
             if (_hasWaiters)
                 Monitor.PulseAll(this);
         }
@@ -272,8 +297,9 @@ internal class LoadCompletion<TValue>
         DeliverWaiters(Volatile.Read(ref _first), ref _first);
         if (Volatile.Read(ref _groups) is not { } groups)
             return;
-        foreach (var group in groups)
+        for (int i = 0; i < groups.Length; i++)
         {
+            var group = Volatile.Read(ref groups[i]);
             if (group is null)
                 continue;
             // Commit prevents new registrations. Synchronise with one

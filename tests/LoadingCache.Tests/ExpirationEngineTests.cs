@@ -8,6 +8,345 @@ public sealed class ExpirationEngineTests
     private static readonly TimeSpan Watchdog = TimeSpan.FromSeconds(5);
 
     [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public void InterveningDeadlineEditsCannotHideAllRenewalsOfOneKey(bool headroom)
+    {
+        const int count = 1024;
+        var expiry = new TestExpiry();
+        using var engine = new CacheEngine<int, string>(
+            new CacheEngineOptions<int, string>
+            {
+                MaximumSize = headroom ? 2 * count : count,
+                TimeProvider = new FakeTimeProvider(),
+                Expiry = expiry,
+                MaintenanceReadStripeCount = 1,
+                MaintenanceReadStripeCapacity = 4,
+            }
+        );
+        for (int key = 0; key < count; key++)
+            engine.Put(key, "live");
+        engine.CleanUp();
+        for (int batch = 0; batch < 2; batch++)
+        {
+            for (int i = 0; i < 5; i++)
+                engine.TryGet(5 * batch + i, out _).Should().BeTrue();
+            engine.CleanUp();
+        }
+
+        var eviction = engine.Policy.Eviction!;
+        var deadlines = engine.Policy.VariableExpiration!;
+        eviction.Hottest(1).Single().Key.Should().NotBe(0);
+        // A four-revision cycle must not exclude this key from every sample.
+        for (int i = 0; i < 128; i++)
+        {
+            for (int j = 1; j <= 3; j++)
+                deadlines.SetExpiresAfter(0, TimeSpan.FromMinutes(1 + j)).Should().BeTrue();
+            engine.TryGet(0, out _).Should().BeTrue();
+        }
+        engine.CleanUp();
+        eviction.Hottest(1).Single().Key.Should().Be(0);
+        expiry.ReadCalls.Should().Be(138);
+        deadlines.GetExpiresAfter(0).Should().Be(expiry.ReadDuration);
+        engine.AssertInvariants();
+    }
+
+    [Test]
+    public void ExpiringABatchProtectsItsLaterTimersDuringNestedEviction()
+    {
+        const int count = 32;
+        var lifetime = TimeSpan.FromSeconds(10);
+        var clock = new FakeTimeProvider();
+        var timers = new List<PolicyEntry>();
+        Action? onFirstVisit = null;
+        using var engine = new CacheEngine<int, string>(
+            new CacheEngineOptions<int, string>
+            {
+                MaximumSize = count,
+                TimeProvider = clock,
+                Expiry = new TestExpiry { CreateDuration = lifetime },
+                TestHooks = new()
+                {
+                    SpareCapacity = 2,
+                    BeforeEntryPublicationCommit = entry => timers.Add((PolicyEntry)entry),
+                    BeforeEntryMutationCommit = _ =>
+                        Interlocked.Exchange(ref onFirstVisit, null)?.Invoke(),
+                },
+            }
+        );
+        for (int key = 0; key < count; key++)
+            engine.Put(key, "old");
+        engine.CleanUp();
+        var original = timers.ToArray();
+        original.Should().HaveCount(count).And.OnlyContain(entry => entry.Generation == 1);
+        timers.Clear();
+        clock.Advance(lifetime);
+        onFirstVisit = () =>
+        {
+            // Every entry is on the wheel's detached list. Shrink inside the
+            // first removal, then repopulate the same stripes before it returns.
+            engine.Policy.Eviction!.SetMaximum(1);
+            engine.Policy.Eviction.SetMaximum(count + 1);
+            for (int key = count; key < count * 2; key++)
+                engine.Put(key, "new");
+        };
+        engine.CleanUp();
+        timers.Should().HaveCount(count);
+        timers.Should().NotIntersectWith(original);
+        original.Should().OnlyContain(entry => entry.Generation == 0);
+        engine.EstimatedCount.Should().Be(count);
+        engine.AssertInvariants();
+        clock.Advance(lifetime);
+        engine.CleanUp();
+        engine.EstimatedCount.Should().Be(0);
+        engine.AssertInvariants();
+    }
+
+    [Test]
+    [Arguments("write")]
+    [Arguments("access")]
+    [Arguments("variable")]
+    public async Task CapturedWritesCanExpireOtherKeysPastABusyGroup(string kind)
+    {
+        const int cohort = 1024;
+        const int writes = 256;
+        var lifetime = TimeSpan.FromSeconds(10);
+        var clock = new FakeTimeProvider();
+        await using var maintenance = new BlockingTestHook(Watchdog);
+        await using var keyHeld = new BlockingTestHook(Watchdog);
+        Action? holdPass = null;
+        Action? holdKey = null;
+        using var engine = new CacheEngine<int, string>(
+            new CacheEngineOptions<int, string>
+            {
+                MaximumSize = 65_536,
+                SupportsBulkLoading = false,
+                TimeProvider = clock,
+                ExpireAfterWrite = kind == "write" ? lifetime : null,
+                ExpireAfterAccess = kind == "access" ? lifetime : null,
+                Expiry = kind == "variable" ? new TestExpiry { CreateDuration = lifetime } : null,
+                TestHooks = new()
+                {
+                    WritePacingClock = new FakeTimeProvider(),
+                    BeforePolicyMaintenance = () =>
+                        Interlocked.Exchange(ref holdPass, null)?.Invoke(),
+                    BeforeEntryMutationCommit = _ =>
+                        Interlocked.Exchange(ref holdKey, null)?.Invoke(),
+                },
+            }
+        );
+
+        // Each group of 16 starts on one stripe. The first group stays
+        // busy throughout replay. Grow the directory before holding policy.
+        for (int offset = 0; offset < 64; offset++)
+        for (int i = 0; i < 16; i++)
+            engine.Put(i * 64 + offset, "old");
+        for (int key = cohort; key < cohort + writes; key++)
+            engine.Put(key, "preallocate");
+        for (int key = cohort; key < cohort + writes; key++)
+            engine.Invalidate(key).Should().BeTrue();
+
+        holdPass = maintenance.Invoke;
+        Task cleanup = Task.Run(engine.CleanUp);
+        try
+        {
+            await maintenance.Entered.WaitAsync(Watchdog);
+            clock.Advance(lifetime);
+            await Task.Run(() =>
+                {
+                    for (int key = cohort; key < cohort + writes; key++)
+                        engine.Put(key, "live");
+                })
+                .WaitAsync(Watchdog);
+        }
+        finally
+        {
+            maintenance.Release();
+            await cleanup.WaitAsync(Watchdog);
+        }
+        maintenance.TimedOut.Should().BeFalse();
+        engine.GetStatistics().WriteBufferBacklog.Should().Be(writes);
+
+        holdKey = keyHeld.Invoke;
+        var remove = Task.Run(() => engine.Invalidate(0));
+        try
+        {
+            await keyHeld.Entered.WaitAsync(Watchdog);
+            // Reading the weight replays just this batch. The busy stripe
+            // holds 16 to 64 keys, depending on the processor count.
+            long remaining = await Task.Run(() => engine.Policy.Eviction!.WeightedSize)
+                .WaitAsync(Watchdog);
+            remaining.Should().BeInRange(writes + 16, writes + 64);
+            remove.IsCompleted.Should().BeFalse();
+        }
+        finally
+        {
+            keyHeld.Release();
+            await remove.WaitAsync(Watchdog);
+        }
+        keyHeld.TimedOut.Should().BeFalse();
+        engine.CleanUp();
+        engine.EstimatedCount.Should().Be(writes);
+        for (int key = cohort; key < cohort + writes; key++)
+            engine.Policy.TryGetQuietly(key, out _).Should().BeTrue();
+        engine.AssertInvariants();
+    }
+
+    [Test]
+    [MatrixDataSource]
+    public void InlineExpirationSpreadsWorkButMakesRoomForAHeavyWrite(
+        [Matrix(false, true)] bool variable,
+        [Matrix(1, 96)] int weight
+    )
+    {
+        var clock = new FakeTimeProvider(DateTimeOffset.UnixEpoch);
+        var lifetime = TimeSpan.FromSeconds(10);
+        using var engine = new CacheEngine<int, string>(
+            new CacheEngineOptions<int, string>
+            {
+                MaximumWeight = 512,
+                MaximumResidentCount = 512,
+                Weigher = (key, _) => key == -1 ? weight : 1,
+                SupportsBulkLoading = false,
+                TimeProvider = clock,
+                ExpireAfterWrite = variable ? null : lifetime,
+                Expiry = variable ? new TestExpiry { CreateDuration = lifetime } : null,
+                RecordStatistics = true,
+            }
+        );
+        for (int key = 0; key < 256; key++)
+            engine.Put(key, "due");
+        clock.Advance(TimeSpan.FromSeconds(1));
+        for (int key = 256; key < 512; key++)
+            engine.Put(key, "live");
+        engine.CleanUp();
+
+        clock.Advance(TimeSpan.FromSeconds(9));
+        engine.Put(-1, "new");
+        var stats = engine.GetStatistics();
+        stats.Evictions.Should().Be(0);
+        stats.ExpiredRemovals.Should().BeInRange(weight, 128);
+        if (weight == 1)
+            stats.ExpiredRemovals.Should().BeLessThan(128);
+        engine.EstimatedCount.Should().Be(513 - stats.ExpiredRemovals);
+        for (int key = 0; key < 512; key++)
+            engine.Policy.TryGetQuietly(key, out _).Should().Be(key >= 256);
+        engine.Policy.TryGetQuietly(-1, out _).Should().BeTrue();
+        engine.CleanUp();
+        engine.CleanUp();
+        engine.EstimatedCount.Should().Be(257);
+        engine.GetStatistics().ExpiredRemovals.Should().Be(256);
+        engine.AssertInvariants();
+    }
+
+    [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task AnInlineWheelVisitCanLeaveABusyKeyForCleanup(bool renewal)
+    {
+        var clock = new FakeTimeProvider(DateTimeOffset.UnixEpoch);
+        await using var held = new BlockingTestHook(Watchdog);
+        Action? pause = null;
+        using var engine = new CacheEngine<int, string>(
+            new CacheEngineOptions<int, string>
+            {
+                MaximumSize = 256,
+                SupportsBulkLoading = false,
+                Comparer = EqualityComparer<int>.Create(static (x, y) => x == y, static k => k & 1),
+                TimeProvider = clock,
+                Expiry = new TestExpiry(),
+                TestHooks = new LoadingCacheTestHooks
+                {
+                    BeforeEntryMutationCommit = _ =>
+                        Interlocked.Exchange(ref pause, null)?.Invoke(),
+                },
+            }
+        );
+        engine.Put(1, "first", TimeSpan.FromSeconds(2));
+        engine.Put(3, "same stripe", TimeSpan.FromMinutes(1));
+        engine.CleanUp();
+        // Keep the early visit at t=2 even when a renewal holds just the
+        // entry lock. The other case holds the stripe needed for removal.
+        var policy = engine.Policy.VariableExpiration!;
+        if (renewal)
+            policy.SetExpiresAfter(1, TimeSpan.FromSeconds(20)).Should().BeTrue();
+        pause = held.Invoke;
+        var change = Task.Run(() =>
+        {
+            if (renewal)
+                engine.Put(1, "renewed", TimeSpan.FromSeconds(30));
+            else
+                engine.Invalidate(3).Should().BeTrue();
+        });
+        try
+        {
+            await held.Entered.WaitAsync(Watchdog);
+            clock.Advance(TimeSpan.FromSeconds(2));
+            await Task.Run(() => engine.Put(2, "independent", TimeSpan.FromMinutes(1)))
+                .WaitAsync(Watchdog);
+            change.IsCompleted.Should().BeFalse();
+        }
+        finally
+        {
+            held.Release();
+            await change.WaitAsync(Watchdog);
+        }
+        held.TimedOut.Should().BeFalse();
+        engine.CleanUp();
+        engine.Policy.TryGetQuietly(1, out var current).Should().Be(renewal);
+        if (renewal)
+        {
+            current.Should().Be("renewed");
+            policy.GetExpiresAfter(1).Should().Be(TimeSpan.FromSeconds(28));
+            clock.Advance(TimeSpan.FromSeconds(28));
+            engine.CleanUp();
+        }
+        engine.EstimatedCount.Should().Be(renewal ? 2 : 1);
+        engine.Policy.TryGetQuietly(2, out _).Should().BeTrue();
+        engine.AssertInvariants();
+    }
+
+    [Test]
+    public void SamplingRepeatedHitsPreservesEveryReadDeadline()
+    {
+        var clock = new FakeTimeProvider(DateTimeOffset.UnixEpoch);
+        var expiry = new TestExpiry
+        {
+            ReadDurationFactory = call => TimeSpan.FromSeconds((call & 1) == 0 ? 2 : 12),
+        };
+        using var engine = new CacheEngine<int, string>(
+            new CacheEngineOptions<int, string>
+            {
+                MaximumSize = 2048,
+                TimeProvider = clock,
+                Expiry = expiry,
+                RecordStatistics = true,
+            }
+        );
+        for (int key = 0; key < 1200; key++)
+            engine.Put(key, "live");
+        engine.CleanUp();
+        engine.TryGet(0, out _).Should().BeTrue();
+        engine.CleanUp();
+
+        var policy = engine.Policy.VariableExpiration!;
+        long before = engine.GetPolicyReadBufferStatistics().Enqueued;
+        for (int i = 0; i < 33; i++)
+        {
+            clock.Advance(TimeSpan.FromMilliseconds(250));
+            engine.TryGet(0, out _).Should().BeTrue();
+            var expected = TimeSpan.FromSeconds((i & 1) == 0 ? 2 : 12);
+            policy.GetExpiresAfter(0).Should().Be(expected);
+        }
+        (engine.GetPolicyReadBufferStatistics().Enqueued - before).Should().BeInRange(1, 8);
+        clock.Advance(TimeSpan.FromSeconds(2));
+        engine.TryGet(0, out _).Should().BeFalse();
+        expiry.ReadCalls.Should().Be(34);
+        engine.CleanUp();
+        engine.AssertInvariants();
+    }
+
+    [Test]
     [MatrixDataSource]
     public async Task VariableReplacementFencesTheOldTaskAndReadDeadlineAtTheSameTimestamp(
         [Matrix(true, false)] bool explicitDuration,
@@ -99,21 +438,31 @@ public sealed class ExpirationEngineTests
     }
 
     [Test]
-    public async Task VariableCreateRechecksBothEpochAndMappingAfterTheCallback()
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task VariableCreateRechecksBothEpochAndMappingAfterTheCallback(bool systemClock)
     {
-        var clock = new FakeTimeProvider(DateTimeOffset.UnixEpoch);
+        TimeProvider clock = systemClock
+            ? TimeProvider.System
+            : new FakeTimeProvider(DateTimeOffset.UnixEpoch);
         var expiry = new TestExpiry
         {
             CreateDuration = TimeSpan.FromSeconds(10),
-            UpdateDuration = TimeSpan.FromSeconds(20),
+            UpdateDuration = systemClock ? TimeSpan.MaxValue : TimeSpan.FromSeconds(20),
         };
         await using var cache = CreateVariableCache(clock, expiry);
+        if (systemClock)
+            cache.Put(0, "warm", TimeSpan.MaxValue);
         expiry.OnCreate = () =>
         {
             if (expiry.CreateCalls == 1)
                 cache.Clear();
             else
-                cache.Put(1, "racing put", TimeSpan.FromSeconds(5));
+                cache.Put(
+                    1,
+                    "racing put",
+                    systemClock ? TimeSpan.MaxValue : TimeSpan.FromSeconds(5)
+                );
         };
 
         cache.Put(1, "outer");
@@ -123,6 +472,67 @@ public sealed class ExpirationEngineTests
         cache.Policy.VariableExpiration!.GetExpiresAfter(1).Should().Be(expiry.UpdateDuration);
         cache.Policy.TryGetQuietly(1, out string? value).Should().BeTrue();
         value.Should().Be("outer");
+    }
+
+    [Test]
+    [Arguments(false, false)]
+    [Arguments(true, false)]
+    [Arguments(true, true)]
+    public async Task AVariableCreateCanGainAWaiterOrLoseItsEpoch(bool join, bool clear)
+    {
+        await using var callback = new BlockingTestHook(Watchdog);
+        var expiry = new TestExpiry { CreateDuration = TimeSpan.Zero };
+        using var cache = new CacheEngine<int, string>(
+            new CacheEngineOptions<int, string>
+            {
+                MaximumSize = 256,
+                MaxConcurrentLoads = 1,
+                RecordStatistics = true,
+                SupportsBulkLoading = false,
+                Expiry = expiry,
+            }
+        );
+        cache.Put(0, "warm", TimeSpan.MaxValue);
+        expiry.OnCreate = () =>
+        {
+            cache.IsCoordinationLockHeldForTesting.Should().BeFalse();
+            callback.Invoke();
+        };
+        var owner = Task.Run(() => cache.GetOrAdd(1, static _ => "original"));
+        Task<string>? waiter = null;
+        try
+        {
+            await callback.Entered.WaitAsync(Watchdog);
+            if (join)
+            {
+                waiter = Task.Run(() => cache.GetOrAdd(1, static _ => "duplicate"));
+                SpinWait
+                    .SpinUntil(() => cache.GetStatistics().CoalescedWaiters == 1, Watchdog)
+                    .Should()
+                    .BeTrue();
+            }
+            if (clear)
+            {
+                cache.Clear();
+                cache.Put(1, "replacement", TimeSpan.MaxValue);
+            }
+            cache.ReservedLoadCount.Should().Be(1);
+        }
+        finally
+        {
+            callback.Release();
+            (await owner.WaitAsync(Watchdog)).Should().Be("original");
+            if (waiter is not null)
+                (await waiter.WaitAsync(Watchdog)).Should().Be("original");
+        }
+
+        cache.CleanUp();
+        expiry.CreateCalls.Should().Be(1);
+        cache.ReservedLoadCount.Should().Be(0);
+        cache.Policy.TryGetQuietly(1, out string? current).Should().Be(clear);
+        if (clear)
+            current.Should().Be("replacement");
+        cache.AssertInvariants();
     }
 
     [Test]
@@ -763,6 +1173,49 @@ public sealed class ExpirationEngineTests
         clock.Advance(TimeSpan.FromSeconds(5));
         cache.EstimatedCount.Should().Be(0);
         cache.TryGet(1, out _).Should().BeFalse();
+    }
+
+    [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public void AnIdleAlarmCanMakeExtraProgressAndRespectsANewLimit(bool access)
+    {
+        const int due = 4096;
+        var clock = new FakeTimeProvider(DateTimeOffset.UnixEpoch);
+        var lifetime = TimeSpan.FromSeconds(5);
+        var builder = CacheBuilder
+            .CreateWeighted<int, int>(2 * (due + 1), due + 1, static (_, _) => 2)
+            .TimeProvider(clock)
+            .RecordStatistics()
+            .EnableExpirationScheduler();
+        using var cache = (
+            access ? builder.ExpireAfterAccess(lifetime) : builder.ExpireAfterWrite(lifetime)
+        ).Build();
+        var policy = access ? cache.Policy.ExpireAfterAccess! : cache.Policy.ExpireAfterWrite!;
+        for (int key = 0; key < due; key++)
+            cache.Put(key, key);
+        cache.CleanUp();
+        clock.Advance(TimeSpan.FromSeconds(2));
+        cache.Put(-1, -1);
+        clock.Advance(TimeSpan.FromSeconds(3));
+
+        // More than the two ordinary passes, still bounded even on an idle machine.
+        long expired = cache.Statistics.ExpiredRemovals;
+        expired.Should().BeInRange(257, 18 * 128);
+        cache.EstimatedCount.Should().Be(due + 1 - expired);
+        policy.SetDuration(TimeSpan.FromSeconds(12));
+        clock.Advance(TimeSpan.FromSeconds(1));
+        cache.Statistics.ExpiredRemovals.Should().Be(expired);
+
+        policy.SetDuration(lifetime);
+        for (int tick = 0; tick < 32 && cache.EstimatedCount > 1; tick++)
+            clock.Advance(TimeSpan.FromMilliseconds(1));
+        cache.Statistics.ExpiredRemovals.Should().Be(due);
+        cache.EstimatedCount.Should().Be(1);
+        cache.Policy.TryGetQuietly(-1, out int live).Should().BeTrue();
+        live.Should().Be(-1);
+        clock.Advance(TimeSpan.FromSeconds(1));
+        cache.EstimatedCount.Should().Be(0);
     }
 
     [Test]

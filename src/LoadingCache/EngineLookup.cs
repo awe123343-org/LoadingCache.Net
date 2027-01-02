@@ -228,7 +228,49 @@ internal sealed partial class CacheEngine<TKey, TValue>
 
         if (observed is not null && TryJoinStarted<SyncFlight>(observed) is { } joined)
             return WaitForBulkSync(joined, key);
+        if (_directPublication && observed is null && TryStartPrivate(key, hash) is { } started)
+            return RunPrivateLoad(started, factory);
         return GetOrAddMiss(key, hash, factory, reloadFactory);
+    }
+
+    // Installing an absent key cannot retire a timed value. The pending
+    // identity needs load admission but consumes no policy slots. Claim
+    // journal capacity on publication, after user code has returned.
+    private Entry? TryStartPrivate(TKey key, uint hash)
+    {
+        var owners = Volatile.Read(ref _stripes);
+        if (owners.Length == 0)
+            return null;
+        var stripe = owners[StripeIndex(hash, owners.Length)];
+        Monitor.Enter(stripe);
+        bool grow = false;
+        try
+        {
+            if (
+                Volatile.Read(ref _disposed) != 0
+                || _entries.HasHashLocked(hash)
+                || !TryReserveSingleLoadLocked()
+            )
+                return null;
+            try
+            {
+                RecordMiss();
+                Entry entry = InstallPrivateLocked(key, hash, asynchronous: false);
+                grow = _entries.NeedsGrowth(stripe);
+                return entry;
+            }
+            catch
+            {
+                ReleaseSingleLoadLocked();
+                throw;
+            }
+        }
+        finally
+        {
+            Monitor.Exit(stripe);
+            if (grow)
+                CheckCapacity(stripe);
+        }
     }
 
     private TValue GetOrAddMiss(
@@ -332,11 +374,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
                             && !evictionScope.HasPending
                         )
                         {
-                            installed = RentEntry(key, hash);
-                            installed.InitializePolicyHash(hash);
-                            installed.StartPrivateLoad(syncFactory is null);
-                            _entries.Insert(installed);
-                            StartPrivateLoadLocked(installed);
+                            installed = InstallPrivateLocked(key, hash, syncFactory is null);
                         }
                         else
                         {

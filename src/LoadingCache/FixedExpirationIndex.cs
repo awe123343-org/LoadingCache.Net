@@ -16,6 +16,18 @@ internal sealed partial class CacheEngine<TKey, TValue>
         private const int Width = 16;
         private const int RepairBlockLimit = 16;
 
+        // Slots are dense within each leaf. Link non-full leaves by index
+        // so removal never has to move a survivor across clock bounds.
+        // The index just past the array is also the first leaf after growth.
+        private struct Block
+        {
+            internal int Count;
+            internal int Next;
+        }
+
+        private Block[] _blocks = [];
+        private int _firstOpen;
+
         // The entry owns the timestamps. Recheck them before spending
         // the removal budget, including hits omitted from policy replay.
         private TimedEntry?[] _items = [];
@@ -43,11 +55,31 @@ internal sealed partial class CacheEngine<TKey, TValue>
             {
                 if (Count == _items.Length)
                     Grow();
-                index = ++Count;
+                int leaf = _firstOpen;
+                ref var block = ref _blocks[leaf];
+                index = leaf * Width + ++block.Count;
+                if (block.Count == Width)
+                    _firstOpen = block.Next;
+                Count++;
                 entry.ExpirationSlot = index;
                 _items[index - 1] = entry;
             }
             Record(index - 1, entry);
+        }
+
+        // Transfer one occupied slot without moving its neighbor. Only lower a
+        // bound here, just as on renewal. A later visit repairs a stale minimum.
+        internal bool TrySubstitute(TimedEntry existing, TimedEntry incoming)
+        {
+            int index = existing.ExpirationSlot;
+            if (index == 0 || incoming.ExpirationSlot != 0)
+                return false;
+            Debug.Assert(_items[index - 1] == existing);
+            existing.ExpirationSlot = 0;
+            incoming.ExpirationSlot = index;
+            _items[index - 1] = incoming;
+            Record(index - 1, incoming);
+            return true;
         }
 
         internal void Remove(TimedEntry entry)
@@ -57,21 +89,28 @@ internal sealed partial class CacheEngine<TKey, TValue>
                 return;
             Debug.Assert(_items[index] == entry);
             entry.ExpirationSlot = 0;
-            int last = --Count;
+            Count--;
+            int leaf = index / Width;
+            ref var block = ref _blocks[leaf];
+            if (block.Count == Width)
+            {
+                block.Next = _firstOpen;
+                _firstOpen = leaf;
+            }
+            int last = leaf * Width + --block.Count;
             if (last != index)
             {
                 TimedEntry moved = _items[last]!;
                 moved.ExpirationSlot = index + 1;
                 _items[index] = moved;
-                Record(index, moved);
             }
             _items[last] = null;
-            if (last % Width == 0)
+            if (block.Count == 0)
             {
                 if (_writes is { } writes)
-                    SetTime(writes, writes.Length / 2 + last / Width, null);
+                    SetTime(writes, writes.Length / 2 + leaf, null);
                 if (_accesses is { } accesses)
-                    SetTime(accesses, accesses.Length / 2 + last / Width, null);
+                    SetTime(accesses, accesses.Length / 2 + leaf, null);
             }
         }
 
@@ -107,38 +146,31 @@ internal sealed partial class CacheEngine<TKey, TValue>
 
         // Both roots bound all live deadlines. Spend one unit for each
         // retirement attempt or block repaired without a due candidate.
-        internal void Advance(CacheEngine<TKey, TValue> owner, long now, bool opportunistic)
+        internal bool Advance(
+            CacheEngine<TKey, TValue> owner,
+            long now,
+            bool opportunistic,
+            int limit
+        )
         {
-            int budget = 0;
-            while (true)
-            {
-                Durations limits = Volatile.Read(ref owner._durations);
-                bool afterAccess;
-                if (
-                    OldestWrite is { } firstWrite
-                    && owner.GetElapsedTime(firstWrite, now).Ticks >= limits.Write
-                )
-                    afterAccess = false;
-                else if (
-                    OldestAccess is { } firstAccess
-                    && owner.GetElapsedTime(firstAccess, now).Ticks >= limits.Access
-                )
-                    afterAccess = true;
-                else
-                    break;
-                // Check the journals only once, after finding a due bound.
-                if (budget == 0)
-                    budget =
-                        opportunistic && owner._batchVictims
-                            ? owner.ExpirationBudgetForBatch()
-                            : ExpirationAdvanceBudget;
-                long duration = afterAccess ? limits.Access : limits.Write;
-                if (
-                    !SweepBlock(owner, now, afterAccess, duration, opportunistic, ref budget)
-                    || budget == 0
-                )
-                    return;
-            }
+            Durations limits = Volatile.Read(ref owner._durations);
+            bool written =
+                OldestWrite is { } firstWrite
+                && owner.GetElapsedTime(firstWrite, now).Ticks >= limits.Write;
+            bool touched =
+                OldestAccess is { } firstAccess
+                && owner.GetElapsedTime(firstAccess, now).Ticks >= limits.Access;
+            if (!written && !touched)
+                return false;
+
+            // Only inspect the captured prefixes after finding a due bound.
+            int budget =
+                opportunistic && owner._batchVictims ? owner.ExpirationBudgetForBatch() : limit;
+            if (written)
+                Visit(owner, _writes!, 1, now, false, limits.Write, opportunistic, ref budget);
+            if (touched && budget > 0 && Count != 0)
+                Visit(owner, _accesses!, 1, now, true, limits.Access, opportunistic, ref budget);
+            return budget == 0;
         }
 
         // Touches and in-place renewals can move a whole block beyond its
@@ -181,8 +213,13 @@ internal sealed partial class CacheEngine<TKey, TValue>
             return node;
         }
 
-        private bool SweepBlock(
+        // Visit the older child first. A busy key keeps its lower bound,
+        // but the rest of the pass can reach every other due subtree.
+        // Leaf-local removal never moves an item behind this traversal.
+        private void Visit(
             CacheEngine<TKey, TValue> owner,
+            long?[] tree,
+            int node,
             long now,
             bool afterAccess,
             long duration,
@@ -190,35 +227,69 @@ internal sealed partial class CacheEngine<TKey, TValue>
             ref int budget
         )
         {
-            var tree = (afterAccess ? _accesses : _writes)!;
-            int node = OldestLeaf(tree);
+            while (node < tree.Length / 2)
+            {
+                int firstChild = 2 * node;
+                if (tree[firstChild] != tree[node])
+                    firstChild++;
+                int secondChild = firstChild ^ 1;
+                if (
+                    tree[secondChild] is { } bound
+                    && owner.GetElapsedTime(bound, now).Ticks >= duration
+                )
+                {
+                    Visit(
+                        owner,
+                        tree,
+                        firstChild,
+                        now,
+                        afterAccess,
+                        duration,
+                        opportunistic,
+                        ref budget
+                    );
+                    // A nested operation can clear or resize the index.
+                    if (
+                        budget == 0
+                        || tree != (afterAccess ? _accesses : _writes)
+                        || tree[secondChild] is null
+                    )
+                        return;
+                    node = secondChild;
+                }
+                else
+                    node = firstChild;
+            }
+
             int first = (node - tree.Length / 2) * Width;
             int initial = budget;
             int i = first;
-            while (budget > 0 && i < Count && i < first + Width)
+            // A removal can shorten this block. Nested operations may
+            // also have cleared or compacted the whole index.
+            while (budget > 0 && first < _items.Length && i < first + _blocks[first / Width].Count)
             {
                 var entry = _items[i]!;
                 if (owner.GetElapsedTime(Timestamp(entry, afterAccess), now).Ticks >= duration)
                 {
-                    if (!owner.TryExpireFixedLocked(entry, now, opportunistic))
-                        return false;
                     budget--;
                     // A removal can bring a new entry into this slot.
-                    if (entry.ExpirationSlot == 0)
+                    if (
+                        owner.TryExpireLocked(entry, now, opportunistic)
+                        && entry.ExpirationSlot == 0
+                    )
                         continue;
                 }
                 i++;
             }
             if (budget == initial)
                 budget--;
-            if (first < Count)
+            if (first < _items.Length && _blocks[first / Width].Count != 0)
                 SetTime(tree, node, OldestInBlock(first, afterAccess));
-            return true;
         }
 
         private long OldestInBlock(int first, bool afterAccess)
         {
-            int end = Math.Min(first + Width, Count);
+            int end = first + _blocks[first / Width].Count;
             long oldest = Timestamp(_items[first]!, afterAccess);
             for (int i = first + 1; i < end; i++)
             {
@@ -248,40 +319,64 @@ internal sealed partial class CacheEngine<TKey, TValue>
 
         private void Resize(int capacity)
         {
+            // Allocate everything before changing a slot. A failed trim
+            // can then leave the previous index in service.
+            var items = new TimedEntry?[capacity];
+            var blocks = new Block[capacity / Width];
             var writes = ResizeTree(_writes, capacity);
             var accesses = ResizeTree(_accesses, capacity);
-            Array.Resize(ref _items, capacity);
+            var previous = _items;
+            bool compact = capacity < previous.Length;
+            if (!compact)
+            {
+                // Growth only happens when every existing block is full.
+                Array.Copy(previous, items, previous.Length);
+                Array.Copy(_blocks, blocks, _blocks.Length);
+            }
+            _firstOpen = compact ? 0 : _blocks.Length;
+            for (int i = _firstOpen; i < blocks.Length; i++)
+                blocks[i].Next = i + 1;
+            _items = items;
+            _blocks = blocks;
             _writes = writes;
             _accesses = accesses;
+            if (!compact)
+                return;
+
+            Count = 0;
+            foreach (var entry in previous)
+            {
+                if (entry is null)
+                    continue;
+                entry.ExpirationSlot = 0;
+                Schedule(entry);
+            }
         }
 
         private static long?[]? ResizeTree(long?[]? old, int capacity)
         {
             if (old is null)
                 return null;
-            // Occupied blocks form a prefix. On a shrink the new tree is
-            // the old left subtree. Growth places it beneath a new root.
+            // Compaction rebuilds both trees. Growth moves the old tree
+            // beneath a new root without rereading the entries.
             var tree = new long?[2 * (capacity / Width)];
-            if (old.Length == 0)
+            if (old.Length == 0 || old.Length > tree.Length)
                 return tree;
-            int limit = Math.Min(old.Length, tree.Length);
-            for (int level = 1; level < limit; level *= 2)
-                Array.Copy(
-                    old,
-                    (old.Length / limit) * level,
-                    tree,
-                    (tree.Length / limit) * level,
-                    level
-                );
+            for (int level = 1; level < old.Length; level *= 2)
+                Array.Copy(old, level, tree, 2 * level, level);
             tree[1] = old[1];
             return tree;
         }
 
         internal void Clear()
         {
-            for (int i = 0; i < Count; i++)
-                _items[i]!.ExpirationSlot = 0;
+            if (Count != 0)
+                foreach (var entry in _items)
+                    if (entry is not null)
+                        entry.ExpirationSlot = 0;
             _items = [];
+            _blocks = [];
+            _firstOpen = 0;
             if (_writes is not null)
                 _writes = [];
             if (_accesses is not null)
@@ -291,9 +386,27 @@ internal sealed partial class CacheEngine<TKey, TValue>
 
         internal void AssertInvariants()
         {
-            for (int i = 0; i < Count; i++)
-                if (_items[i]!.ExpirationSlot != i + 1)
+            int total = 0;
+            int open = 0;
+            foreach (var block in _blocks)
+            {
+                if ((uint)block.Count > Width)
+                    throw new InvalidOperationException("Invalid expiration block size.");
+                total += block.Count;
+                if (block.Count < Width)
+                    open++;
+            }
+            for (int i = _firstOpen; i != _blocks.Length; i = _blocks[i].Next)
+                if ((uint)i >= _blocks.Length || _blocks[i].Count == Width || --open < 0)
+                    throw new InvalidOperationException("Invalid open expiration block.");
+            if (total != Count || open != 0)
+                throw new InvalidOperationException("Inconsistent expiration block counts.");
+            for (int i = 0; i < _items.Length; i++)
+            {
+                bool occupied = i % Width < _blocks[i / Width].Count;
+                if (occupied ? _items[i]?.ExpirationSlot != i + 1 : _items[i] is not null)
                     throw new InvalidOperationException("Inconsistent expiration slot.");
+            }
             if (_writes is not null)
                 AssertTree(_writes, false);
             if (_accesses is not null)
@@ -307,7 +420,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
             {
                 int first = (i - leaves) * Width;
                 if (
-                    tree[i].HasValue != (first < Count)
+                    tree[i].HasValue != (_blocks[i - leaves].Count != 0)
                     || (tree[i] is { } time && Earlier(OldestInBlock(first, afterAccess), time))
                 )
                     throw new InvalidOperationException("Inconsistent expiration block.");

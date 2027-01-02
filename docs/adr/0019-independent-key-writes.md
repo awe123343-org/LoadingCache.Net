@@ -55,8 +55,9 @@ through the coordinated path.
 - There is one adaptive policy, sketch and capacity. The key owner tries
   the policy monitor once on an unbuffered stripe. Success allows inline
   admission or removal. On the first conflict, that stripe allocates its
-  journal and uses it for all subsequent changes. A new update can never
-  pass an earlier queued update to the same key. No startup election,
+  journal. It keeps appending until the [policy owner](../concurrency.md)
+  confirms that all prior changes have settled under both locks.
+  A new update can never pass an earlier queued update to the same key. No startup election,
   state migration or cross-key FIFO is required.
 - A new entry can become ready once and be retired once. The queued
   reference and monotonic retirement bit describe both transitions.
@@ -65,6 +66,11 @@ through the coordinated path.
   only if the exact entry is still present. A later installation under
   the same key survives. Publication can retire a current value, so a
   conditional replacement reserves room for two changes before commit.
+  A fresh put whose hash is absent under its stripe needs one slot.
+  It can append even when buffered. A private load needs no journal
+  space for its initial placeholder and reserves two slots at publication
+  to cover both admission and rollback. The [handover tests](../benchmarks/runtime-0.9.5/writer-pressure.md#is-it-the-key-or-the-journal-that-is-busy)
+  exercise the same cache before, during and after contention.
 
 ## Progress and memory ordering
 
@@ -73,8 +79,8 @@ For an initial maximum `N`, let `B` be the largest power of two at most
 very small caches. The original design used 16 stripes. With the
 wider directory in ADR 0022, the number of stripes `S` can double
 to 32 or 64 when the processor count permits and each stripe can
-still hold at least 32 changes. Each journal allocates `B / S`
-references on first use.
+still hold at least 32 changes. Call each stripe's nominal share
+`J = B / S`. The first buffered publication allocates the ring.
 Neither the journal bound nor hashing ownership changes with `SetMaximum`.
 The maximum applies across the entire cache. Under ongoing mutation a
 size view may include admissions still waiting for policy processing.
@@ -87,16 +93,26 @@ processes `[Head, Cut)` and clears each reference. Producers can fill
 `[Cut, Tail)` in parallel. Each pass includes one bounded read batch
 and checks adaptation even under uninterrupted writes.
 
-In 0.9.2, only journals smaller than 32 slots retain the original
-half-ring limit on each range. Larger ones allow a burst to fill every
-unused slot. Producers measure occupancy from `Released` to `Tail`.
+For J below 32, a ring has J references and each range can use half.
+For J of 32 or more, 0.9.5 lets a busy stripe borrow space while
+keeping one fixed global bound. Each ring has room for 2J references.
+Its producer owns 3J/4 slots and can claim J/8 more at a time from
+a shared pool of B/4. A negative claim is undone. Once a new reservation
+would leave at least J/8 free in its own share, the producer returns
+all borrowed slots. A quiet stripe can keep a loan until its next
+reservation or until it returns to inline publication. The latter
+transition already owns both locks and releases the full loan even
+if no writer visits that stripe again. Clear resets every loan under
+all key locks.
+
+Producers measure occupancy on large rings from `Released` to `Tail`.
 The consumer advances `Head` after applying and clearing a prefix,
 then publishes it as `Released` after handling all stripes' victims.
 This keeps admission and victim retirement within the same total B
 slots even when keys hash to different stripes. The largest pass is B
 changes. All cursor differences use unchecked subtraction across wrap.
 
-A producer with a quarter ring waiting tries to help after unlocking.
+A producer with J/4 changes waiting tries to help after unlocking.
 When the same stripe refills during replay, a helper with a larger
 journal and no synchronous listener can retain the lock for up to
 32 passes in total. This reduces handoffs among concurrent writers.
@@ -107,8 +123,13 @@ caller even when other producers still have room.
 A producer without enough space releases the key and checks for a new
 grant before waiting for policy. A shared load completion checks once
 more after a 1 ms timed wait so all its callers can benefit from space
-granted during replay. If space is still scarce it waits for the policy
-owner as usual. Only the producer holding the key can reserve the slots.
+granted during replay. For other writers, the first waiter blocks
+normally. If a helper is already draining large journals without a
+synchronous listener, a subsequent waiter can recheck once after a
+20 ms timed acquisition. Multiple helpers can finish while one writer
+is still waiting to enter the monitor. A writer that still lacks space
+then blocks normally. Neither timeout limits latency. Only the producer
+holding the key can reserve the slots.
 
 A one-shot timer covers short tails. It remains
 armed while waiting for policy and disarms by CAS before sampling tails.

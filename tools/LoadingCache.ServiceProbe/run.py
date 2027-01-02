@@ -73,12 +73,16 @@ def validate_client(result, profile):
         require(result[key] == expected, f"Client profile changed: {key}")
     frequency = result["stopwatchFrequency"]
     require(isinstance(frequency, int) and frequency > 0, "Invalid Stopwatch frequency")
-    for name, offered in (
+    phases = (
         ("readiness", 1),
         ("warmup", profile["rate"] * profile["warmupSeconds"]),
         ("measured", profile["rate"] * profile["seconds"]),
-    ):
-        phase = result[name]
+    )
+    validate_phases(frequency, result["maxPending"], ((k, result[k], n) for k, n in phases))
+
+
+def validate_phases(frequency, limit, phases):
+    for name, phase, offered in phases:
         require(phase["Offered"] == offered, f"Wrong {name} offered count")
         outcomes = phase["Outcomes"]
         ticks = phase["LatencyTicks"]
@@ -98,6 +102,18 @@ def validate_client(result, profile):
                     isinstance(d, int) and 0 <= d <= t for d, t in zip(dispatch, ticks, strict=True)
                 ),
                 f"Invalid {name} dispatch delay",
+            )
+            pending = phase["PendingAtDispatch"]
+            require(
+                len(pending) == offered
+                and pending[0] == 0
+                and all(
+                    isinstance(count, int)
+                    and 0 <= count <= limit
+                    and (count == limit) == (outcome == "rejected")
+                    for count, outcome in zip(pending, outcomes, strict=True)
+                ),
+                f"Inconsistent {name} client concurrency",
             )
         for outcome, count in (
             ("completed", "Completed"),
@@ -173,6 +189,8 @@ def metrics(result, profile, backend):
         unit = 1_000_000 / result["stopwatchFrequency"]
         diagnostics["dispatchP99Microseconds"] = sorted(dispatch)[rank] * unit
         diagnostics["afterDispatchP99Microseconds"] = sorted(elapsed)[rank] * unit
+        diagnostics["pendingAtDispatchP99"] = sorted(measured["PendingAtDispatch"])[rank]
+        diagnostics["pendingAtDispatchMax"] = max(measured["PendingAtDispatch"])
     return {
         "valid": valid,
         **diagnostics,

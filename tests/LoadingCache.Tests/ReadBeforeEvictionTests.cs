@@ -9,6 +9,241 @@ public sealed class ReadBeforeEvictionTests
     [Test]
     [Arguments(false)]
     [Arguments(true)]
+    public void ReturningKeysEarnRecencyAfterAnotherWorkingSet(bool direct)
+    {
+        const int count = 1024;
+        object gate = new();
+        using var policy = new WindowTinyLfuEnginePolicy(
+            2 * count,
+            2 * count,
+            static _ => { },
+            static () => false,
+            null,
+            null,
+            readStripeCount: 1,
+            readStripeCapacity: 4,
+            coordinationGate: gate,
+            unitWeight: true
+        );
+        var entries = Enumerable.Range(0, count).Select(i => new PolicyEntry((uint)i)).ToArray();
+        lock (gate)
+        {
+            foreach (var entry in entries)
+                policy.Reconcile(entry, false);
+            policy.FinishChanges(hasExpiration: true);
+        }
+        var original = entries[..4];
+        void VisitOriginal()
+        {
+            foreach (var entry in original)
+                policy.OnAccess(entry);
+            policy.CleanUp();
+            policy.Snapshot(hottest: true, original.Length).Should().Equal(original.Reverse());
+        }
+
+        VisitOriginal();
+        if (direct)
+        {
+            // Two full stripes on this caller, then a long read-only burst.
+            for (int pass = 0; pass < 2; pass++)
+            {
+                for (int i = 0; i < 5; i++)
+                    policy.OnAccess(entries[10 + pass * 5 + i]);
+                policy.CleanUp();
+            }
+            for (int i = 0; i < 32 * count; i++)
+                policy.OnAccess(entries[64 + i % 128]);
+        }
+        else
+        {
+            // Drain before any offer can report a full stripe.
+            for (int i = 64; i < 576; i += 4)
+            {
+                for (int j = 0; j < 4; j++)
+                    policy.OnAccess(entries[i + j]);
+                policy.CleanUp();
+            }
+        }
+        policy.Snapshot(hottest: true, original.Length).Should().NotIntersectWith(original);
+
+        // The first visit to each returning key must bypass repeat sampling.
+        VisitOriginal();
+        policy.AssertInvariants();
+    }
+
+    [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public void OneSelectedSampleOrFourOrdinaryRepeatsRestoreRecency(bool headroom)
+    {
+        const int count = 1024;
+        int limit = headroom ? 2 * count : count;
+        object gate = new();
+        using var policy = new WindowTinyLfuEnginePolicy(
+            limit,
+            limit,
+            static _ => { },
+            static () => false,
+            null,
+            null,
+            readStripeCount: 1,
+            readStripeCapacity: 4,
+            coordinationGate: gate,
+            unitWeight: true
+        );
+        var entries = Enumerable.Range(0, count).Select(i => new PolicyEntry((uint)i)).ToArray();
+        lock (gate)
+        {
+            foreach (var entry in entries)
+                policy.Reconcile(entry, false);
+            policy.FinishChanges(hasExpiration: true);
+        }
+        for (int batch = 0; batch < 2; batch++)
+        {
+            for (int i = 0; i < 5; i++)
+                policy.OnAccess(entries[5 * batch + i], renewal: true);
+            policy.CleanUp();
+        }
+
+        var hot = entries[0];
+        hot.Queue.Should().Be(PolicyQueue.Protected);
+        policy.Snapshot(hottest: true, 1).Single().Should().NotBeSameAs(hot);
+        // Below the training threshold SampleRepeat selects at least one
+        // of 13 consecutive hits for every starting position. That hit
+        // must bypass coalescing. At capacity all four observations count.
+        int repeats = headroom ? 13 : 4;
+        for (int i = 0; i < repeats; i++)
+            policy.OnAccess(hot, renewal: true);
+        policy.CleanUp();
+        policy.Snapshot(hottest: true, 1).Single().Should().BeSameAs(hot);
+    }
+
+    [Test]
+    [Arguments("publication")]
+    [Arguments("reader")]
+    [Arguments("clear")]
+    [Arguments("busy")]
+    [Arguments("admission")]
+    public async Task ARepeatedRenewalBurstYieldsToNewDemand(string transition)
+    {
+        const int capacity = 64;
+        var gate = new object();
+        using var policy = new WindowTinyLfuEnginePolicy(
+            capacity,
+            capacity,
+            static _ => { },
+            static () => false,
+            null,
+            null,
+            readStripeCount: 1,
+            readStripeCapacity: 4,
+            coordinationGate: gate,
+            counters: new(),
+            unitWeight: true
+        );
+        PolicyEntry[] residents = [];
+        void Fill()
+        {
+            residents = Enumerable
+                .Range(0, capacity)
+                .Select(i => new PolicyEntry((uint)i))
+                .ToArray();
+            lock (gate)
+                foreach (var entry in residents)
+                    policy.Reconcile(entry, false);
+        }
+
+        Fill();
+        for (int pass = 1; pass <= 2; pass++)
+        {
+            for (int i = 0; i < 5; i++)
+                policy.OnAccess(residents[i], renewal: true);
+            policy.CleanUp();
+        }
+
+        var first = residents.Skip(5).First(e => e.Queue == PolicyQueue.Probation);
+        policy.OnAccess(first, renewal: true);
+        first.Queue.Should().Be(PolicyQueue.Protected);
+        for (int i = 0; i < 8; i++)
+            policy.OnAccess(first, renewal: true);
+        policy.GetReadBufferStatistics().Queued.Should().Be(0);
+
+        if (transition == "admission")
+        {
+            // A visible publication can still be waiting for admission.
+            // Keep the observation until there is a node to promote.
+            var pending = new PolicyEntry(capacity);
+            policy.OnAccess(pending, renewal: true);
+            policy.GetReadBufferStatistics().Queued.Should().Be(1);
+            lock (gate)
+                policy.Reconcile(pending, false);
+            policy.CleanUp();
+            pending.Observed.Should().BePositive();
+            policy.AssertInvariants();
+            return;
+        }
+
+        if (transition == "clear")
+        {
+            policy.Clear();
+            Fill();
+        }
+        else if (transition == "publication")
+        {
+            lock (gate)
+                policy.BeginChanges();
+        }
+
+        var next = residents.Skip(5).First(e => e.Queue == PolicyQueue.Probation);
+        if (transition == "busy")
+        {
+            // Keep this caller on the thread that earned direct replay.
+            // A busy owner must not delay it until the gate is released.
+            using var entered = new ManualResetEventSlim();
+            using var release = new ManualResetEventSlim();
+            var timeout = TimeSpan.FromSeconds(10);
+            var owner = Task.Factory.StartNew(
+                () =>
+                {
+                    lock (gate)
+                    {
+                        entered.Set();
+                        release.Wait(timeout).Should().BeTrue();
+                    }
+                },
+                CancellationToken.None,
+                TaskCreationOptions.LongRunning,
+                TaskScheduler.Default
+            );
+            try
+            {
+                entered.Wait(timeout).Should().BeTrue();
+                policy.OnAccess(next, renewal: true);
+            }
+            finally
+            {
+                release.Set();
+                await owner;
+            }
+        }
+        else if (transition == "reader")
+            await Task.Factory.StartNew(
+                () => policy.OnAccess(next, renewal: true),
+                CancellationToken.None,
+                TaskCreationOptions.LongRunning,
+                TaskScheduler.Default
+            );
+        else
+            policy.OnAccess(next, renewal: true);
+        policy.GetReadBufferStatistics().Queued.Should().Be(1);
+        next.Queue.Should().Be(PolicyQueue.Probation);
+        policy.CleanUp();
+        next.Queue.Should().Be(PolicyQueue.Protected);
+    }
+
+    [Test]
+    [Arguments(false)]
+    [Arguments(true)]
     public void AfterTurnoverASingleReaderCanStillPromoteTheNextWorkingSet(bool clear)
     {
         const int capacity = 1024;

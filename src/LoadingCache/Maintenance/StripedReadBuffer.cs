@@ -1456,10 +1456,13 @@ internal static class ReadBufferThreadProbe
     [ThreadStatic]
     private static uint _repeat;
 
-    // Keep one in eight repeat observations on average. An accepted sample
-    // can itself find a full stripe, so keep the two sequences independent.
+    // An accepted repeat can itself find a full stripe. Keep the two
+    // sequences independent. The consumer uses this rate to age locality hints.
+    internal const int RepeatSampleInterval = 8;
+    private const uint RepeatThreshold = (uint)((1L << 32) / RepeatSampleInterval);
+
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    internal static bool SampleRepeat() => unchecked(_repeat += 0x9E3779B9u) < (1u << 29);
+    internal static bool SampleRepeat() => unchecked(_repeat += 0x9E3779B9u) < RepeatThreshold;
 
     // Rotate the positions sampled in a repeating access sequence.
     [MethodImpl(MethodImplOptions.AggressiveInlining)]

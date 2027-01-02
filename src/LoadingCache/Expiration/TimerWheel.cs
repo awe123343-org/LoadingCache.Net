@@ -86,6 +86,28 @@ internal sealed class TimerWheel<T>
         Count++;
     }
 
+    // An unvisited bucket has no active frontier. Retarget its link without
+    // moving the last slot or changing the order of any surviving timers.
+    internal bool TrySubstitute(T previous, T next, ulong deadline)
+    {
+        int slot = previous.TimerSlot;
+        if (next.TimerSlot != 0 || !Owns(previous, slot) || IsDue(deadline, CurrentTime))
+            return false;
+
+        ValidateDeadline(deadline);
+        int level = FindLevel(deadline);
+        ref Bucket bucket = ref GetBucket(level, BucketIndex(level, deadline));
+        if (bucket.Visit != Visit.None || previous.TimerBucket != bucket.Id)
+            return false;
+
+        previous.TimerSlot = -1;
+        At(slot).Item = next;
+        next.TimerBucket = bucket.Id;
+        next.TimerDeadline = deadline;
+        next.TimerSlot = slot;
+        return true;
+    }
+
     internal bool Deschedule(T node)
     {
         ArgumentNullException.ThrowIfNull(node);

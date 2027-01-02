@@ -40,6 +40,7 @@ internal sealed class WindowTinyLfuPolicy<T>
     private double _previousSampleHitRate;
     private int _evictionsUntilProbe;
     private int _promotionBalance;
+    private int _contestedAdmissions;
     private long _largestAdmission;
     private bool _windowReused;
     private bool _replaceProtected;
@@ -141,6 +142,8 @@ internal sealed class WindowTinyLfuPolicy<T>
     // hits suggests that fresh mappings may turn over without being read.
     private volatile bool _coldWindow;
     internal bool ColdWindow => _coldWindow;
+
+    internal bool HasSampleHits => _hitsInSample != 0;
 
     internal int Frequency(uint hash) => _sketch.Frequency(hash);
 
@@ -523,7 +526,37 @@ internal sealed class WindowTinyLfuPolicy<T>
         return Evict(candidate);
     }
 
-    internal IReadOnlyList<PolicyNode<T>> SetMaximum(long maximum)
+    // A limit change can displace almost the entire cache. Only after
+    // committing both limits may the engine deliver the victims. Chain
+    // retired nodes in selection order using their now vacant deque link.
+    internal sealed class ResizeVictims
+    {
+        private PolicyNode<T>? _first;
+        private PolicyNode<T>? _last;
+
+        internal void Append(PolicyNode<T> node)
+        {
+            System.Diagnostics.Debug.Assert(node.Queue == PolicyQueue.Retired && node.Next is null);
+            if (_last is null)
+                _first = node;
+            else
+                _last.Next = node;
+            _last = node;
+        }
+
+        internal PolicyNode<T>? Take()
+        {
+            if (_first is not { } node)
+                return null;
+            _first = node.Next;
+            node.Next = null;
+            if (_first is null)
+                _last = null;
+            return node;
+        }
+    }
+
+    internal IReadOnlyList<PolicyNode<T>> SetMaximum(long maximum, ResizeVictims? victims = null)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maximum);
         EnsureSketchInitialized();
@@ -554,10 +587,13 @@ internal sealed class WindowTinyLfuPolicy<T>
         Adjustment = 0;
         int demotionBudget = int.MaxValue;
         DemoteProtectedToMaximum(ref demotionBudget);
-        return DrainEvictions();
+        return DrainEvictions(resize: victims);
     }
 
-    internal IReadOnlyList<PolicyNode<T>> SetMaximumCount(int? maximumCount)
+    internal IReadOnlyList<PolicyNode<T>> SetMaximumCount(
+        int? maximumCount,
+        ResizeVictims? victims = null
+    )
     {
         if (maximumCount is <= 0)
         {
@@ -571,7 +607,7 @@ internal sealed class WindowTinyLfuPolicy<T>
         if (_maximumCount != maximumCount)
             ResetPressure();
         _maximumCount = maximumCount;
-        return DrainEvictions();
+        return DrainEvictions(resize: victims);
     }
 
     internal IReadOnlyList<PolicyNode<T>> Maintain(int budget = QueueTransferThreshold)
@@ -598,7 +634,8 @@ internal sealed class WindowTinyLfuPolicy<T>
 
     private IReadOnlyList<PolicyNode<T>> DrainEvictions(
         int budget = int.MaxValue,
-        List<PolicyNode<T>>? evicted = null
+        List<PolicyNode<T>>? evicted = null,
+        ResizeVictims? resize = null
     )
     {
         ArgumentOutOfRangeException.ThrowIfNegative(budget);
@@ -643,7 +680,10 @@ internal sealed class WindowTinyLfuPolicy<T>
                 else
                     victim = candidate;
             }
-            (evicted ??= []).Add(Evict(victim!));
+            if (resize is null)
+                (evicted ??= []).Add(Evict(victim!));
+            else
+                resize.Append(Evict(victim!));
             remainingBudget--;
         }
 
@@ -970,6 +1010,13 @@ internal sealed class WindowTinyLfuPolicy<T>
     // interval has no eviction clock, so saturate instead of wrapping.
     private void ObserveReuse(PolicyQueue queue, int hits)
     {
+        // A hit in protected is evidence that the old set is still useful.
+        // Window hits can come from the new set too. Give them less weight.
+        if (_contestedAdmissions > 0 && queue != PolicyQueue.Probation)
+        {
+            long credit = queue == PolicyQueue.Protected ? 4L * hits : hits;
+            _contestedAdmissions = (int)Math.Max(0, _contestedAdmissions - credit);
+        }
         _windowReused |= queue == PolicyQueue.Window;
         long delta = (queue == PolicyQueue.Probation ? 3L : 0L) - hits;
         _promotionBalance = (int)Math.Clamp(_promotionBalance + delta, int.MinValue, int.MaxValue);
@@ -995,13 +1042,22 @@ internal sealed class WindowTinyLfuPolicy<T>
         int positive = _window.PositiveCount + _probation.PositiveCount + protectedCount;
         int interval = Math.Clamp(positive / 4, 64, 16_384);
         _coldWindow = _evictionsUntilProbe == 0 && !_windowReused;
-        bool reuse = _evictionsUntilProbe == 0 && _adaptive && positive > 512 && _windowReused;
+        bool established = _evictionsUntilProbe == 0 && _adaptive && positive > 512;
+        bool reuse = established && _windowReused;
         // One large admission can displace an entire window of small
         // entries. Keep their frequency evidence through the next interval.
         // Use the initial window so hill climbing cannot move this boundary.
         SampleRepeats = !_unitWeight && reuse && _largestAdmission <= InitialWindowMaximum(Maximum);
+        // A repeat can lose its comparison before it ever reaches
+        // probation. Accumulate those losses across probes, but require
+        // current window reuse before displacing any protected entries.
+        bool populated = established && protectedCount > positive / 4;
         _replaceProtected =
-            reuse && protectedCount > positive / 4 && _promotionBalance > interval / 128;
+            populated
+            && _windowReused
+            && (_promotionBalance > interval / 128 || _contestedAdmissions >= positive);
+        if (!populated || _replaceProtected)
+            _contestedAdmissions = 0;
         _evictionsUntilProbe = interval;
         _largestAdmission = 0;
         _windowReused = false;
@@ -1011,6 +1067,7 @@ internal sealed class WindowTinyLfuPolicy<T>
     private void ResetPressure()
     {
         _evictionsUntilProbe = 0;
+        _contestedAdmissions = 0;
         _coldWindow = false;
         _largestAdmission = 0;
         SampleRepeats = false;
@@ -1027,6 +1084,17 @@ internal sealed class WindowTinyLfuPolicy<T>
         // recent window reuse, treat that lead as a tie when one heavier
         // candidate would displace several positive-weight residents.
         int lead = candidateFrequency - victimFrequency;
+        // Count challenges only against the active size or weight
+        // limit. A count-only eviction says nothing about weight demand.
+        if (
+            lead <= 0
+            && candidateFrequency > 1
+            && (
+                _unitWeight || (WeightedSize > Maximum && candidate.Weight > 0 && victim.Weight > 0)
+            )
+            && _contestedAdmissions < int.MaxValue
+        )
+            _contestedAdmissions++;
         if (
             lead > 0
             && (

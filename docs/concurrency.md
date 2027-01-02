@@ -35,6 +35,16 @@ without changing the unlink counter. The stripe or coordinated gate
 excludes changes to the chain and reuse of a resident entry during
 this second search. Readers can still retain that same identity.
 
+For an eligible fresh key, the builder configuration permits a shorter
+publication path. A synchronous installer still reserves a discoverable
+mapping under its stripe. It runs the loader and expiry callback outside
+the stripe, with logical recursion detection. Completion makes a new
+decision under that key. A waiter, an invalidated identity, a busy owner
+or a journal without room for rollback uses normal coordination. A
+variable put also checks the epoch and absence after its create callback.
+An eviction listener uses the same delivery scope on either route.
+Releasing the key and doing any policy work precede callback delivery.
+
 Growth holds all writers. It exposes a second table and moves each chain
 tail first. Before shortening any link, the grower makes its old suffix
 reachable in the new table. A reader checks both tables before accepting
@@ -133,8 +143,11 @@ from the timestamps under the policy gate alone. Expiration checks
 the current mapping and both recorded times under key and entry
 ownership before retirement. A writer helping with expiration only
 tries to acquire another key and entry. If either is busy the candidate
-stays indexed for another pass. On a striped eviction, the policy owner
-frees the slot at selection. Directory retirement still verifies the
+stays indexed for another pass. A fixed sweep visits the older child
+first, then continues into other due subtrees even when one group is
+busy. Moving an entry within its own group on removal preserves that
+traversal. On a striped eviction, the policy owner frees or transfers
+the timer slot at selection. Directory retirement still verifies the
 exact victim under its stripe before the entry can become a spare.
 
 With prompt fixed expiry, a striped writer records the mapping in the
@@ -159,15 +172,23 @@ gate or the alarm lock. See [ADR 0023](adr/0023-fixed-expiration.md).
 A variable deadline owns an indexed wheel slot. Advance and due processing
 run under the policy gate. Moving the last scheduled item into a vacated
 slot updates its owner's index. A retired identity cannot cancel a later
-occupant. Clear and
-disposal tear down the directory, both fixed indexes, any wheel links
-and pending continuations. An expiration pass normally visits up to
-128 candidates. During a captured write batch, fixed expiry can visit
-up to 2,048. Only journals with captured work contribute to that
-budget. Teardown can visit every entry.
+occupant. If a writer has detached a due wheel visit but cannot acquire
+the owners, it schedules that visit at the current tick with its original
+bound. Clear and disposal tear down the directory, both fixed indexes,
+any wheel links and pending continuations. A cleanup pass visits up to
+128 candidates. An inline publication starts with eight and can spend
+the rest if it needs room. During a captured write batch, either index
+can visit up to 2,048 candidates. Only journals with captured work
+contribute to that budget. Teardown can visit every entry.
 
 The policy owner installs each variable wheel visit under the entry
-monitor. A striped edit can reuse a visit that falls on or before the new
+monitor. On a single immediate eviction it can give the victim's wheel
+slot to an unscheduled admission with a future deadline in the same
+idle bucket. This retires the old identity and leaves all neighboring
+links intact. A queued or partially visited bucket uses normal unlink
+and scheduling to preserve the boundary of the pending visit.
+
+A striped edit can reuse a visit that falls on or before the new
 deadline. A deadline before that visit needs the key owner and journal.
 After two edits, bringing a scheduled visit forward can reserve a check
 halfway to the new deadline. Further reductions can share that check.
@@ -208,15 +229,25 @@ Untimed, strong, unowned entries support an atomic read for references, CLR prim
 
 [ADR 0021](adr/0021-admission-and-entry-lifetime.md) permits storage reuse after a striped eviction for selected size- and weight-bounded mappings. An atomic untimed reader samples the generation before comparing keys, copies the value and validates the generation. A reader of a reusable fixed-expiry entry retains its identity before even checking the deadline. A reader retaining the mapping itself fixes its identity permanently or retries. Only one of retention and reservation for reuse can win. A delayed recent hit must match the same generation in the observation CAS. A ring offer retains the identity first. The stripe clears payloads before storing a spare. A negative generation stays invisible until the next directory insertion publishes a new positive generation. A detached bucket can therefore never expose a partially initialized mapping.
 
-On Server GC an eligible stripe can reuse entries only while it still
-commits policy changes inline. Wait for one complete eviction interval
-with no observed window hits. This hint controls allocation alone. An
-older observation cannot bypass the generation or ownership checks.
+On Server GC an eligible stripe can reuse entries only while it
+commits policy changes inline. After a full eviction interval with no
+observed window hits, a writer can rent a spare. The policy owner
+also considers this signal when deciding whether to resume inline
+writes. A stale observation cannot bypass generation or ownership checks.
 Keep up to eight spares per stripe within the existing aggregate budget
-of one eighth of the configured capacity. The first buffered change
-drops the stripe's spares and permanently disables recycling on that
-stripe. Workstation GC keeps its original budget and can also reuse
-entries after journal replay.
+of one eighth of the configured capacity. Switching to a journal drops
+the stripe's spares and suspends recycling. An idle stripe can resume
+inline writes after replay as described below. Workstation GC keeps
+its original budget and can also reuse entries during journal replay.
+
+For variable expiration, capacity eviction retires the timer under
+the policy gate before trying to reserve another generation under the
+stripe. A detached batch can outlive a nested eviction. Before
+processing any of it, the wheel owner makes every entry in that batch
+permanent. The same gate excludes recycling during this step. Directory
+reads already retain the exact identity before reading a timed value.
+A retired timer can rejoin the wheel only after an identity check or
+as part of a new generation.
 
 Fixed expiry on strong unowned entries supports lock-free hits for write deadlines and, on 64-bit processes, access deadlines. A reader must validate one publication after acquiring both its value and its deadlines.
 
@@ -369,7 +400,17 @@ immediately, it can open up to 16 groups for subsequent joins. Several
 threads can share one cancellation source, and one thread can use many
 sources. Each group has its own monitor and list. A thread picks a group
 only when joining. The callback always uses the monitor where it
-registered. Group creation takes the flight monitor and stops at commit.
+registered. A contended join installs the table and its group with
+compare-and-exchange, independently of the flight monitor. A flight can
+finish while either object is being allocated.
+
+The join publishes its group before checking the result under that
+group's monitor. Commit publishes the result and issues a memory
+barrier before delivery scans the table. Both publications use the
+[full fences provided by .NET](https://github.com/dotnet/runtime/blob/main/docs/design/specs/Memory-model.md).
+If a join still sees an open flight, delivery must see the group and wait
+for its registration. A join that loses this race can only replay the
+chosen result, even if it acquired a reference to a detached table.
 
 Under its monitor a caller can cancel a linked wait only if it observes
 the flight still open. Equal tokens can share a task within a list if
@@ -378,6 +419,15 @@ otherwise reuse a token across request lifetimes. Search at most 16
 registrations per list. After an unsuccessful search of 16 registrations,
 check only the head of that list. Inline cancellation can unlink any waiter.
 The registering thread signals it after leaving the monitor.
+
+When one thread repeatedly joins the same flight with the initial
+waiter's token, several groups can be updating one cancellation source.
+In this case a matching waiter in that group lets the caller serialize
+unregister and register on the private table, inside the group lock.
+The per-thread hint stores only the table's identity hash. A collision
+can change contention but never authorizes task reuse. The source's
+own hash code is never called. Cancellation and delivery take no table
+lock, and a registering thread releases both locks before signaling.
 
 Committing publishes one result or error and wakes synchronous waiters
 under the flight monitor. A late task view replays that result. Delivery
@@ -463,25 +513,57 @@ acquire reads.
 A strong untimed lookup can install or join a pending load even when the
 journal is full. Its placeholder consumes a directory slot and a loader
 reservation. Publication acquires journal space before the value becomes
-visible. A lookup that can remove a stale mapping still reserves a slot.
+visible. The same split applies to eligible synchronous loads on a
+timed cache if the stripe proves there is no mapping with that hash.
+A lookup that can remove a stale mapping still reserves a slot.
+
+For an eligible put, a free key lock and an empty journal answer
+different questions. An absent hash under the key lock needs only
+one publication slot. If earlier changes are buffered the insertion
+queues behind them. An ambiguous hash, a transform or insufficient
+room sends the put through ordinary arbitration. A replacement can
+need two slots even if the value eventually stays in place.
+
+No reservation for policy space crosses the loader call. A waiter
+can promote the placeholder, a Clear can change the epoch and an
+unrelated writer can put the stripe into buffered mode. Publication
+takes the key again and checks the exact identity, state and epoch.
+An eligible private success reserves room for both admission and
+rollback. Delivery and timer obligations still follow the configured
+route. No caller can opt out of synchronization.
 
 Each key stripe has one producer at a time. Inline changes and journal
-replay share the same admission code. A stripe that starts buffering
-stays buffered across cleanup, resize and clear. Publication and removal
-of one identity are ordered on that stripe. The consumer reads the
-monotonic retirement bit. A delayed publish of a retired identity either
+replay share the same admission code. After retiring a batch's victims,
+the policy owner checks for new writes on cold streams eligible for
+Server GC reuse. A qualifying batch ends with a cold window, no recorded
+hits in the current adaptation sample and no apparent journal backlog.
+After four consecutive qualifying batches the owner tries each buffered
+stripe without waiting. Only an exact match of head and tail under both
+locks permits inline writes again. A captured prefix still counts
+as outstanding until replay advances the head. A busy stripe stays
+buffered. The next burst can reuse the allocated ring.
+
+Publication and removal of one identity are ordered on its stripe.
+The consumer reads the monotonic retirement bit. A delayed publish of a retired identity either
 removes its node or does nothing. A selected victim is looked up by exact
 entry under its own key lock. Replacement under the same key cannot be
 retired in its place.
 
 Each ring has a captured part and a producer part. The policy owner
 captures all published tails before consuming any of them. Journals with
-fewer than 32 slots grant the next half at capture. In a larger journal
-the writer can use every free slot. A captured change keeps its slot
+nominal shares below 32 slots grant the next half at capture. For larger
+shares, the key owner can borrow in eighths from a shared quarter of
+the budget. Claim and return use an atomic counter at the boundary.
+The policy owner never changes the loan during replay. On these larger
+journals a captured change keeps its slot
 until the owner finishes retiring victims across all stripes. This
 keeps both batches within the same space bound while the first batch's
 victims still occupy directory slots. An interrupted pass releases
-only the applied prefix. Clear resets every cursor to the same tail.
+only the applied prefix. When a drained stripe resumes inline writes,
+the owner also holds the stripe lock and returns any outstanding loan.
+Otherwise that stripe could retain space without ever reserving again.
+Clear resets every cursor to the same tail and returns all loans while
+holding all stripes.
 
 After a voluntary drain, a refill on the initiating stripe lets the
 current writer serve another batch under the same policy lock. Small
@@ -491,15 +573,20 @@ the first pass without a refill. Each pass returns capacity.
 Without a synchronous listener, the first refill starts a 250 µs
 budget on the maintenance clock. Once it elapses the writer finishes
 the current pass and returns unless a producer is waiting for space.
-The count covers the blocking acquisition after any timed recheck.
+Shared completions can recheck space once after 1 ms before joining
+the count. For other writers, the first waiter joins the ordinary
+monitor queue. With large journals, an active helper and no synchronous
+listener, later waiters can recheck once after 20 ms while counted.
+They then block normally if space still appears scarce.
 It is a scheduling hint. Only the key owner can use a grant.
 This budget limits optional work between batches. It does not bound
 call latency or affect expiration, cleanup or the write backstop.
 
 A synchronous listener normally limits replay to one pass.
-For size eviction on a buffered stripe that has stopped recycling,
-the writer can retain the detached entries until delivery. It stops
-helping after collecting twice the journal budget or on the first copied
+For size eviction on a buffered stripe with recycling suspended,
+the writer can retain the detached entries until delivery. Captured
+entries never enter the spare list, even after inline writes resume.
+The writer stops helping after collecting twice the journal budget or on the first copied
 notification. The current pass always finishes. This applies only to
 strong, untimed mappings with no separate removal listener.
 This limit applies to voluntary help. A cleanup can drain all prior work.
@@ -606,6 +693,13 @@ many light entries at once. A resize or clear discards the old eviction
 sample. The reader treats the mode and queue membership as hints.
 Neither participates in validating the mapping or its deadline.
 
+After expiration cleanup, striped replay or inline publication, a timed cache with
+at least 1,024 residents can also sample repeats while both its count
+and its weight are below three quarters of their limits. This applies
+to unit weights too. As the population grows or the limits change,
+the policy restores the normal mode. Existing turnover sampling takes
+precedence. A cleanup can change the hint even if no writer follows.
+
 The sampler keeps about one in eight repeats on previously observed
 window or protected entries. It never filters a first observation, a
 probation hit or a spill from a counted slot. An ordinary offer can
@@ -613,6 +707,32 @@ still fail. `DroppedReadEvents` counts transport drops, so it cannot
 measure how many hits were coalesced or sampled before an offer.
 This affects eviction feedback only. The [comparison](benchmarks/reuse-0.9.1/README.md)
 reports hit rates and missed requests separately.
+
+An eligible variable-expiry reader, or a reader with an unsampled first
+hit or selected sample while there is expiration headroom, can record
+its own feedback. This takes two full-stripe reports by the same
+thread with no outstanding maintenance signal. Its thread ID is a hint.
+Another eligible reader, the start of a write batch or a policy reset
+can revoke it. Only a successful try-enter and a recheck under the
+policy gate permit direct replay. If the gate is busy or the mapping
+still awaits admission, offer the observation to the ring. The change
+never gives a caller exclusive access to a mapping.
+
+In buffered mode a renewing reader can combine up to three eligible repeat
+observations of a mapping before attempting replay. The positive stamps 1 through 3
+count deferred observations. Locality epochs start at 4. A consumed
+group contributes one extra hit. The unseen stamp, negative observation
+slots and hits already selected by the repeat sampler bypass this
+coalescing step. A race can still lose feedback. Neither deadline
+validation nor callback execution depends on the observation stamp.
+See the [switch and return tests](benchmarks/runtime-0.9.5/renewal-quality.md).
+
+While expiration leaves room, a return after missing an entire locality
+window bypasses sampling and coalescing. Local replay advances the
+window by one observation. Consumer drains charge the sampling interval
+per observation, accounting approximately for lost offers. The threshold
+is the current resident count. The estimate changes neither the sketch's
+hit credit nor the exact counters. See the [reader handover measurements](benchmarks/runtime-0.9.5/read-learning.md).
 
 Bulk hit recording offers a batch up to the first full stripe, charges each omitted observation as a full drop when recording is enabled, and requests one drain. Large batches rotate the starting point by the progress already made. Expiration touches and request counters are independent of the lossy read transport.
 

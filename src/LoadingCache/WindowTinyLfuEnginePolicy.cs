@@ -31,6 +31,7 @@ internal sealed class WindowTinyLfuEnginePolicy : IDisposable
     private readonly StripedReadBuffer<PolicyEntry> _pendingAccesses;
     private readonly BoundedWriteBuffer<PolicyWriteEvent> _pendingWrites;
     private const int MaximumReadDrainPerPass = 256;
+    private const int MinimumReadSample = 4 * MaximumReadDrainPerPass;
     private const int MaximumWriteDrainPerPass = 256;
     private readonly object _policyGate;
 
@@ -40,6 +41,10 @@ internal sealed class WindowTinyLfuEnginePolicy : IDisposable
     private const int ReadWorkerRequested = 2;
     private const int ReadWorkerActive = 1;
     private int _maintenanceSignal;
+
+    // Two full rings on the same thread turn a negative candidate id
+    // into a positive hint. Only the policy lock grants access.
+    private int _directReader;
     private int _writeMaintenanceSignal;
     private readonly int _writeMaintenanceThreshold;
     private int _writeCapacityPressure;
@@ -48,7 +53,8 @@ internal sealed class WindowTinyLfuEnginePolicy : IDisposable
     private readonly TimeProvider? _readPacingClock;
     private long _burstReads;
     private bool _sustainedBurst;
-    private int _observationWindow = 2;
+    private const int FirstObservationWindow = PolicyEntry.MaxDeferredRenewals + 1;
+    private int _observationWindow = FirstObservationWindow;
     private long _windowReads;
     private bool _evictionPending;
     private List<PolicyNode<PolicyEntry>>? _writeVictims;
@@ -68,6 +74,7 @@ internal sealed class WindowTinyLfuEnginePolicy : IDisposable
     {
         None,
         WhileDraining,
+        ExpirationHeadroom,
         Turnover,
     }
 
@@ -140,6 +147,15 @@ internal sealed class WindowTinyLfuEnginePolicy : IDisposable
 
     internal bool IsSketchInitialized => Volatile.Read(ref _policy).IsSketchInitialized;
 
+    // Charge the whole publication. Counting an existing mapping again
+    // can only request more expiry work before reconciliation.
+    internal bool HasRoomFor(PolicyEntry entry)
+    {
+        Debug.Assert(Monitor.IsEntered(_policyGate));
+        return (_maximumResidentCount is not int limit || _policy.ResidentCount < limit)
+            && (_unitWeight ? 1 : entry.LatestWeight) <= Maximum - _policy.WeightedSize;
+    }
+
     public int ResidentCount
     {
         get
@@ -171,17 +187,16 @@ internal sealed class WindowTinyLfuEnginePolicy : IDisposable
             _protectedReads?.Replay();
             FlushWritesLocked();
             DrainAccessesLocked(MaximumReadDrainPerPass);
-            IReadOnlyList<PolicyNode<PolicyEntry>> countChanged = [];
+            var victims = new WindowTinyLfuPolicy<PolicyEntry>.ResizeVictims();
             if (!weighted)
             {
                 _maximumResidentCount = checked((int)maximum);
-                countChanged = _policy.SetMaximumCount(_maximumResidentCount);
+                _policy.SetMaximumCount(_maximumResidentCount, victims);
             }
 
-            IReadOnlyList<PolicyNode<PolicyEntry>> changed;
             try
             {
-                changed = _policy.SetMaximum(maximum);
+                _policy.SetMaximum(maximum, victims);
             }
             finally
             {
@@ -189,7 +204,12 @@ internal sealed class WindowTinyLfuEnginePolicy : IDisposable
             }
             Maximum = maximum;
             UpdateRepeatSamplingLocked();
-            ProcessBoth(countChanged, changed);
+            // Detach each link before the engine can reuse the node.
+            Exception? firstFailure = null;
+            while (victims.Take() is { } node)
+                ProcessVictim(node, ref firstFailure);
+            if (firstFailure is not null)
+                ExceptionDispatchInfo.Capture(firstFailure).Throw();
         }
     }
 
@@ -221,7 +241,7 @@ internal sealed class WindowTinyLfuEnginePolicy : IDisposable
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public void OnAccess(PolicyEntry entryToken, int generation = 0)
+    public void OnAccess(PolicyEntry entryToken, int generation = 0, bool renewal = false)
     {
         if (Volatile.Read(ref _readMode) == Cold)
             return;
@@ -232,17 +252,43 @@ internal sealed class WindowTinyLfuEnginePolicy : IDisposable
         if (!entryToken.TryKeepIdentity(generation))
             return;
 
-        // Preserve first observations and probation promotions. Sampling
-        // affects only policy feedback, after checking the entry identity.
+        // Give a returning key one unsampled observation after it has
+        // missed a full window. Only positive locality stamps can age.
         RepeatSampling sampling = _repeatSampling;
+        if (
+            sampling == RepeatSampling.ExpirationHeadroom
+            && observed >= FirstObservationWindow
+            && !IsRecentObservation(observed)
+        )
+            observed = 0;
+
+        // Preserve probation promotions and first observations.
         if (
             observed > 0
             && sampling != RepeatSampling.None
-            && (sampling == RepeatSampling.Turnover || Volatile.Read(ref _maintenanceSignal) != 0)
+            && (
+                sampling != RepeatSampling.WhileDraining
+                || Volatile.Read(ref _maintenanceSignal) != 0
+            )
             && entryToken.Queue is PolicyQueue.Window or PolicyQueue.Protected
-            && !ReadBufferThreadProbe.SampleRepeat()
         )
-            return;
+        {
+            if (!ReadBufferThreadProbe.SampleRepeat())
+                return;
+            // A hit selected for replay must not be sampled a second time.
+            observed = 0;
+        }
+
+        // After a cohort expires, the next capacity cut can precede
+        // the worker. Give first hits and selected samples a chance
+        // to update recency before then.
+        bool local = renewal || (observed == 0 && sampling == RepeatSampling.ExpirationHeadroom);
+        if (local)
+        {
+            int reader = Volatile.Read(ref _directReader);
+            if (reader > 0 && TryRecordLocalAccess(entryToken, observed, reader))
+                return;
+        }
 
         // A resident hit only needs to publish a best-effort policy observation. Keep the common
         // accepted path unscheduled; a later write/explicit cleanup will drain it. A full stripe
@@ -252,10 +298,63 @@ internal sealed class WindowTinyLfuEnginePolicy : IDisposable
         if (_pendingAccesses.TryOffer(entryToken) == ReadBufferOfferResult.Full)
         {
             if (Volatile.Read(ref _maintenanceSignal) == 0)
+            {
+                if (local)
+                    ObserveReader();
                 RequestReadMaintenance();
+            }
             else if (_readPacingClock is not null && ReadBufferThreadProbe.SampleFull())
                 CheckLocalityChange(entryToken);
         }
+    }
+
+    private void ObserveReader()
+    {
+        int id = Environment.CurrentManagedThreadId;
+        int last = Volatile.Read(ref _directReader);
+        if (last <= 0)
+            Interlocked.CompareExchange(ref _directReader, last == -id ? id : -id, last);
+    }
+
+    // The value and deadline are settled before this call. Only policy
+    // observations can be coalesced. A new reader restores buffered replay.
+    private bool TryRecordLocalAccess(PolicyEntry entry, int observed, int reader)
+    {
+        int id = Environment.CurrentManagedThreadId;
+        if (id != reader)
+        {
+            Interlocked.CompareExchange(ref _directReader, -id, reader);
+            return false;
+        }
+        if (Volatile.Read(ref _readMode) != Buffered)
+            return false;
+
+        // Only renewals arrive with a positive stamp. A deadline edit changes
+        // the revision without providing any evidence of reuse.
+        if (observed > 0 && observed != PolicyEntry.MaxDeferredRenewals)
+        {
+            int next = observed < PolicyEntry.MaxDeferredRenewals ? observed + 1 : 1;
+            Interlocked.CompareExchange(ref entry.Observed, next, observed);
+            return true;
+        }
+
+        if (Volatile.Read(ref _maintenanceSignal) != 0 || !Monitor.TryEnter(_policyGate))
+            return false;
+        try
+        {
+            if (_directReader != id || _readMode != Buffered || entry.Node is null)
+                return false;
+            ConsumeAccess(entry);
+            AgeObservationsLocked(1);
+            if (!_policy.MaintenanceDue)
+                return true;
+        }
+        finally
+        {
+            Monitor.Exit(_policyGate);
+        }
+        RequestReadMaintenance();
+        return true;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -307,6 +406,9 @@ internal sealed class WindowTinyLfuEnginePolicy : IDisposable
         }
     }
 
+    private bool IsRecentObservation(int stamp) =>
+        unchecked((uint)(Volatile.Read(ref _observationWindow) - stamp)) <= 1;
+
     private void CheckLocalityChange(PolicyEntry token)
     {
         // A large sequential scan can look like a constant change of
@@ -316,11 +418,7 @@ internal sealed class WindowTinyLfuEnginePolicy : IDisposable
         bool paced = Volatile.Read(ref _sustainedBurst);
         if (!pending && !paced)
             return;
-        if (
-            unchecked(
-                (uint)(Volatile.Read(ref _observationWindow) - Volatile.Read(ref token.Observed))
-            ) <= 1
-        )
+        if (IsRecentObservation(Volatile.Read(ref token.Observed)))
             return;
         bool wake = paced && _pendingAccesses.TryResumeConsumer();
         if (pending || wake)
@@ -379,6 +477,10 @@ internal sealed class WindowTinyLfuEnginePolicy : IDisposable
     internal long WindowMaximum => _policy.WindowMaximum;
     internal bool ColdWindow => _policy.ColdWindow;
 
+    // The window can be cold while established keys still receive hits.
+    // Only the policy owner can inspect the current adaptation sample.
+    internal bool CanResumeInlineWrites => _policy.ColdWindow && !_policy.HasSampleHits;
+
     internal void ObserveConcurrentWrites() => _protectedReads?.ObserveConcurrentWrites();
 
     internal void BeginPublication(PolicyEntry token)
@@ -391,6 +493,8 @@ internal sealed class WindowTinyLfuEnginePolicy : IDisposable
     internal void BeginChanges(bool inline = false)
     {
         Debug.Assert(Monitor.IsEntered(_policyGate));
+        if (Volatile.Read(ref _directReader) != 0)
+            Volatile.Write(ref _directReader, 0);
         ResetReadBurstLocked();
         // A journal already collects early hits until admission. Established
         // mappings can keep counting across either kind of write batch.
@@ -417,9 +521,11 @@ internal sealed class WindowTinyLfuEnginePolicy : IDisposable
     // A write stream can run indefinitely without scheduling the
     // general FIFO or calling CleanUp. Spend at most one adaptive
     // transfer budget per captured batch, including an inline admit.
-    internal void FinishChanges()
+    internal void FinishChanges(bool hasExpiration = false)
     {
         Debug.Assert(Monitor.IsEntered(_policyGate));
+        if (hasExpiration)
+            ObserveResidencyLocked();
         if (!_policy.MaintenanceDue)
             return;
         FlushRecentLocked();
@@ -488,6 +594,14 @@ internal sealed class WindowTinyLfuEnginePolicy : IDisposable
     // admit an entry again that expired while it was loading.
     internal void Reconcile(PolicyEntry token, bool retired)
     {
+        if (ApplyChange(token, retired) is { } victim)
+            _evicted(victim);
+    }
+
+    // The owner can install a new expiration record in the selected
+    // victim's slot. A batch of victims still uses the normal visitor.
+    internal PolicyEntry? ApplyChange(PolicyEntry token, bool retired)
+    {
         Debug.Assert(Monitor.IsEntered(_policyGate));
         if (retired)
         {
@@ -497,7 +611,7 @@ internal sealed class WindowTinyLfuEnginePolicy : IDisposable
                 token.Node = null;
                 _policy.TryRemove(old);
             }
-            return;
+            return null;
         }
         long weight = _unitWeight ? 1 : token.LatestWeight;
         if (token.Node is { } current)
@@ -505,9 +619,12 @@ internal sealed class WindowTinyLfuEnginePolicy : IDisposable
             if (current.Weight != weight)
             {
                 FlushRecentLocked();
-                FinishAdmissionLocked(current, _policy.UpdateWeightDeferred(current, weight));
+                return FinishAdmissionLocked(
+                    current,
+                    _policy.UpdateWeightDeferred(current, weight)
+                );
             }
-            return;
+            return null;
         }
         _protectedReads?.OnAdmission(
             _coldStartEnabled || _establishedReads >= MaximumReadDrainPerPass
@@ -528,14 +645,15 @@ internal sealed class WindowTinyLfuEnginePolicy : IDisposable
             _readMode != Recent && token.Observed < 0
                 ? PolicyEntry.Hits(Interlocked.Exchange(ref token.Observed, 0))
                 : 0;
+        PolicyEntry? victim = null;
         if (_policy.CanAdmitUnit)
-            ProcessVictim(_policy.AdmitOne(node, hits));
+            victim = DetachVictim(_policy.AdmitOne(node, hits));
         else
         {
             if (_policy.CanFill(1))
                 _policy.FillOne(node);
             else
-                FinishAdmissionLocked(node, _policy.AddDeferred(node));
+                victim = FinishAdmissionLocked(node, _policy.AddDeferred(node));
             EnableReadRecordingIfInitializedLocked();
             if (hits > 0 && token.Node is not null)
                 _policy.RecordAccess(node, hits);
@@ -546,6 +664,7 @@ internal sealed class WindowTinyLfuEnginePolicy : IDisposable
             _recent![_nextRecent] = token;
             _nextRecent = (_nextRecent + 1) & (_recent.Length - 1);
         }
+        return victim;
     }
 
     internal void OnPublish(PolicyEntry token, long weight)
@@ -750,7 +869,10 @@ internal sealed class WindowTinyLfuEnginePolicy : IDisposable
     {
         // Keep zero and negative values available for unobserved and counted
         // entries. A stamp from a previous lap is at most a locality hint.
-        int next = _observationWindow > int.MaxValue - step ? 2 : _observationWindow + step;
+        int next =
+            _observationWindow > int.MaxValue - step
+                ? FirstObservationWindow
+                : _observationWindow + step;
         Volatile.Write(ref _observationWindow, next);
         _windowReads = 0;
     }
@@ -769,8 +891,12 @@ internal sealed class WindowTinyLfuEnginePolicy : IDisposable
     // observations after any mutation before pacing sustained read-only pressure.
     internal bool ShouldPaceReadsLocked()
     {
-        const int minimum = 4 * MaximumReadDrainPerPass;
-        if (_burstReads < minimum || _readDrainRequested || _evictionPending || HasPendingWrites)
+        if (
+            _burstReads < MinimumReadSample
+            || _readDrainRequested
+            || _evictionPending
+            || HasPendingWrites
+        )
         {
             return false;
         }
@@ -803,7 +929,7 @@ internal sealed class WindowTinyLfuEnginePolicy : IDisposable
             // Replaying one population of sampled reads can still miss
             // many established keys. Age the hints after a full sketch
             // sample and allow the preceding sample as a grace period.
-            if (_windowReads >= Math.Max(16L * minimum, _policy.SketchSampleSize))
+            if (_windowReads >= Math.Max(16L * MinimumReadSample, _policy.SketchSampleSize))
             {
                 AdvanceObservationWindowLocked(1);
             }
@@ -1068,7 +1194,7 @@ internal sealed class WindowTinyLfuEnginePolicy : IDisposable
     // Keep the admission boundary for each change. Weighted admissions
     // usually select one or two victims, so reuse the policy owner's buffer
     // instead of allocating a list and backing array for each change.
-    private void FinishAdmissionLocked(
+    private PolicyEntry? FinishAdmissionLocked(
         PolicyNode<PolicyEntry> node,
         IReadOnlyList<PolicyNode<PolicyEntry>> overflow
     )
@@ -1082,10 +1208,11 @@ internal sealed class WindowTinyLfuEnginePolicy : IDisposable
         )
         {
             if (victim is not null)
-                ProcessVictim(victim);
+                return DetachVictim(victim);
         }
         else
             ProcessWriteEvictionsLocked(overflow);
+        return null;
     }
 
     private void ProcessWriteEvictionsLocked(
@@ -1208,15 +1335,62 @@ internal sealed class WindowTinyLfuEnginePolicy : IDisposable
             && _pendingAccesses.ExpandedForContention
         )
             _repeatSampling = RepeatSampling.WhileDraining;
-        return _pendingAccesses.DrainTo(_accessConsumer, budget);
+        int reads = _pendingAccesses.DrainTo(_accessConsumer, budget);
+        if (reads > 0)
+            AgeObservationsLocked(reads * ReadBufferThreadProbe.RepeatSampleInterval);
+        return reads;
+    }
+
+    // Direct replay and the consumer must age the same hints when readers
+    // change. Charge buffered traffic at the repeat sampling interval to
+    // allow for lost offers. The estimate only advances the locality
+    // window. It gives no additional hits to the frequency sketch.
+    private void AgeObservationsLocked(int reads)
+    {
+        if (_repeatSampling != RepeatSampling.ExpirationHeadroom)
+            return;
+        _windowReads += reads;
+        if (_windowReads >= _policy.ResidentCount)
+            AdvanceObservationWindowLocked(1);
+    }
+
+    // Cohorts can expire long before there is a capacity victim. In that
+    // interval, replay each first observation and probation promotion but
+    // sample repeated moves. Leave a quarter of both limits for training
+    // at the normal rate before admissions start displacing live keys.
+    internal void ObserveResidencyLocked()
+    {
+        Debug.Assert(Monitor.IsEntered(_policyGate));
+        if (_repeatSampling == RepeatSampling.Turnover)
+            return;
+
+        int count = _policy.ResidentCount;
+        if (
+            count >= MinimumReadSample
+            && _maximumResidentCount is int limit
+            && count < limit - (limit >> 2)
+            && _policy.WeightedSize < Maximum - (Maximum >> 2)
+        )
+        {
+            if (_repeatSampling != RepeatSampling.ExpirationHeadroom)
+                _repeatSampling = RepeatSampling.ExpirationHeadroom;
+        }
+        else if (_repeatSampling == RepeatSampling.ExpirationHeadroom)
+            UpdateRepeatSamplingLocked();
     }
 
     private void UpdateRepeatSamplingLocked()
     {
-        if (_unitWeight || _policy.SampleRepeats == (_repeatSampling == RepeatSampling.Turnover))
+        if (
+            _repeatSampling != RepeatSampling.ExpirationHeadroom
+            && (
+                _unitWeight || _policy.SampleRepeats == (_repeatSampling == RepeatSampling.Turnover)
+            )
+        )
             return;
         _repeatSampling =
-            _policy.SampleRepeats ? RepeatSampling.Turnover
+            _unitWeight ? RepeatSampling.None
+            : _policy.SampleRepeats ? RepeatSampling.Turnover
             : _pendingAccesses.ExpandedForContention ? RepeatSampling.WhileDraining
             : RepeatSampling.None;
     }
@@ -1270,6 +1444,7 @@ internal sealed class WindowTinyLfuEnginePolicy : IDisposable
 
     private void ResetPolicyLocked(PolicyOwner? owner = null)
     {
+        Volatile.Write(ref _directReader, 0);
         _recent = null;
         _nextRecent = 0;
         _protectedReads = null;
@@ -1322,8 +1497,9 @@ internal sealed class WindowTinyLfuEnginePolicy : IDisposable
             }
             // A saturated counter or lost CAS can reach the ordinary ring.
             // Consume its completed hits but keep a protected slot armed.
-            int hits = 1;
             int stamp = token.Observed;
+            // Give a repeat credit without replaying every deferred hit.
+            int hits = stamp is > 0 and <= PolicyEntry.MaxDeferredRenewals ? 2 : 1;
             if (stamp < 0)
             {
                 int next =
@@ -1359,16 +1535,7 @@ internal sealed class WindowTinyLfuEnginePolicy : IDisposable
         // Keep indexed traversal: foreach over IReadOnlyList allocates an interface enumerator during policy maintenance.
         // ReSharper disable once ForCanBeConvertedToForeach
         for (int index = 0; index < changed.Count; index++)
-        {
-            try
-            {
-                ProcessVictim(changed[index]);
-            }
-            catch (Exception exception)
-            {
-                firstFailure ??= exception;
-            }
-        }
+            ProcessVictim(changed[index], ref firstFailure);
 
         if (firstFailure is not null)
         {
@@ -1376,18 +1543,35 @@ internal sealed class WindowTinyLfuEnginePolicy : IDisposable
         }
     }
 
+    private void ProcessVictim(PolicyNode<PolicyEntry> node, ref Exception? firstFailure)
+    {
+        try
+        {
+            ProcessVictim(node);
+        }
+        catch (Exception exception)
+        {
+            firstFailure ??= exception;
+        }
+    }
+
     private void ProcessVictim(PolicyNode<PolicyEntry> node)
+    {
+        if (DetachVictim(node) is { } victim)
+            _evicted(victim);
+    }
+
+    private PolicyEntry? DetachVictim(PolicyNode<PolicyEntry> node)
     {
         UpdateRepeatSamplingLocked();
         PolicyEntry token = node.Value;
         // The callback for an old victim can run after the same token
         // has been re-admitted. Both the node and the latest intent matter.
         if (!ReferenceEquals(token.Node, node))
-            return;
+            return null;
         _protectedReads?.Forget(token);
         token.Node = null;
-        if (token.PendingPolicyWrites == 0)
-            _evicted(token);
+        return token.PendingPolicyWrites == 0 ? token : null;
     }
 
     private void ProcessBoth(

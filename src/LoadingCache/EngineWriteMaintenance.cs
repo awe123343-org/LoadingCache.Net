@@ -19,19 +19,25 @@ internal sealed partial class CacheEngine<TKey, TValue>
             _policy.FlushWrites();
     }
 
-    internal void CleanUp()
+    internal void CleanUp() => CleanUpCore(assistExpiration: false);
+
+    private void CleanUpCore(bool assistExpiration)
     {
         ThrowIfDisposed();
         using SynchronousEvictionScope evictionScope = BeginSynchronousEvictionScope();
+        bool more;
         lock (_gate)
         {
             ThrowIfDisposedLocked();
             FlushPolicyChanges();
             CleanUpCollectedReferencesLocked();
-            AdvanceExpirationLocked();
+            more = CleanUpExpirationLocked();
 
             _policy.RequestReadDrain(explicitCleanup: true);
         }
+
+        if (assistExpiration && more)
+            ContinueFixedExpiration();
 
         MaintenanceCleanupResult cleanup = _maintenanceCoordinator.CleanUp();
         if (cleanup.FallbackRequired)

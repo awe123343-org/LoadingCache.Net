@@ -62,6 +62,56 @@ public sealed class FrequencySketchRegressionTests
     }
 
     [Test]
+    public void SevereShrinkAndRefillRetainEverySurvivingCounter()
+    {
+        const uint seed = 0x3C8F2215;
+        const int large = 32768;
+        var actual = new FrequencySketch(seed);
+        var expected = new UnpackedSketch(seed);
+        var touched = new HashSet<uint>();
+        uint random = seed;
+        int step = 0;
+
+        // Start dense, age away the old population, then fill the same
+        // address space before changing the hash mask by growing past it.
+        foreach (
+            var (capacity, count) in new[]
+            {
+                (large, large),
+                (16, 2048),
+                (large, 8192),
+                (8, 1024),
+                (2 * large, 8192),
+            }
+        )
+        {
+            actual.EnsureCapacity(capacity, residentCount: large);
+            expected.EnsureCapacity(capacity);
+            int before = expected.ResetCount;
+            for (int i = 0; i < count; i++, step++)
+            {
+                random = unchecked(random * 1664525u + 1013904223u);
+                uint hash = i % 5 == 0 ? ProbeHashes[i % ProbeHashes.Length] : random;
+                int hits = 1 + (int)(random >> 30);
+                touched.Add(hash);
+                actual.IncrementMany(hash, hits);
+                for (int n = 0; n < hits; n++)
+                    expected.Increment(hash);
+                if (i % 97 == 0 || i == count - 1)
+                    AssertEquivalent(actual, expected, hash, step);
+            }
+            if (capacity < large)
+                (expected.ResetCount - before).Should().BeGreaterThan(4);
+            foreach (uint hash in touched)
+            {
+                int frequency = expected.Frequency(hash);
+                if (actual.Frequency(hash) != frequency)
+                    AssertEquivalent(actual, expected, hash, step);
+            }
+        }
+    }
+
+    [Test]
     public void UninitializedIncrementsDoNotCreateCounters()
     {
         FrequencySketch actual = new(uint.MaxValue);

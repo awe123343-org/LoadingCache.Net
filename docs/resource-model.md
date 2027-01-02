@@ -22,16 +22,22 @@ Let N be the size bound or the resident-count limit for a weighted cache, W the 
 A sparse frequency sketch starts with a dictionary of 64-byte blocks
 when the table exceeds 8,192 words and residency is below one entry
 per 32 blocks. The first increment after the dictionary reaches that
-threshold copies occupied blocks into the dense table. Both use the
-same mask and sample count. The dense table holds at most 2²⁰ words
-(8 MiB of counters) and can briefly coexist with the sparse blocks.
+threshold normally copies occupied blocks into the dense table. If
+the sample shrinks to at most 1/12 of the number of blocks, aging
+can copy a dense table back to sparse storage once at most 1/16 of
+the blocks still contain evidence. In that regime the threshold to
+go dense is 1/4 to make room for new samples. Both representations
+use the same mask and sample count. The dense table holds at most
+2²⁰ words (8 MiB of counters) and can briefly coexist with the sparse
+blocks. A size reduction alone does not force an immediate copy.
 
 ## Publication overshoot
 
 [Independent writers](adr/0019-independent-key-writes.md), including
 [timed, weighted and observed caches](adr/0020-latest-state-policy.md), use a fixed
 number of key stripes D. A stripe's journal is allocated on its first failed attempt
-at inline maintenance. With initial size N, the total budget B is the
+at inline maintenance. A return to inline writes keeps that ring for
+the next burst. With initial size N, the total budget B is the
 largest power of two at most N / 32, clamped to [256, 2048]. The budget
 is fixed at construction. Examples are 256 slots for 1,024 entries and
 2,048 for 65,536 entries. There is no capacity allotment for an individual
@@ -41,13 +47,18 @@ two changes each can specify a smaller power of two.
 For P logical processors, D is
 `max(16, min(B/32, 64, 4 * ceilPowerOfTwo(P)))`. On a ten-core machine
 D is 16 at N = 1,024 and 64 at N = 65,536. This divides the same B
-among more writers. Each journal has B / D slots. A publisher checks
+among more writers. The nominal share J is B / D. A publisher checks
 for one or two slots under the key lock before changing membership.
 A stripe without a journal has at most one such publisher and no queued work.
 The consumer and producers together retain at most B changes.
 
-Journals smaller than 32 slots reserve half for writers during replay.
-Larger journals share all slots between replay and producers. A batch
+Below J = 32 each ring holds J references and reserves half for writers
+during replay. Larger rings hold 2J references each, up to 2B references
+across the cache. The additional B references cost at most 16 KiB on
+64-bit systems. Each producer has 3J/4 dedicated slots. The other B/4
+slots form a shared budget claimed in chunks of J/8. The physical
+array sizes can grow without increasing the number of retained changes.
+A batch
 can capture up to B changes. These slots remain charged through victim
 retirement. A quarter-full producer can help and a full producer must
 wait or help after releasing the stripe. On larger journals a voluntary
@@ -63,7 +74,7 @@ locks. It completes the lists before releasing the policy lock.
 Synchronous eviction delivery holds one captured event per victim until
 the operation dispatches its callbacks. A nested callback has a separate
 batch. In an untimed size cache with only an eviction listener, a
-buffered stripe that no longer recycles entries can hold the retired
+buffered stripe with recycling suspended can hold the retired
 entries themselves. Voluntary replay stops after collecting twice the
 journal budget, plus the rest of the current batch. At most 6,144
 identities per delivery can use this storage, including during a
@@ -132,6 +143,13 @@ prefix before changing the policy maximum. Concurrent admissions may
 remain pending after it returns. User code can also introduce new work.
 Only quiescent cleanup establishes the final capacity bound.
 
+The resize pass links selected victims through detached policy nodes
+and consumes them in selection order after updating the limits. This
+takes constant auxiliary storage for victim references. It still pays
+for index compaction and any queued listener notifications. The link
+is removed before each retirement so the next generation, a batch of
+victims or an eviction callback can safely use the same field.
+
 The directory starts with D slots for independent writers and 17 for
 coordinated writers. Growth targets about 75% occupancy. Independent
 writers share one flat table. They spend local budgets derived from free
@@ -164,7 +182,9 @@ On Workstation GC, each eligible stripe can retain up to
 `min(B/D, floor(N/(8*D)))` empty entries after eviction. The initial count
 limit sets this budget. It stays zero below 128 entries and the aggregate
 is at most one eighth of N. These entries carry no key, value, task
-or flight. A fixed-expiry spare has no write or access slot.
+or flight. A fixed-expiry spare has no write or access slot. A variable
+spare has no wheel slot or pending visit. Resetting the timer fields
+requires both wheel retirement and an exclusive generation claim.
 Clear and disposal drop the lists. The generation shares the
 word used for pending writes in the coordinated FIFO. A task, deferred
 trim, shared flight or ordinary read ring can force permanent identity.
@@ -183,6 +203,10 @@ The opt-in coarse TTL check adds one shared clock and one process-wide backgroun
 TTL and TTI share one reference slot per indexed entry. The array
 starts at 16 slots on first use and doubles when full. At capacity S,
 each configured clock has a tree of 2 × S / 16 nullable timestamps.
+Each group of 16 also has two shared 32-bit fields, a count and a link
+to another group with room. Together they cost 0.5 byte per slot, or
+32 KiB at 65,536 slots. Removal fills a hole within its group. An
+explicit shrink repacks all occupied groups.
 The index also covers a limit of `TimeSpan.MaxValue` so a later shrink
 can take effect immediately. Removal clears the vacated slot. Arrays
 can retain their high-water capacity until clear or disposal. An explicit
@@ -201,13 +225,14 @@ and limits submitted to the timer. A successful arm can allocate a new
 confirmation. Later publications reuse it without allocating a timer
 or a confirmation per key.
 
-Expiration normally budgets 128 candidates per pass. A fixed index
-with a due root during journal replay allows the larger of the captured
-count and half the capacity of each contributing stripe, clamped to
+Standalone expiration passes budget 128 candidates. An inline write
+starts with eight and can spend the balance of 128 if the publication
+would exceed either limit. Journal replay allows the larger of the
+captured count and J/2 for each contributing stripe, clamped to
 128–2,048 candidates in total. The policy owner reads each captured
-cursor pair at most once for this
-calculation. Each group holds up to 16 slots. A stale group consumes
-one unit. Separately, read maintenance without journal writes can repair
+cursor pair at most once for this calculation. Each fixed group holds
+up to 16 slots. A stale group consumes one unit. The variable wheel
+uses slices of at most 128 visits. Separately, read maintenance without journal writes can repair
 up to 16 groups per configured clock, stopping at the first accurate
 minimum. This repair allocates no storage and performs no retirement.
 Variable expiry spends the budget on wheel nodes. Without a

@@ -10,9 +10,10 @@ public sealed class EntryDirectoryTests
     private static readonly TimeSpan Watchdog = TimeSpan.FromSeconds(10);
 
     [Test]
-    [Arguments(false)]
-    [Arguments(true)]
-    public void AColdStreamReusesOnlyRetiredMappingsAndClearResetsItsEvidence(bool timed)
+    [Arguments("size")]
+    [Arguments("write")]
+    [Arguments("variable")]
+    public void AColdStreamReusesOnlyRetiredMappingsAndClearResetsItsEvidence(string kind)
     {
         const int capacity = 4096;
         bool reused = false;
@@ -21,7 +22,8 @@ public sealed class EntryDirectoryTests
             new CacheEngineOptions<int, int>
             {
                 MaximumSize = capacity,
-                ExpireAfterWrite = timed ? TimeSpan.FromHours(1) : null,
+                ExpireAfterWrite = kind == "write" ? TimeSpan.FromHours(1) : null,
+                Expiry = kind == "variable" ? new Lifetime(TimeSpan.FromHours(1)) : null,
                 TestHooks = new()
                 {
                     BeforeEntryPublicationCommit = item =>
@@ -567,10 +569,11 @@ public sealed class EntryDirectoryTests
     }
 
     [Test]
-    [Arguments(false)]
-    [Arguments(true)]
-    public async Task ReusedFixedDeadlineRejectsAnOldReaderAndExpiresOnlyAtTheNewTime(
-        bool afterAccess,
+    [Arguments("write")]
+    [Arguments("access")]
+    [Arguments("variable")]
+    public async Task ReusedDeadlineRejectsAnOldReaderAndExpiresOnlyAtTheNewTime(
+        string kind,
         CancellationToken cancellationToken
     )
     {
@@ -585,9 +588,10 @@ public sealed class EntryDirectoryTests
                 MaximumSize = 1,
                 Comparer = comparer,
                 TimeProvider = clock,
-                ExpireAfterWrite = afterAccess ? null : duration,
-                ExpireAfterAccess = afterAccess ? duration : null,
-                SupportsRefresh = !afterAccess,
+                ExpireAfterWrite = kind == "write" ? duration : null,
+                ExpireAfterAccess = kind == "access" ? duration : null,
+                Expiry = kind == "variable" ? new Lifetime(duration) : null,
+                SupportsRefresh = kind == "write",
                 TestHooks = new LoadingCacheTestHooks
                 {
                     SpareCapacity = 1,
@@ -1073,6 +1077,16 @@ public sealed class EntryDirectoryTests
                 RecordStatistics = true,
             }
         );
+
+    private sealed class Lifetime(TimeSpan duration) : IExpiry<int, int>
+    {
+        public TimeSpan ExpireAfterCreate(int key, int value, TimeSpan currentDuration) => duration;
+
+        public TimeSpan ExpireAfterUpdate(int key, int value, TimeSpan currentDuration) => duration;
+
+        public TimeSpan ExpireAfterRead(int key, int value, TimeSpan currentDuration) =>
+            currentDuration;
+    }
 
     private sealed class CollisionComparer(int hash = -17) : IEqualityComparer<int>
     {

@@ -116,6 +116,7 @@ internal static class MixedTraffic
             gen2 = 0;
         long allocated = 0;
         long[] lookups = new long[offered];
+        long[] beforeOrigin = new long[offered];
         long[] originOverlap = new long[offered];
         bool[] immediate = new bool[offered];
         int count = 0;
@@ -142,6 +143,9 @@ internal static class MixedTraffic
                 {
                     Interlocked.Increment(ref count);
                     lookups[index] = finish - start;
+                    // A joiner can arrive during the fetch or after it ends.
+                    // Partition this request using the same four timestamps.
+                    beforeOrigin[index] = Math.Clamp(result.Started - start, 0, finish - start);
                     originOverlap[index] = Math.Max(
                         0,
                         Math.Min(finish, result.Finished) - Math.Max(start, result.Started)
@@ -211,6 +215,7 @@ internal static class MixedTraffic
                     gen2,
                     bytes,
                     lookups,
+                    beforeOrigin,
                     originOverlap,
                     immediate,
                     frequency = Stopwatch.Frequency,

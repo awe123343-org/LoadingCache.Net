@@ -9,6 +9,35 @@ public sealed class SynchronousEvictionRaceTests
     private static readonly TimeSpan Timeout = TimeSpan.FromSeconds(10);
 
     [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task FreshPublicationDeliversItsOwnEvictionAfterKeyRelease(bool load)
+    {
+        var notifications = new ConcurrentQueue<int>();
+        var mutation = new ReentrantMutation();
+        using var cache = CacheBuilder
+            .CreateWeighted<int, int>(1, 1024, static (key, _) => key == 0 ? 1 : 2)
+            .EvictionListener(notification =>
+            {
+                notifications.Enqueue(notification.Key);
+                if (notification.Key == 1)
+                    mutation.Invoke();
+            })
+            .BuildLoading(static key => key);
+        mutation.Cache = cache;
+        cache.Put(0, 0);
+        cache.Clear();
+        if (load)
+            cache.Get(1).Should().Be(1);
+        else
+            cache.Put(1, 1);
+
+        mutation.Finished.Should().BeTrue();
+        await mutation.Pending.WaitAsync(Timeout);
+        notifications.Should().Equal(1, 2);
+    }
+
+    [Test]
     public async Task ConcurrentRemovalsEachWaitForTheirOwnCallback()
     {
         await using var first = new BlockingTestHook(Timeout);

@@ -76,8 +76,12 @@ internal sealed class FrequencySketch
         Volatile.Write(ref _blockCount, blocks);
     }
 
-    // Only the policy owner accesses counters. Limit both temporary
-    // storage and the copy to one block per 32 in the final array.
+    // A small sample can outlive a large table after SetMaximum. Allow
+    // room for surviving counters and subsequent samples before growing
+    // dense again. The hash mask and sample are independent of storage.
+    private bool SmallSample => SampleSize <= _blockCount / 12;
+
+    // Only the policy owner accesses counters.
     [MethodImpl(MethodImplOptions.NoInlining)]
     private ref Block GetPartialBlock(uint hash, bool insert)
     {
@@ -85,7 +89,8 @@ internal sealed class FrequencySketch
         var partial = _partial!;
         if (!insert)
             return ref CollectionsMarshal.GetValueRefOrNullRef(partial, index);
-        if (partial.Count < _blockCount / SparseDivisor)
+        int limit = SmallSample ? _blockCount / 4 : _blockCount / SparseDivisor;
+        if (partial.Count < limit)
             return ref CollectionsMarshal.GetValueRefOrAddDefault(partial, index, out _);
 
         var table = new Block[_blockCount];
@@ -209,23 +214,93 @@ internal sealed class FrequencySketch
         return delta;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private void Reset()
     {
         long oddCounters = 0;
         if (_table is { } table)
         {
-            for (int i = 0; i < table.Length; i++)
-                oddCounters += Halve(ref table[i]);
+            if (Vector.IsHardwareAccelerated && Unsafe.SizeOf<Block>() % Vector<byte>.Count == 0)
+                oddCounters = HalveDense(table);
+            else
+                for (int i = 0; i < table.Length; i++)
+                    oddCounters += Halve(ref table[i]);
+            if (SmallSample)
+                TryCompact(table);
         }
         else if (_partial is { } partial)
         {
             foreach (int key in partial.Keys)
-                oddCounters += Halve(ref CollectionsMarshal.GetValueRefOrNullRef(partial, key));
+            {
+                ref Block block = ref CollectionsMarshal.GetValueRefOrNullRef(partial, key);
+                oddCounters += Halve(ref block);
+                if (Empty(ref block))
+                    partial.Remove(key);
+            }
         }
 
         SampleCount = Math.Max(0, (SampleCount - (oddCounters >> 2)) >> 1);
     }
 
+    // Add at most 15 low bits per four-bit counter before reducing.
+    // Each byte then sums to at most 30, each half word to 60, and
+    // even the final horizontal sum cannot exceed 2^24 counters.
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static long HalveDense(Block[] table)
+    {
+        var words = MemoryMarshal.Cast<Block, Vector<uint>>(table);
+        var lowBits = new Vector<uint>(0x11111111);
+        var shifted = new Vector<uint>(0x77777777);
+        var nibbles = new Vector<uint>(0x0F0F0F0F);
+        var bytes = new Vector<uint>(0x00FF00FF);
+        var totals = Vector<uint>.Zero;
+        for (int i = 0; i < words.Length; )
+        {
+            int end = Math.Min(i + CounterMask, words.Length);
+            var odd = Vector<uint>.Zero;
+            do
+            {
+                var word = words[i];
+                odd += word & lowBits;
+                words[i++] = (word >> 1) & shifted;
+            } while (i < end);
+            var pairs = (odd & nibbles) + ((odd >> 4) & nibbles);
+            var groups = (pairs & bytes) + ((pairs >> 8) & bytes);
+            totals += (groups & new Vector<uint>(0xFFFF)) + (groups >> 16);
+        }
+        return Vector.Sum(totals);
+    }
+
+    // The four-bit counters shed their old population in a few resets.
+    // Copy only blocks that still contain evidence. An early exit bounds
+    // the extra work while the original population remains dense.
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private void TryCompact(Block[] table)
+    {
+        int count = 0;
+        for (int i = 0; i < table.Length; i++)
+            if (!Empty(ref table[i]) && ++count > table.Length / 16)
+                return;
+
+        try
+        {
+            var partial = new Dictionary<int, Block>(count + (int)SampleSize);
+            for (int i = 0; i < table.Length; i++)
+                if (!Empty(ref table[i]))
+                    partial.Add(i, table[i]);
+            _partial = partial;
+            _table = null;
+        }
+        catch (OutOfMemoryException)
+        {
+            // Compaction is optional. The dense counters have already aged.
+        }
+    }
+
+    private static bool Empty(ref Block b) =>
+        (b[0] | b[1] | b[2] | b[3] | b[4] | b[5] | b[6] | b[7]) == 0;
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private static long Halve(ref Block block)
     {
         long odd = 0;

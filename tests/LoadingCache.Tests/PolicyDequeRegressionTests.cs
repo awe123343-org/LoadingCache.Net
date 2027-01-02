@@ -6,6 +6,87 @@ namespace LoadingCache.Tests;
 public sealed class PolicyDequeRegressionTests
 {
     [Test]
+    public void ResizingPreservesTheOrderOfCountAndWeightVictims()
+    {
+        const int count = 512;
+        var ordinary = new WindowTinyLfuPolicy<int>(2048, maximumCount: count);
+        var resized = new WindowTinyLfuPolicy<int>(2048, maximumCount: count);
+        foreach (var policy in new[] { ordinary, resized })
+        {
+            for (int i = 0; i < count; i++)
+            {
+                var node = new PolicyNode<int>.Standalone(i, 1 + i % 4, (uint)i);
+                policy.Add(node);
+                if (i % 3 == 0)
+                    policy.RecordAccess(node);
+            }
+        }
+
+        var byCount = ordinary.SetMaximumCount(300);
+        var byWeight = ordinary.SetMaximum(60);
+        byCount.Should().NotBeEmpty();
+        byWeight.Should().NotBeEmpty();
+        var victims = new WindowTinyLfuPolicy<int>.ResizeVictims();
+        resized.SetMaximumCount(300, victims);
+        resized.SetMaximum(60, victims);
+        foreach (var expected in byCount.Concat(byWeight))
+        {
+            var removed = victims.Take()!;
+            removed.Value.Should().Be(expected.Value);
+            removed.Previous.Should().BeNull();
+            removed.Next.Should().BeNull();
+            removed.Queue.Should().Be(PolicyQueue.Retired);
+        }
+        victims.Take().Should().BeNull();
+        resized.WeightedSize.Should().Be(ordinary.WeightedSize);
+        resized.ResidentCount.Should().Be(ordinary.ResidentCount);
+    }
+
+    [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public void AFailedRetirementDuringResizeDoesNotStrandTheRestOfTheBatch(bool weighted)
+    {
+        const int capacity = 128;
+        var failure = new InvalidOperationException("first");
+        List<PolicyEntry> seen = [];
+        bool linked = false;
+        var gate = new object();
+        using var policy = new WindowTinyLfuEnginePolicy(
+            capacity,
+            capacity,
+            token =>
+            {
+                seen.Add(token);
+                linked |= token.Next is not null;
+                if (seen.Count == 1)
+                    throw failure;
+                if (seen.Count == 2)
+                    throw new InvalidOperationException("second");
+            },
+            static () => false,
+            null,
+            null,
+            readStripeCount: 1,
+            readStripeCapacity: 16,
+            coordinationGate: gate,
+            unitWeight: !weighted
+        );
+        lock (gate)
+            for (int i = 0; i < capacity; i++)
+                policy.Reconcile(new PolicyEntry((uint)i), false);
+
+        Action shrink = () => policy.SetMaximum(16, weighted);
+        shrink.Should().Throw<InvalidOperationException>().Which.Should().BeSameAs(failure);
+        linked.Should().BeFalse();
+        seen.Should().HaveCount(capacity - 16).And.OnlyHaveUniqueItems();
+        seen.Should().OnlyContain(entry => entry.Next == null && entry.Node == null);
+        policy.WeightedSize.Should().Be(16);
+        policy.SetMaximum(32, weighted);
+        policy.ResidentCount.Should().Be(16);
+    }
+
+    [Test]
     [MatrixDataSource]
     public void OnlySustainedReuseCanDisplaceAnOldProtectedSet(
         [Matrix(false, true)] bool unitWeight,
@@ -85,6 +166,58 @@ public sealed class PolicyDequeRegressionTests
             policy.AssertInvariants();
             return victims;
         }
+    }
+
+    [Test]
+    [MatrixDataSource]
+    public void FailedChallengesNeedWindowReuseAndAnIdleProtectedSet(
+        [Matrix(0, 1024, 2048)] int maximumWeight,
+        [Matrix(false, true)] bool reuseWindow,
+        [Matrix(false, true)] bool reuseProtected
+    )
+    {
+        const int capacity = 1024;
+        // Zero selects size only. At twice the budget the resident limit
+        // applies first, so no weight needs to move out of protected.
+        bool bySize = maximumWeight == 0;
+        var policy = new WindowTinyLfuPolicy<int>(
+            bySize ? capacity : maximumWeight,
+            maximumCount: capacity,
+            unitWeight: bySize,
+            seed: 319
+        );
+        PolicyNode<int> NewNode(int id) =>
+            new PolicyNode<int>.Standalone(id, 1, unchecked((uint)id * 0x9E3779B9u));
+
+        for (int key = 0; key < capacity; key++)
+            policy.Add(NewNode(key));
+        var protectedSet = policy.Snapshot(false, capacity / 2);
+        foreach (var node in protectedSet)
+            policy.RecordAccess(node, 4);
+        protectedSet.Should().OnlyContain(n => n.Queue == PolicyQueue.Protected);
+
+        // Give each incoming key evidence of an earlier miss. Keep
+        // probation hits out of the trace so ordinary promotions cannot
+        // demote the old protected set or trigger the other turnover rule.
+        for (int step = 0; step < 8 * capacity; step++)
+        {
+            var incoming = NewNode(capacity + step);
+            policy.RecordMiss(incoming.Hash);
+            if (bySize)
+                policy.AdmitOne(incoming);
+            else
+                policy.Add(incoming);
+            if (reuseWindow && step % 128 == 0)
+                policy.RecordAccess(incoming);
+            if (reuseProtected && step % 2 == 0)
+                policy.RecordAccess(protectedSet[(step / 2) % protectedSet.Count]);
+        }
+
+        protectedSet
+            .Any(n => !n.IsAlive)
+            .Should()
+            .Be(reuseWindow && !reuseProtected && maximumWeight <= capacity);
+        policy.AssertInvariants();
     }
 
     [Test]

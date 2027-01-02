@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Runtime.ExceptionServices;
 using LoadingCache.Expiration;
 
@@ -67,7 +68,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
                 {
                     if (_disposed != 0)
                         return;
-                    AdvanceExpirationLocked();
+                    CleanUpExpirationLocked();
                     delay = GetTimerDelay(_expirationWheel!);
                 }
                 ArmExpirationTimer(timer, delay);
@@ -287,7 +288,7 @@ internal sealed partial class CacheEngine<TKey, TValue>
                 Volatile.Write(ref _expirationTimerRearmRequested, 0);
                 try
                 {
-                    CleanUp();
+                    CleanUpCore(assistExpiration: pass == 0);
                 }
                 catch (ObjectDisposedException)
                 {
@@ -307,6 +308,34 @@ internal sealed partial class CacheEngine<TKey, TValue>
             {
                 RequestExpirationTimer(refreshBounds: true);
             }
+        }
+    }
+
+    // An overdue fixed alarm costs another timer tick. Amortize that wait
+    // across a short idle burst without enlarging a critical section or
+    // delaying delivery of a batch of removal callbacks.
+    private void ContinueFixedExpiration()
+    {
+        if (_fixedAlarm is null || _observesRemovals || _onValueRetired is not null)
+            return;
+
+        const int extraSlices = 16;
+        long start = Stopwatch.GetTimestamp();
+        for (int i = 0; i < extraSlices; i++)
+        {
+            if (Volatile.Read(ref _capacityWaiters) != 0 || !Monitor.TryEnter(_gate))
+                return;
+            try
+            {
+                if (_disposed != 0 || !CleanUpExpirationLocked(opportunistic: true))
+                    return;
+            }
+            finally
+            {
+                Monitor.Exit(_gate);
+            }
+            if (Stopwatch.GetElapsedTime(start) >= TimeSpan.FromMicroseconds(250))
+                return;
         }
     }
 

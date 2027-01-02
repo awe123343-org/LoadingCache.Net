@@ -36,16 +36,22 @@ the existing sample counters. The [matched replay](../benchmarks/foundation-0.7/
 isolates its effect from executor delays and temporary occupancy.
 
 Separate the **mapping's identity** from the **storage that holds it**.
-An ordinary entry has a permanent identity. On Workstation GC, untimed
-size- or weight-bounded striped mappings with atomic strong keys and values can
-start with a generation. This applies to an uncontested new put or a
-private synchronous load. A generation never wraps. A timer, weak
-reference, ownership callback, coordinated FIFO,
-bulk group or initially shared flight never enters this protocol.
+An ordinary entry has a permanent identity. A striped mapping with
+atomic strong keys and values can start with a generation. This applies
+to an uncontested new put or a private synchronous load, including
+fixed expiration and, in 0.9.5, variable expiration. A generation never
+wraps. Automatic refresh, prompt variable scheduling, weak references,
+ownership callbacks, a coordinated FIFO, bulk loading or an initially
+shared flight exclude reuse.
 The application selects its own GC. In 0.9.1 Server GC used permanent
 identities because recycling under contention cost more than it saved in
 collections. In 0.9.2 a [cold stream](../concurrency.md#atomic-resident-and-fixed-write-reads)
-can reuse storage until the stripe switches to a journal.
+can reuse storage until the stripe switches to a journal. In 0.9.5 the
+policy owner can return an idle stripe to inline publication after four
+consecutive cold batches without a refill. Each batch also requires zero
+recorded hits in the current adaptation sample. A cold window alone
+can hide a hot set in probation or protected. Changing replay timing
+during that mix can [displace useful keys](../benchmarks/runtime-0.9.5/README.md#why-look-beyond-the-window).
 
 ### Repeated reads of established keys
 
@@ -83,6 +89,10 @@ or frequency change. It cannot delay visibility, expiry or hit counters.
    its compare-exchange succeeds or it probes again. A shared waiter
    and a deferred memory-pressure candidate also retain the entry under
    key ownership. A retained entry never returns to the spare list.
+   A timed read retains the identity before checking its deadline.
+   The wheel retains every identity in a detached batch before visiting
+   the first timer. A nested eviction can otherwise republish storage
+   that a later visit in this batch still names.
 3. A recent hit compares the generation as part of the counter CAS.
    A late read cannot increment the next mapping's count. An ordinary
    ring offer retains the exact identity first. A lost observation is

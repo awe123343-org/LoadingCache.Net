@@ -12,15 +12,21 @@ internal sealed partial class CacheEngine<TKey, TValue>
     // can detach the entry, so both counts outlive membership.
     private readonly bool _deferSyncFlight;
     private readonly bool _deferAsyncFlight;
+    private readonly bool _publishUnderKey;
 
     private Flight JoinPendingLocked(Entry entry) => entry.Flight ?? SharePrivateLoadLocked(entry);
 
-    private void StartPrivateLoadLocked(Entry entry)
+    private Entry InstallPrivateLocked(TKey key, uint hash, bool asynchronous)
     {
-        var stripe = ForHash(entry.Hash);
+        var entry = RentEntry(key, hash);
+        entry.InitializePolicyHash(hash);
+        entry.StartPrivateLoad(asynchronous);
+        _entries.Insert(entry);
+        var stripe = ForHash(hash);
         stripe.Reserved++;
         stripe.Running++;
         stripe.Executing++;
+        return entry;
     }
 
     // Transfer the running permit. No waiter may start the loader again.
@@ -236,11 +242,22 @@ internal sealed partial class CacheEngine<TKey, TValue>
         long start
     )
     {
-        // A striped publication with no handoff completes under the key.
-        // Reserve room for publication and for removal on rollback.
-        if (!HasKeyStripes || _fixedAlarm is not null || _evictionListener is not null)
-            return CompleteWithDelivery(entry, value, weight, timestamp, duration, start);
+        // Either route validates the identity under the key after the loader returns.
+        return _publishUnderKey
+            ? CompleteUnderKey(entry, value, weight, timestamp, duration, start)
+            : CompleteWithDelivery(entry, value, weight, timestamp, duration, start);
+    }
 
+    // Reserve room for publication and for removal on rollback.
+    private Flight? CompleteUnderKey(
+        Entry entry,
+        TValue value,
+        long weight,
+        long timestamp,
+        TimeSpan duration,
+        long start
+    )
+    {
         Flight shared;
         uint hash = entry.Hash;
         using (EnterKey(hash, 2))
