@@ -1,0 +1,129 @@
+--- a/src/LoadingCache/LoadChainContext.cs
++++ b/src/LoadingCache/LoadChainContext.cs
+@@ -1,29 +1,39 @@
+ namespace LoadingCache;
+
+-// An AsyncLocal slot identifies one cache. A captured context holds the slot
+-// and its keys. Neither the slot nor its values refer back to this object,
+-// the comparer or the cache.
++internal abstract class LoaderFrame(object owner, object? parent)
++{
++    internal static readonly AsyncLocal<object?> Flow = new();
++    internal object Owner { get; } = owner;
++    internal object? Parent { get; } = parent;
++}
++
+ internal sealed class LoadChainContext<TKey>(IEqualityComparer<TKey> comparer)
+     where TKey : notnull
+ {
+-    private readonly AsyncLocal<object?> _flow = new();
+-
+-    internal object? Current => _flow.Value;
++    private readonly object _tag = new();
++    private static AsyncLocal<object?> Flow => LoaderFrame.Flow;
++    internal object? Current
++    {
++        get
++        {
++            var f = Flow.Value as LoaderFrame;
++            while (f is not null && f.Owner != _tag)
++                f = f.Parent as LoaderFrame;
++            return f;
++        }
++    }
+
+     internal Scope Enter(TKey key)
+     {
+-        object? parent = Current;
++        object? parent = Flow.Value;
+         if (parent is not null && Contains(key, parent))
+             throw RecursiveLoad();
+
+-        // The root key needs no link. Only nesting within the same cache
+-        // needs a parent. Other cache slots flow with the execution context.
+-        object value = parent is null && key is not Frame ? key : new Single(key, parent);
+-        return Push(value, parent);
++        return Push(new Single(_tag, key, parent), parent);
+     }
+
+     internal Scope EnterBulk(TKey[] keys, BulkKeyIndex<TKey> index)
+     {
+-        object? parent = Current;
++        object? parent = Flow.Value;
+         // A helper can start this flight from a different logical parent.
+         // Validate every owned key before installing the new context.
+@@ -32,5 +42,5 @@
+                 if (Contains(key, parent))
+                     throw RecursiveLoad();
+-        return Push(new Bulk(keys, index, parent), parent);
++        return Push(new Bulk(_tag, keys, index, parent), parent);
+     }
+
+@@ -40,9 +50,9 @@
+         );
+
+-    private Scope Push(object value, object? parent)
++    private static Scope Push(object value, object? parent)
+     {
+         var outer = ExecutionContext.Capture();
+-        _flow.Value = value;
+-        return new Scope(_flow, outer, ExecutionContext.Capture(), parent);
++        Flow.Value = value;
++        return new Scope(Flow, outer, ExecutionContext.Capture(), parent);
+     }
+
+@@ -69,6 +79,11 @@
+     private bool Contains(TKey key, object? value)
+     {
+-        while (value is Frame frame)
++        while (value is LoaderFrame frame)
+         {
++            if (frame.Owner != _tag)
++            {
++                value = frame.Parent;
++                continue;
++            }
+             if (
+                 frame is Bulk group
+@@ -79,5 +94,5 @@
+             value = frame.Parent;
+         }
+-        return value is not null && comparer.Equals((TKey)value, key);
++        return false;
+     }
+
+@@ -85,19 +100,19 @@
+     {
+         object? value = Current;
+-        while (value is Frame frame)
++        while (value is LoaderFrame frame)
+         {
++            if (frame.Owner != _tag)
++            {
++                value = frame.Parent;
++                continue;
++            }
+             if (frame is Bulk group ? group.Overlaps(keys) : keys.ContainsKey(((Single)frame).Key))
+                 return true;
+             value = frame.Parent;
+         }
+-        return value is not null && keys.ContainsKey((TKey)value);
++        return false;
+     }
+
+-    private abstract class Frame(object? parent)
+-    {
+-        internal object? Parent { get; } = parent;
+-    }
+-
+-    private sealed class Single(TKey key, object? parent) : Frame(parent)
++    private sealed class Single(object owner, TKey key, object? parent) : LoaderFrame(owner, parent)
+     {
+         internal TKey Key { get; } = key;
+@@ -106,5 +121,5 @@
+     // The active group owns the index. A captured context must still see
+     // all siblings after collection without rooting a user comparer.
+-    private sealed class Bulk(TKey[] keys, BulkKeyIndex<TKey> index, object? parent) : Frame(parent)
++    private sealed class Bulk(object owner, TKey[] keys, BulkKeyIndex<TKey> index, object? parent) : LoaderFrame(owner, parent)
+     {
+         private readonly WeakReference<BulkKeyIndex<TKey>> _index = new(index);

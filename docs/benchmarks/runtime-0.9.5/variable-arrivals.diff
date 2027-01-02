@@ -1,0 +1,105 @@
+--- a/docs/benchmarks/runtime-0.9.2/PacedWriters.cs
++++ b/docs/benchmarks/runtime-0.9.2/PacedWriters.cs
+@@ -27,12 +27,12 @@
+ Console.Error.WriteLine(System.Runtime.InteropServices.RuntimeInformation.FrameworkDescription);
+ using var cache = CacheBuilder
+     .CreateWeighted<Key, Key>(Capacity * 2, Capacity * 2, static (_, _) => 2)
+-    .ExpireAfterWrite(TimeSpan.FromMinutes(20))
++    .ExpireAfter(new Durations())
+     .RecordStatistics()
+     .BuildLoading(static k => k);
+ for (int i = 0; i < Capacity * 2; i++)
+ {
+-    var key = new Key();
++    var key = new Key(i);
+     cache.Put(key, key);
+ }
+ cache.CleanUp();
+@@ -97,7 +97,7 @@
+             int first = w * PerWorker + j / Workers * Width;
+             for (int i = first; i < first + Width; i++)
+             {
+-                var key = new Key();
++                var key = new Key(i);
+                 long t0 = Stopwatch.GetTimestamp();
+                 if (mode == "load")
+                 {
+@@ -177,4 +177,21 @@
+         file.Write(sample);
+ }
+
+-sealed class Key;
++sealed class Key(int index)
++{
++    public int Index { get; } = index;
++}
++
++sealed class Durations : IExpiry<Key, Key>
++{
++    public TimeSpan ExpireAfterCreate(Key key, Key value, TimeSpan currentDuration) =>
++        (key.Index & 7) switch
++        {
++            0 => TimeSpan.MaxValue,
++            1 or 2 or 3 => TimeSpan.FromMinutes(15),
++            _ => TimeSpan.FromHours(1),
++        };
++
++    public TimeSpan ExpireAfterUpdate(Key key, Key value, TimeSpan currentDuration) => currentDuration;
++    public TimeSpan ExpireAfterRead(Key key, Key value, TimeSpan currentDuration) => currentDuration;
++}
+--- a/docs/benchmarks/runtime-0.9.2/PacedWriters.java
++++ b/docs/benchmarks/runtime-0.9.2/PacedWriters.java
+@@ -21,7 +21,31 @@
+     static final int WARMUPS = 4;
+     static final int CAPACITY = 65_536;
+     static final int PER_WORKER = 32_768;
+-    static final class Key {}
++    static final class Key {
++        final int index;
++
++        Key(int index) {
++            this.index = index;
++        }
++    }
++
++    static final class Durations implements com.github.benmanes.caffeine.cache.Expiry<Key, Key> {
++        public long expireAfterCreate(Key key, Key value, long now) {
++            return switch (key.index & 7) {
++                case 0 -> Long.MAX_VALUE;
++                case 1, 2, 3 -> 900_000_000_000L;
++                default -> 3_600_000_000_000L;
++            };
++        }
++
++        public long expireAfterRead(Key key, Key value, long now, long currentDuration) {
++            return currentDuration;
++        }
++
++        public long expireAfterUpdate(Key key, Key value, long now, long currentDuration) {
++            return currentDuration;
++        }
++    }
+
+     // One window can contain the entire tail of four pooled processes.
+     static int keep(int n) {
+@@ -45,9 +69,9 @@
+
+         LoadingCache<Key, Key> cache = Caffeine.newBuilder().recordStats()
+             .maximumWeight(2L * CAPACITY).weigher((key, value) -> 2)
+-            .expireAfterWrite(Duration.ofMinutes(20)).build(key -> key);
++            .expireAfter(new Durations()).build(key -> key);
+         for (int i = 0; i < 2 * CAPACITY; ++i) {
+-            var key = new Key();
++            var key = new Key(i);
+             cache.put(key, key);
+         }
+         cache.cleanUp();
+@@ -73,7 +97,7 @@
+                             long target = epoch[0] + offsets[j];
+                             int first = lane * PER_WORKER + j / WORKERS * WIDTH;
+                             for (int i = first; i < first + WIDTH; i++) {
+-                                var key = new Key();
++                                var key = new Key(i);
+                                 long t0 = System.nanoTime();
+                                 if (mode.equals("load")) {
+                                     if (cache.get(key) != key) throw new IllegalStateException("Wrong value");

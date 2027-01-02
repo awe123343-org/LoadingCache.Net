@@ -1,0 +1,59 @@
+--- a/docs/benchmarks/runtime-0.9.5/OwnershipCycles.cs
++++ b/docs/benchmarks/runtime-0.9.5/OwnershipCycles.cs
+@@ -66,20 +66,25 @@
+     long total = 0;
+     var reports = new (double ns, double cpu, double gc, double bytes, long waits, long hits)[4];
+     int[] lengths = [Segment, Segment, Ramp, Segment - Ramp];
++    var bursts = new long[group][];
++    long fired = 0, ended = 0;
+     var crew = Enumerable
+         .Range(0, group)
+         .Select(worker => new Thread(() =>
+         {
+             int first = Segment + worker * Segment / group;
+             int end = Segment + (worker + 1) * Segment / group;
++            var marks = bursts[worker] = new long[2 + ((end - first) / 256)];
+             ready.Signal();
+             more.Wait();
+-            Operate(first, end);
++            marks[0] = Stopwatch.GetTimestamp();
++            Operate(first, end, marks);
++            marks[^1] = Stopwatch.GetTimestamp();
+             finish.Signal();
+             final.Wait();
+         }))
+         .ToArray();
+-    void Operate(int start, int end)
++    void Operate(int start, int end, long[]? marks = null)
+     {
+         uint r = unchecked(738821u + (uint)start);
+         long hits = 0;
+@@ -106,6 +111,8 @@
+                     hits++;
+                 }
+             }
++            if (marks is not null && ((index - start) & 255) == 255)
++                marks[1 + ((index - start) >> 8)] = Stopwatch.GetTimestamp();
+             if (time)
+                 ticks[index] = Stopwatch.GetTimestamp() - begin;
+         }
+@@ -128,8 +135,10 @@
+         long start = Stopwatch.GetTimestamp();
+         if (step == 1)
+         {
++            fired = start;
+             more.Set();
+             finish.Wait();
++            ended = Stopwatch.GetTimestamp();
+         }
+         else
+             Operate(from, end);
+@@ -174,6 +183,8 @@
+             throw new InvalidOperationException("Wrong backend count.");
+         keys[i].Calls = 0;
+     }
++    for (int id = 0; id < bursts.Length; id++)
++        Console.Error.WriteLine($"Spans {round} {id} {Stopwatch.Frequency} {fired} {ended} {string.Join(' ', bursts[id])}");
+     int pos = 0;
+     for (int i = 0; i < lengths.Length; i++)
+     {

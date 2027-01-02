@@ -1,0 +1,41 @@
+--- a/docs/benchmarks/runtime-0.9.5/TrainingLengths.cs
++++ b/docs/benchmarks/runtime-0.9.5/TrainingLengths.cs
+@@ -16,3 +16,3 @@
+ Console.WriteLine(
+-    "profile,trace,seed,n,trainingHits,trainingDrops,pressureMiss,pressureWeight,returnMiss,returnWeight,lateMiss,retained,remaining,drops"
++    "profile,trace,seed,n,trainingHits,trainingDrops,pressureMiss,pressureWeight,returnMiss,returnWeight,lateMiss,retained,remaining,drops,requestWeight,shape"
+ );
+@@ -59,2 +59,6 @@
+         int hot = n / 2;
++        int width = 7 * n / 8;
++        int oldQuota = Number(trace[3..]) * width / 4;
++        long cost = 0;
++        ulong shape = 0;
+         for (int i = 0; i < passes * n; i++)
+@@ -63,3 +67,3 @@
+             {
+-                "broad" or "rescue" or "recover" or "uniform" or "switch" => i % n,
++                "broad" or "rescue" or "recover" or "uniform" or "switch" or "mix0" or "mix1" or "mix2" or "mix3" or "mix4" => i % n,
+                 "stable" => random.Next(hot),
+@@ -118,3 +122,3 @@
+             {
+-                "broad" or "recover" or "switch" or "return" => n + random.Next(7 * n / 8),
++                "mix0" or "mix1" or "mix2" or "mix3" or "mix4" => n + random.Next(width),
+                 "uniform" => (i + n) % (9 * n / 8),
+@@ -150,4 +154,7 @@
+         {
++            int index = random.Next(width);
++            shape = unchecked(31 * shape + (uint)index);
+             int key = trace switch
+             {
++                "mix0" or "mix1" or "mix2" or "mix3" or "mix4" => index < oldQuota ? index : n + index,
+                 "switch8" or "blend" => n + random.Next(7 * n / 8),
+@@ -164,2 +171,3 @@
+             };
++            cost += Weight(key);
+             long missed = Request(key);
+@@ -183,3 +191,3 @@
+         Console.WriteLine(
+-            $"{profile},{trace},{seed},{n},{trained.Hits},{trained.DroppedReadEvents},{pressure},{pressureWeight},{returned},{returnWeight},{late},{retained},{cache.EstimatedCount},{stats.DroppedReadEvents}"
++            $"{profile},{trace},{seed},{n},{trained.Hits},{trained.DroppedReadEvents},{pressure},{pressureWeight},{returned},{returnWeight},{late},{retained},{cache.EstimatedCount},{stats.DroppedReadEvents},{cost},{shape}"
+         );

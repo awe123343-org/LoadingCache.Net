@@ -1,0 +1,111 @@
+--- a/docs/benchmarks/runtime-0.9.5/OwnershipCycles.cs
++++ b/docs/benchmarks/runtime-0.9.5/OwnershipCycles.cs
+@@ -24,13 +24,15 @@
+     _ => throw new ArgumentException("Use rate or sample."),
+ };
+ string profile = args[5];
+-const int C = 65536,
+-    Segment = 262144,
+-    Ramp = 8192;
++const int C = 65536, Total = 2 * 1024 * 1024;
++int segment = int.Parse(args[6], CultureInfo.InvariantCulture);
++if (segment is not (16384 or 262144))
++    throw new ArgumentException("Use 16384 or 262144 per phase.");
++int waves = Total / (2 * segment);
+ if (reads is < 0 or > 7 || group is < 2 or > 64)
+     throw new ArgumentException("Check the worker and read counts.");
+-var keys = Enumerable.Range(0, 2 * C + 3 * Segment).Select(i => new Key(i)).ToArray();
+-var ticks = time ? new long[3 * Segment] : Array.Empty<long>();
++var keys = Enumerable.Range(0, 2 * C + Total).Select(i => new Key(i)).ToArray();
++var ticks = time ? new long[Total] : Array.Empty<long>();
+ using var process = Process.GetCurrentProcess();
+ Console.WriteLine(
+     "round,phase,adds,reads,ns,cpu,gc,bytes,waits,hits,p999,p9999,p99999,worst,cleanupUs"
+@@ -60,22 +62,24 @@
+         cache.Put(keys[i], keys[i]);
+     cache.CleanUp();
+     using var ready = new CountdownEvent(group);
+-    using var more = new ManualResetEventSlim();
+-    using var finish = new CountdownEvent(group);
++    var more = Enumerable.Range(0, waves).Select(_ => new ManualResetEventSlim()).ToArray();
++    var finish = Enumerable.Range(0, waves).Select(_ => new CountdownEvent(group)).ToArray();
+     using var final = new ManualResetEventSlim();
+     long total = 0;
+-    var reports = new (double ns, double cpu, double gc, double bytes, long waits, long hits)[4];
+-    int[] lengths = [Segment, Segment, Ramp, Segment - Ramp];
++    var reports = new (double ns, double cpu, double gc, double bytes, long waits, long hits)[2 * waves];
++    int[] lengths = Enumerable.Repeat(segment, 2 * waves).ToArray();
+     var crew = Enumerable
+         .Range(0, group)
+         .Select(worker => new Thread(() =>
+         {
+-            int first = Segment + worker * Segment / group;
+-            int end = Segment + (worker + 1) * Segment / group;
+             ready.Signal();
+-            more.Wait();
+-            Operate(first, end);
+-            finish.Signal();
++            for (int wave = 0; wave < waves; wave++)
++            {
++                int offset = (2 * wave + 1) * segment;
++                more[wave].Wait();
++                Operate(offset + worker * segment / group, offset + (worker + 1) * segment / group);
++                finish[wave].Signal();
++            }
+             final.Wait();
+         }))
+         .ToArray();
+@@ -126,14 +130,14 @@
+         long bytes = GC.GetTotalAllocatedBytes(true);
+         var cpu = process.TotalProcessorTime;
+         long start = Stopwatch.GetTimestamp();
+-        if (step == 1)
+-        {
+-            more.Set();
+-            finish.Wait();
++        if ((step & 1) != 0)
++        {
++            more[step / 2].Set();
++            finish[step / 2].Wait();
+         }
+         else
+             Operate(from, end);
+-        if (step == 3)
++        if (step == lengths.Length - 1)
+         {
+             long mark = Stopwatch.GetTimestamp();
+             cache.CleanUp();
+@@ -153,17 +157,21 @@
+     final.Set();
+     foreach (var t in crew)
+         t.Join();
++    foreach (var signal in more)
++        signal.Dispose();
++    foreach (var done in finish)
++        done.Dispose();
+     var stats = cache.Statistics;
+-    int loads = load ? 3 * Segment : 0;
++    int loads = load ? Total : 0;
+     if (
+         stats.Hits != total
+-        || stats.Misses != loads + 3 * Segment * reads - total
++        || stats.Misses != loads + Total * reads - total
+         || stats.LoadsStarted != loads
+         || stats.LoadSuccesses != loads
+         || stats.InFlightLoads != 0
+         || stats.WriteBufferBacklog != 0
+         || stats.MaintenanceFaults != 0
+-        || stats.Evictions != C + 3 * Segment
++        || stats.Evictions != C + Total
+         || cache.EstimatedCount != C
+         || cache.Policy.Eviction!.WeightedSize != (profile is "weight" or "weight-ttl" ? 2 * C : C)
+     )
+@@ -184,7 +192,7 @@
+             time ? ticks[pos + (int)Math.Ceiling(quantile * n) - 1] * 1e6 / Stopwatch.Frequency : 0;
+         var v = reports[i];
+         Console.WriteLine(
+-            $"{round},{i},{n},{reads},{v.ns:F4},{v.cpu:F4},{v.gc:F4},{v.bytes:F4},{v.waits},{v.hits},{Tail(.999):F4},{Tail(.9999):F4},{Tail(.99999):F4},{Tail(1):F4},{(i == 3 ? cleanup : 0):F4}"
++            $"{round},{i},{n},{reads},{v.ns:F4},{v.cpu:F4},{v.gc:F4},{v.bytes:F4},{v.waits},{v.hits},{Tail(.999):F4},{Tail(.9999):F4},{Tail(.99999):F4},{Tail(1):F4},{(i == lengths.Length - 1 ? cleanup : 0):F4}"
+         );
+         pos += n;
+     }

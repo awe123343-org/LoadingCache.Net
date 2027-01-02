@@ -1,0 +1,37 @@
+--- a/benchmarks/jvm/src/main/kotlin/baseline/ScalingProbe.kt
++++ b/benchmarks/jvm/src/main/kotlin/baseline/ScalingProbe.kt
+@@ -27,7 +27,7 @@
+         val runs = args[4].toInt()
+         require(size in 1..1_048_576 && warmups in 0..100 && runs in 1..100)
+         val header = "warmup,operations,hits,misses,backendCalls,checksum,residents,foregroundNs,inclusiveNs"
+-        println(if (mixed) "$header,evictions" else header)
++        println(if (mixed) "$header,evictions,cpuNs" else header)
+         when (args[1]) {
+             "stream-get",
+             "stream-put",
+@@ -407,12 +407,16 @@
+                 }
+             tasks.forEach { Thread(it).start() }
+             ready.await()
++            val cpu = java.lang.management.ManagementFactory.getPlatformMXBean(com.sun.management.OperatingSystemMXBean::class.java)
++            val startCpu = cpu.processCpuTime
+             val begin = System.nanoTime()
+             start.countDown()
+             for (task in tasks) task.get()
+             val end = System.nanoTime()
+             clean()
+             val drained = System.nanoTime()
++            val cost = cpu.processCpuTime - startCpu
++            check(startCpu >= 0 && cost >= 0)
+             val residents = count()
+             val checksum = tasks.sumOf { it.get().sum }
+             val hits = tasks.sumOf { it.get().hits }
+@@ -443,7 +447,7 @@
+             } else {
+                 val evictions = validate(seedHits + hits, calls + misses, calls) - before
+                 check(evictions == additions.toLong())
+-                println("$row,$evictions")
++                println("$row,$evictions,$cost")
+             }
+         }
+     }

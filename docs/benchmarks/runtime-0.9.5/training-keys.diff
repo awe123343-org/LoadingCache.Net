@@ -1,0 +1,51 @@
+--- a/docs/benchmarks/runtime-0.9.5/TrainingLengths.cs
++++ b/docs/benchmarks/runtime-0.9.5/TrainingLengths.cs
+@@ -30,6 +30,9 @@
+     )
+ )
+     throw new ArgumentOutOfRangeException(nameof(args));
++using var archive = new BinaryWriter(
++    File.Open(Environment.GetEnvironmentVariable("KEYS_OUT")!, FileMode.CreateNew)
++);
+ foreach (string profile in args[3].Split(','))
+ foreach (int passes in lengths)
+ foreach (string trace in args[4].Split(','))
+@@ -39,6 +42,14 @@
+         var random = new Random(seed);
+         var residents = Enumerable.Range(0, n).ToArray();
+         random.Shuffle(residents);
++        archive.Write(profile);
++        archive.Write(trace);
++        archive.Write(seed);
++        archive.Write(n);
++        archive.Write(passes);
++        archive.Write(pressurePasses);
++        foreach (int id in residents)
++            archive.Write(id);
+         bool weighted = profile is "weight" or "both" or "var-weight";
+         int Weight(int key) => weighted ? 1 + (key & 3) : 1;
+         var builder = weighted
+@@ -90,6 +101,7 @@
+                 _ => throw new ArgumentException(trace),
+             };
+             int key = residents[index];
++            archive.Write(key);
+             if (!cache.TryGet(key, out int value) || key != value)
+                 throw new InvalidOperationException("Lost resident during training.");
+         }
+@@ -138,6 +150,7 @@
+                 "bursty" => (i / n & 1) == 1 ? n + random.Next(n) : residents[random.Next(n)],
+                 _ => n + i,
+             };
++            archive.Write(key);
+             long missed = Request(key);
+             pressure += missed;
+             pressureWeight += missed * Weight(key);
+@@ -162,6 +175,7 @@
+                 "skew" => residents[random.Next(n / 8)],
+                 _ => residents[random.Next(hot)],
+             };
++            archive.Write(key);
+             long missed = Request(key);
+             returned += missed;
+             returnWeight += missed * Weight(key);

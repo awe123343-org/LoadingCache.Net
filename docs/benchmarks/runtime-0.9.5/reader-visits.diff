@@ -1,0 +1,40 @@
+--- a/docs/benchmarks/runtime-0.9.5/ReaderShift.cs
++++ b/docs/benchmarks/runtime-0.9.5/ReaderShift.cs
+@@ -17,7 +17,7 @@
+ const int attempts = 128 * hot;
+ using var process = Process.GetCurrentProcess();
+ Console.WriteLine(
+-    "round,seed,workers,returning,firstNs,firstCpu,burstNs,burstCpu,lastNs,lastCpu,cutUs,retained,hits,expired,evicted,drops"
++    "round,seed,workers,returning,visits,firstNs,firstCpu,burstNs,burstCpu,lastNs,lastCpu,cutUs,retained,hits,expired,evicted,drops"
+ );
+ for (int round = 0; round < rounds; round++)
+     foreach (bool returning in new[] { false, true })
+@@ -88,7 +88,8 @@
+         long c = Stopwatch.GetTimestamp();
+         var cpu2 = process.TotalProcessorTime;
+         long lastStart = Stopwatch.GetTimestamp();
+-        Visit(group, 0, hot * 4);
++        int visits = (round % 6) switch { 0 => 1, 1 => 2, 2 => 3, 3 => 4, 4 => 7, _ => 16 };
++        Visit(group, 0, hot * visits);
+         long d = Stopwatch.GetTimestamp();
+         var cpu3 = process.TotalProcessorTime;
+         long cutStart = Stopwatch.GetTimestamp();
+@@ -109,7 +110,7 @@
+         var stats = cache.Statistics;
+         if (
+             cache.EstimatedCount != hot
+-            || stats.Hits != 2 * attempts + 4 * hot
++            || stats.Hits != 2 * attempts + visits * hot
+             || stats.ExpiredRemovals != capacity / 4
+             || stats.Misses != 0
+             || stats.MaintenanceFaults != 0
+@@ -118,8 +119,8 @@
+         )
+             throw new InvalidOperationException("Counts after shrink.");
+         Console.WriteLine(
+-            $"{round},{seed},{workers},{returning},{Ns(a, b) / attempts:F3},{(cpu1 - cpu0).TotalNanoseconds / attempts:F3},{Ns(burstStart, c) / attempts:F3},{(cpu2 - cpu1).TotalNanoseconds / attempts:F3},{Ns(lastStart, d) / (4 * hot):F3},{(cpu3 - cpu2).TotalNanoseconds / (4 * hot):F3},{Ns(cutStart, e) / 1000:F3},{retained},{stats.Hits},{stats.ExpiredRemovals},{stats.Evictions},{stats.DroppedReadEvents}"
++            $"{round},{seed},{workers},{returning},{visits},{Ns(a, b) / attempts:F3},{(cpu1 - cpu0).TotalNanoseconds / attempts:F3},{Ns(burstStart, c) / attempts:F3},{(cpu2 - cpu1).TotalNanoseconds / attempts:F3},{Ns(lastStart, d) / (visits * hot):F3},{(cpu3 - cpu2).TotalNanoseconds / (visits * hot):F3},{Ns(cutStart, e) / 1000:F3},{retained},{stats.Hits},{stats.ExpiredRemovals},{stats.Evictions},{stats.DroppedReadEvents}"
+         );
+     }
+
+ static double Ns(long a, long b) => Stopwatch.GetElapsedTime(a, b).TotalNanoseconds;

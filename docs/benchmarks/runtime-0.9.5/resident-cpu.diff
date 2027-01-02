@@ -1,0 +1,45 @@
+--- a/docs/benchmarks/weighted-0.9/ResidentExpiry.java
++++ b/docs/benchmarks/weighted-0.9/ResidentExpiry.java
+@@ -43,18 +43,22 @@
+         Arrays.setAll(first, i -> new Key(size + i));
+         Arrays.setAll(second, i -> new Key(2 * size + i));
+         System.err.println(Runtime.version());
+-        System.out.println("round,ns,allocated,count,hits,finalSeconds,earlyCount,maxEarlyUs");
++        System.out.println("round,ns,allocated,count,hits,finalSeconds,earlyCount,maxEarlyUs,cpu");
++        var cpu = java.lang.management.ManagementFactory.getPlatformMXBean(com.sun.management.OperatingSystemMXBean.class);
++        if(cpu.getProcessCpuTime()<0) throw new IllegalStateException();
+         for (int round = 0; round < rounds; round++) {
+             var clock = new AtomicLong();
+             var expiry = new Rules();
+             var builder = Caffeine.newBuilder().maximumSize(size);
+             if (!system) builder.ticker(clock::get);
++            if (Boolean.getBoolean("inline")) builder.executor(Runnable::run);
+             var cache = builder.expireAfter(expiry).recordStats().build();
+             var view = cache.policy().expireVariably().orElseThrow();
+             for (var key : keys) cache.put(key, key);
+             cache.cleanUp();
+             var expected = keys;
+             long lastSweep = 0;
++            long base = cpu.getProcessCpuTime();
+             long start = System.nanoTime();
+             for (int pass = 0; pass < OPERATIONS / size; pass++) {
+                 if (system) lastSweep = System.nanoTime();
+@@ -77,6 +81,7 @@
+             }
+             cache.cleanUp();
+             double ns = (System.nanoTime() - start) / (double) OPERATIONS;
++            double charge = (cpu.getProcessCpuTime()-base)/(double)OPERATIONS;
+             // Only the short system-clock extensions in the ordinary read
+             // case can be coalesced. Require exact renewal for both controls.
+             long tolerance = system && mode == 2 ? SECOND : 0;
+@@ -99,8 +104,8 @@
+             if (stats.missCount() != 0 || stats.hitCount() != (read ? OPERATIONS : 0)
+                     || cache.estimatedSize() != size)
+                 throw new IllegalStateException("Accounting mismatch.");
+-            System.out.printf(Locale.ROOT,"%d,%.3f,,%d,%d,%d,%d,%.3f%n",
+-                round, ns, size, stats.hitCount(), expiry.next / SECOND, earlyCount, maxEarly / 1000.0);
++            System.out.printf(Locale.ROOT,"%d,%.3f,,%d,%d,%d,%d,%.3f,%.3f%n",
++                round, ns, size, stats.hitCount(), expiry.next / SECOND, earlyCount, maxEarly / 1000.0, charge);
+             if (system) continue;
+             clock.addAndGet(expiry.next);
+             cache.cleanUp();

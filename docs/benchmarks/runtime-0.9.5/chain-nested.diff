@@ -1,0 +1,98 @@
+--- a/src/LoadingCache/LoadChainContext.cs
++++ b/src/LoadingCache/LoadChainContext.cs
+@@ -1,3 +1,14 @@
+ namespace LoadingCache;
++
++internal sealed class LoadOverlay(AsyncLocal<object?> slot, object value, object? previous)
++{
++    // A hint can outlive a callback. Do not trust it without reading the slot.
++    [ThreadStatic]
++    internal static AsyncLocal<object?>? Recent;
++
++    internal AsyncLocal<object?> Slot { get; } = slot;
++    internal object Value { get; } = value;
++    internal object? Previous { get; } = previous;
++}
+
+ // An AsyncLocal slot identifies one cache. A captured context holds the slot
+@@ -9,9 +20,30 @@
+     private readonly AsyncLocal<object?> _flow = new();
+
+-    internal object? Current => _flow.Value;
++    private AsyncLocal<object?>? _alternate;
++
++    internal object? Current => Resolve(out _, out _);
++
++    private object? Resolve(out AsyncLocal<object?> slot, out object? stored)
++    {
++        slot = _flow;
++        stored = slot.Value;
++        if (stored is null && Volatile.Read(ref _alternate) is { } other && other.Value is { } state)
++        {
++            slot = other;
++            stored = state;
++        }
++        var value = stored;
++        while (value is LoadOverlay frame)
++        {
++            if (frame.Slot == _flow)
++                return frame.Value;
++            value = frame.Previous;
++        }
++        return slot == _flow ? value : null;
++    }
+
+     internal Scope Enter(TKey key)
+     {
+-        object? parent = Current;
++        object? parent = Resolve(out var slot, out var stored);
+         if (parent is not null && Contains(key, parent))
+             throw RecursiveLoad();
+@@ -19,11 +51,11 @@
+         // The root key needs no link. Only nesting within the same cache
+         // needs a parent. Other cache slots flow with the execution context.
+-        object value = parent is null && key is not Frame ? key : new Single(key, parent);
+-        return Push(value, parent);
++        object value = parent is null && key is not (Frame or LoadOverlay) ? key : new Single(key, parent);
++        return Push(value, slot, stored);
+     }
+
+     internal Scope EnterBulk(TKey[] keys, BulkKeyIndex<TKey> index)
+     {
+-        object? parent = Current;
++        object? parent = Resolve(out var slot, out var stored);
+         // A helper can start this flight from a different logical parent.
+         // Validate every owned key before installing the new context.
+@@ -32,5 +64,5 @@
+                 if (Contains(key, parent))
+                     throw RecursiveLoad();
+-        return Push(new Bulk(keys, index, parent), parent);
++        return Push(new Bulk(keys, index, parent), slot, stored);
+     }
+
+@@ -40,10 +72,22 @@
+         );
+
+-    private Scope Push(object value, object? parent)
++    private Scope Push(object value, AsyncLocal<object?> slot, object? stored)
+     {
++        if (stored is null && LoadOverlay.Recent is { } recent && recent != _flow
++            && _alternate is null && recent.Value is { } current
++            && Interlocked.CompareExchange(ref _alternate, recent, null) is null)
++        {
++            // Publish the lookup route before publishing the child. All
++            // later contexts may still need it, so never reuse that route.
++            slot = recent;
++            stored = current;
++        }
++        LoadOverlay.Recent = slot;
++        if (slot != _flow || stored is LoadOverlay)
++            value = new LoadOverlay(_flow, value, stored);
+         var outer = ExecutionContext.Capture();
+-        _flow.Value = value;
+-        return new Scope(_flow, outer, ExecutionContext.Capture(), parent);
++        slot.Value = value;
++        return new Scope(slot, outer, ExecutionContext.Capture(), stored);
+     }
+
+     // Restore the caller without allocating unless the loader changed its

@@ -1,0 +1,134 @@
+--- a/tools/LoadingCache.ScalingProbe/Program.cs
++++ b/tools/LoadingCache.ScalingProbe/Program.cs
+@@ -4,6 +4,11 @@
+ using System.Runtime.InteropServices;
+ using System.Security.Cryptography;
+ using System.Text.Json;
++using Microsoft.AspNetCore.Builder;
++using Microsoft.AspNetCore.Hosting;
++using Microsoft.AspNetCore.Http;
++using Microsoft.Extensions.DependencyInjection;
++using Microsoft.Extensions.Logging;
+ using Microsoft.Extensions.Caching.Memory;
+
+ namespace LoadingCache.ScalingProbe;
+@@ -20,7 +25,82 @@
+         + "count|observed residents warmups runs durationMs loadingcache|memorycache OR "
+         + "count|dict|dict-ttl|dict-tti|dict-both|copy|observed|observed-ttl|get|async|task|quiet|refresh|put residents warmups runs durationMs";
+
++    private static readonly string HostMode = Environment.GetEnvironmentVariable("HOST95") ?? "none";
++    private static IHttpContextAccessor? _accessor;
++    private static HttpContext? _request;
++    private static Activity? _activity;
++
++    private static void CheckContext()
++    {
++        Check(ReferenceEquals(_activity, Activity.Current), "Request activity changed.");
++        if (_accessor is not null)
++            Check(ReferenceEquals(_request, _accessor.HttpContext), "Request context changed.");
++    }
++
+     private static async Task Main(string[] args)
++    {
++        if (HostMode == "none")
++        {
++            await Probe(args).ConfigureAwait(false);
++            return;
++        }
++        bool traced = HostMode == "traced";
++        Check(traced || HostMode == "slim", "Unknown host configuration.");
++        using var listener = new ActivityListener
++        {
++            ShouldListenTo = static source => source.Name == "Microsoft.AspNetCore",
++            Sample = static (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllDataAndRecorded,
++        };
++        var builder = WebApplication.CreateSlimBuilder(
++            new WebApplicationOptions { Args = [], ContentRootPath = AppContext.BaseDirectory }
++        );
++        builder.Logging.ClearProviders();
++        if (traced)
++        {
++            ActivitySource.AddActivityListener(listener);
++            builder.Services.AddHttpContextAccessor();
++        }
++        builder.WebHost.UseUrls("http://127.0.0.1:0");
++        await using var app = builder.Build();
++        _accessor = app.Services.GetService<IHttpContextAccessor>();
++        app.MapGet("/probe", async (HttpContext context) =>
++        {
++            _activity = Activity.Current;
++            _request = context;
++            try
++            {
++                if (traced)
++                    Check(_activity is { IsAllDataRequested: true } && _accessor is not null, "Tracing was inactive.");
++                CheckContext();
++                await Probe(args).ConfigureAwait(false);
++                CheckContext();
++                return Results.NoContent();
++            }
++            catch (Exception error)
++            {
++                Console.Error.WriteLine(error);
++                throw;
++            }
++            finally
++            {
++                _activity = null;
++                _request = null;
++            }
++        });
++        await app.StartAsync().ConfigureAwait(false);
++        try
++        {
++            using var client = new HttpClient(new SocketsHttpHandler { UseProxy = false });
++            using var response = await client.GetAsync(app.Urls.Single() + "/probe").ConfigureAwait(false);
++            response.EnsureSuccessStatusCode();
++        }
++        finally
++        {
++            await app.StopAsync().ConfigureAwait(false);
++        }
++    }
++
++    private static async Task Probe(string[] args)
+     {
+         if (args is ["shift", _, _, _])
+         {
+@@ -138,6 +218,10 @@
+                     runtime = RuntimeInformation.FrameworkDescription,
+                     architecture = RuntimeInformation.ProcessArchitecture.ToString(),
+                     serverGc = System.Runtime.GCSettings.IsServerGC,
++                    hostMode = HostMode,
++                    activity = Activity.Current?.OperationName,
++                    accessor = _accessor is not null,
++                    aspNetVersion = typeof(WebApplication).Assembly.GetName().Version?.ToString(),
+                     cacheSha256 = Hash(typeof(CacheBuilder).Assembly.Location),
+                     probeSha256 = Hash(typeof(Program).Assembly.Location),
+                     memoryCacheVersion = typeof(MemoryCache).Assembly.GetName().Version?.ToString(),
+@@ -303,6 +387,7 @@
+                             misses = 0;
+                         int mask = 0;
+                         uint state = seed;
++                        CheckContext();
+                         ready.Signal();
+                         start.Wait();
+                         for (int index = from; index < to; index++)
+@@ -334,6 +419,7 @@
+                                     misses++;
+                             }
+                         }
++                        CheckContext();
+                         return (sum, hits, misses);
+                     },
+                     CancellationToken.None,
+--- a/tools/LoadingCache.ScalingProbe/LoadingCache.ScalingProbe.csproj
++++ b/tools/LoadingCache.ScalingProbe/LoadingCache.ScalingProbe.csproj
+@@ -6,6 +6,7 @@
+     <IsPackable>false</IsPackable>
+   </PropertyGroup>
+   <ItemGroup>
++    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+     <ProjectReference Include="../../src/LoadingCache/LoadingCache.csproj" />
+     <PackageReference Include="Microsoft.Extensions.Caching.Memory" />
+   </ItemGroup>

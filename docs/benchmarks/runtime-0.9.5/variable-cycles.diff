@@ -1,0 +1,77 @@
+--- a/docs/benchmarks/runtime-0.9.5/OwnershipCycles.cs
++++ b/docs/benchmarks/runtime-0.9.5/OwnershipCycles.cs
+@@ -40,14 +40,17 @@
+     var builder = profile switch
+     {
+-        "weight" or "weight-ttl" => CacheBuilder.CreateWeighted<Key, Key>(
++        "weight" or "weight-ttl" or "weight-var" => CacheBuilder.CreateWeighted<Key, Key>(
+             2 * C,
+             2 * C,
+             static (_, _) => 2
+         ),
+-        "size" or "ttl" => CacheBuilder.Create<Key, Key>(C),
++        "size" or "ttl" or "variable" => CacheBuilder.Create<Key, Key>(C),
+         _ => throw new ArgumentException("Unknown profile."),
+     };
+     if (profile is "weight-ttl" or "ttl")
+         builder.ExpireAfterWrite(TimeSpan.FromHours(1));
++    if (profile is "variable" or "weight-var")
++        builder.ExpireAfter(new Durations());
++    long startOfFill = Stopwatch.GetTimestamp();
+     using var cache = builder
+         .RecordStatistics()
+@@ -155,4 +158,27 @@
+         t.Join();
+     var stats = cache.Statistics;
++    if (cache.Policy.VariableExpiration is { } expiry)
++    {
++        int residents = 0;
++        foreach (Key key in keys)
++        {
++            if (!cache.Policy.TryGetQuietly(key, out var value))
++                continue;
++            residents++;
++            if (!ReferenceEquals(key, value))
++                throw new InvalidOperationException("Wrong survivor.");
++            TimeSpan expected = Durations.For(key);
++            TimeSpan actual = expiry.GetExpiresAfter(key) ?? throw new InvalidOperationException();
++            var elapsed = Stopwatch.GetElapsedTime(startOfFill);
++            if (
++                expected == TimeSpan.MaxValue
++                    ? actual != expected
++                    : actual <= TimeSpan.Zero || actual > expected || actual < expected - elapsed
++            )
++                throw new InvalidOperationException("Incorrect variable lifetime.");
++        }
++        if (residents != C)
++            throw new InvalidOperationException("Missing survivors.");
++    }
+     int loads = load ? 3 * Segment : 0;
+     if (
+@@ -166,5 +192,5 @@
+         || stats.Evictions != C + 3 * Segment
+         || cache.EstimatedCount != C
+-        || cache.Policy.Eviction!.WeightedSize != (profile is "weight" or "weight-ttl" ? 2 * C : C)
++        || cache.Policy.Eviction!.WeightedSize != (profile is "weight" or "weight-ttl" or "weight-var" ? 2 * C : C)
+     )
+         throw new InvalidOperationException("Incorrect cycle settlement.");
+@@ -197,2 +223,19 @@
+     public override int GetHashCode() => id;
+ }
++
++sealed class Durations : IExpiry<Key, Key>
++{
++    public static TimeSpan For(Key key) =>
++        (key.GetHashCode() & 7) switch
++        {
++            0 => TimeSpan.MaxValue,
++            1 or 2 or 3 => TimeSpan.FromMinutes(15),
++            _ => TimeSpan.FromHours(1),
++        };
++
++    public TimeSpan ExpireAfterCreate(Key key, Key value, TimeSpan currentDuration) => For(key);
++
++    public TimeSpan ExpireAfterUpdate(Key key, Key value, TimeSpan currentDuration) => For(key);
++
++    public TimeSpan ExpireAfterRead(Key key, Key value, TimeSpan currentDuration) => currentDuration;
++}

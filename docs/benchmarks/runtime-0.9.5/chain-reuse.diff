@@ -1,0 +1,47 @@
+--- a/src/LoadingCache/LoadChainContext.cs
++++ b/src/LoadingCache/LoadChainContext.cs
+@@ -40,10 +40,43 @@
+         );
+
++    [ThreadStatic]
++    private static Ticket? Last;
++    private sealed class Ticket(AsyncLocal<object?> slot, ExecutionContext outer, object key, ExecutionContext entered)
++    {
++        internal readonly AsyncLocal<object?> Slot = slot;
++        internal readonly WeakReference<ExecutionContext> Outer = new(outer);
++        internal readonly WeakReference<ExecutionContext> Entered = new(entered);
++        internal readonly WeakReference<object> Key = new(key);
++    }
+     private Scope Push(object value, object? parent)
+     {
+         var outer = ExecutionContext.Capture();
++        if (parent is not null || outer is null || value is Frame || typeof(TKey).IsValueType)
++        {
++            _flow.Value = value;
++            return new Scope(_flow, outer, ExecutionContext.Capture(), parent);
++        }
++        var saved = Last;
++        if (saved is not null && saved.Slot == _flow
++            && saved.Key.TryGetTarget(out object? hit) && ReferenceEquals(hit,value)
++            && saved.Outer.TryGetTarget(out var prev) && ReferenceEquals(prev,outer)
++            && saved.Entered.TryGetTarget(out var borrowed))
++        {
++            ExecutionContext.Restore(borrowed);
++            return new Scope(_flow, outer, borrowed, null);
++        }
++
+         _flow.Value = value;
+-        return new Scope(_flow, outer, ExecutionContext.Capture(), parent);
++        var entered = ExecutionContext.Capture()!;
++        if (saved is null || saved.Slot != _flow)
++            Last = new Ticket(_flow,outer,value,entered);
++        else
++        {
++            saved.Key.SetTarget(value);
++            saved.Outer.SetTarget(outer);
++            saved.Entered.SetTarget(entered);
++        }
++        return new Scope(_flow, outer, entered, null);
+     }
+
+     // Restore the caller without allocating unless the loader changed its

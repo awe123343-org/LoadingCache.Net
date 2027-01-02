@@ -1,0 +1,131 @@
+--- a/benchmarks/jvm/src/main/kotlin/baseline/ScalingProbe.kt
++++ b/benchmarks/jvm/src/main/kotlin/baseline/ScalingProbe.kt
+@@ -27,7 +27,7 @@
+         val runs = args[4].toInt()
+         require(size in 1..1_048_576 && warmups in 0..100 && runs in 1..100)
+         val header = "warmup,operations,hits,misses,backendCalls,checksum,residents,foregroundNs,inclusiveNs"
+-        println(if (mixed) "$header,evictions" else header)
++        println(if (mixed) "$header,evictions,cpuNs" else header)
+         when (args[1]) {
+             "stream-get",
+             "stream-put",
+@@ -42,7 +42,7 @@
+                 require(length <= 9)
+                 val feature = if (length == 9) args[8] else null
+                 require(
+-                    feature == null || (caffeine && feature in setOf("ttl", "tti", "weight", "weight-ttl", "eviction")),
++                    feature == null || (caffeine && feature in setOf("ttl", "tti", "weight", "weight-ttl", "variable", "eviction")),
+                 )
+                 if (shared) require(caffeine && reads != null && reads > 0 && size >= 8 && size.countOneBits() == 1)
+                 val test = Stream(size, workers, additions, args[1] == "stream-get", reads, feature, shared)
+@@ -278,6 +278,13 @@
+
+                     "tti" -> builder.expireAfterAccess(Duration.ofHours(1))
+
++                    "variable" -> {
++                        val lifetime = Duration.ofHours(1)
++                        builder.expireAfter(
++                            com.github.benmanes.caffeine.cache.Expiry.writing<Any, Any> { _, _ -> lifetime },
++                        )
++                    }
++
+                     "eviction" ->
+                         builder.evictionListener<StreamKey, StreamKey> { _, _, _ -> callbacks.incrementAndGet() }
+                 }
+@@ -407,12 +414,16 @@
+                 }
+             tasks.forEach { Thread(it).start() }
+             ready.await()
++            val cpu = java.lang.management.ManagementFactory.getPlatformMXBean(com.sun.management.OperatingSystemMXBean::class.java)
++            val startCpu = cpu.processCpuTime
+             val begin = System.nanoTime()
+             start.countDown()
+             for (task in tasks) task.get()
+             val end = System.nanoTime()
+             clean()
+             val drained = System.nanoTime()
++            val cost = cpu.processCpuTime - startCpu
++            check(startCpu >= 0 && cost >= 0)
+             val residents = count()
+             val checksum = tasks.sumOf { it.get().sum }
+             val hits = tasks.sumOf { it.get().hits }
+@@ -443,7 +454,7 @@
+             } else {
+                 val evictions = validate(seedHits + hits, calls + misses, calls) - before
+                 check(evictions == additions.toLong())
+-                println("$row,$evictions")
++                println("$row,$evictions,$cost")
+             }
+         }
+     }
+--- a/tools/LoadingCache.ScalingProbe/Program.cs
++++ b/tools/LoadingCache.ScalingProbe/Program.cs
+@@ -177,13 +177,21 @@
+         long? Evictions = null,
+         long? DroppedReadEvents = null,
+         long? LockContentions = null,
+-        double? GcPauseMs = null
++        double? GcPauseMs = null,
++        long? CpuTicks = null
+     );
+
+     private static double Milliseconds(long ticks) => 1000.0 * ticks / Stopwatch.Frequency;
+
+     // Give each worker disjoint, preallocated keys. Track loads on the key itself
+     // so the timed loop has no shared checksum or measurement counter.
++    private sealed class Expiration : IExpiry<StreamKey, StreamKey>
++    {
++        public TimeSpan ExpireAfterCreate(StreamKey k, StreamKey v, TimeSpan duration) => TimeSpan.FromHours(1);
++        public TimeSpan ExpireAfterUpdate(StreamKey k, StreamKey v, TimeSpan duration) => TimeSpan.FromHours(1);
++        public TimeSpan ExpireAfterRead(StreamKey k, StreamKey v, TimeSpan duration) => duration;
++    }
++
+     private sealed class StreamKey(int id)
+     {
+         internal readonly int Id = id;
+@@ -205,6 +213,7 @@
+         List<Sample> samples
+     )
+     {
++        using var clock = Process.GetCurrentProcess();
+         int reads = readsPerAddition.GetValueOrDefault();
+         int calls = load ? additions : 0;
+         long lookups = (long)reads * additions;
+@@ -228,6 +237,9 @@
+             {
+                 case "ttl" or "weight-ttl":
+                     builder.ExpireAfterWrite(TimeSpan.FromHours(1));
++                    break;
++                case "variable":
++                    builder.ExpireAfter(new Expiration());
+                     break;
+                 case "tti":
+                     builder.ExpireAfterAccess(TimeSpan.FromHours(1));
+@@ -333,6 +345,8 @@
+             var before = readsPerAddition.HasValue ? cache.Statistics : default;
+             long contentions = Monitor.LockContentionCount;
+             TimeSpan paused = GC.GetTotalPauseDuration();
++            clock.Refresh();
++            var cpuStart = clock.TotalProcessorTime;
+             long allocated = GC.GetTotalAllocatedBytes(precise: true);
+             long begin = Stopwatch.GetTimestamp();
+             start.Set();
+@@ -353,6 +367,8 @@
+             }
+             long drained = Stopwatch.GetTimestamp();
+             allocated = GC.GetTotalAllocatedBytes(precise: true) - allocated;
++            clock.Refresh();
++            var cpu = clock.TotalProcessorTime - cpuStart;
+             contentions = Monitor.LockContentionCount - contentions;
+             long checksum = tasks.Sum(static task => task.Result.Sum);
+             long totalHits = tasks.Sum(static task => task.Result.Hits);
+@@ -403,7 +419,8 @@
+                     Evictions: evictions,
+                     DroppedReadEvents: dropped,
+                     LockContentions: contentions,
+-                    GcPauseMs: (GC.GetTotalPauseDuration() - paused).TotalMilliseconds
++                    GcPauseMs: (GC.GetTotalPauseDuration() - paused).TotalMilliseconds,
++                    CpuTicks: cpu.Ticks
+                 )
+             );
+         }

@@ -1,0 +1,80 @@
+--- a/docs/benchmarks/weighted-0.9/WeightedReplay.java
++++ b/docs/benchmarks/weighted-0.9/WeightedReplay.java
+@@ -50,11 +50,12 @@
+             throw new IllegalArgumentException("Expected 16 blocks of 65,536 requests and 1 to 128 workers.");
+         long checksum = Arrays.stream(requests).mapToLong(Key::id).sum();
+
+-        System.out.println("round,hits,misses,checksum,residents,weight,drops,expired,elapsedNs,extraDrains");
++        System.out.println("round,hits,misses,checksum,residents,weight,drops,expired,elapsedNs,extraDrains,cpuNs");
+         for (int round = 0; round < rounds; round++) {
+             var clock = new AtomicLong(-1);
+             var builder = Caffeine.newBuilder().recordStats().maximumWeight(BUDGET)
+                     .weigher((Key key, Key value) -> key.weight());
++            if (Boolean.getBoolean("inline")) builder.executor(Runnable::run);
+             if (expires)
+                 builder.ticker(() -> TimeUnit.SECONDS.toNanos(clock.get())).expireAfterWrite(Duration.ofSeconds(4));
+             Cache<Key, Key> cache = builder.build();
+@@ -85,6 +86,9 @@
+                 tasks.add(task);
+             }
+             var threads = tasks.stream().map(Thread::new).toList();
++            var bean = java.lang.management.ManagementFactory.getPlatformMXBean(
++                    com.sun.management.OperatingSystemMXBean.class);
++            long before = bean.getProcessCpuTime();
+             long start = System.nanoTime();
+             for (var thread : threads) thread.start();
+             long hits = 0;
+@@ -97,6 +101,8 @@
+             for (var thread : threads) thread.join();
+             cache.cleanUp();
+             long elapsed = System.nanoTime() - start;
++            long cost = bean.getProcessCpuTime() - before;
++            if (before < 0 || cost < 0) throw new IllegalStateException("Missing CPU time.");
+             var stats = cache.stats();
+             long count = 0;
+             long weight = 0;
+@@ -116,7 +122,7 @@
+                     || sum != checksum || stats.hitCount() != hits || stats.missCount() != misses)
+                 throw new IllegalStateException("Replay mismatch.");
+             System.out.println(round + "," + hits + "," + misses + "," + sum + "," + count + "," + weight
+-                    + ",,," + elapsed + "," + extraDrains);
++                    + ",,," + elapsed + "," + extraDrains + "," + cost);
+         }
+     }
+ }
+--- a/docs/benchmarks/weighted-0.9/WeightedReplay.cs
++++ b/docs/benchmarks/weighted-0.9/WeightedReplay.cs
+@@ -34,7 +34,7 @@
+ long checksum = requests.Sum(key => (long)key.Id);
+
+ Console.WriteLine(
+-    "round,hits,misses,checksum,residents,weight,drops,expired,elapsedNs,extraDrains"
++    "round,hits,misses,checksum,residents,weight,drops,expired,elapsedNs,extraDrains,cpuNs"
+ );
+ for (int round = 0; round < rounds; round++)
+ {
+@@ -75,6 +75,8 @@
+     }
+
+     var threads = Enumerable.Range(0, workers).Select(i => new Thread(() => Replay(i))).ToArray();
++    using var process = Process.GetCurrentProcess();
++    var before = process.TotalProcessorTime;
+     long start = Stopwatch.GetTimestamp();
+     foreach (var thread in threads)
+         thread.Start();
+@@ -82,6 +84,7 @@
+         thread.Join();
+     cache.CleanUp();
+     double elapsed = Stopwatch.GetElapsedTime(start).TotalNanoseconds;
++    double cost = (process.TotalProcessorTime - before).TotalNanoseconds;
+     var policy = cache.Policy.Eviction;
+     var residents = policy.Coldest(Budget);
+     // A snapshot hides expired entries immediately. Physical cleanup is
+@@ -113,6 +116,6 @@
+             $"Replay mismatch. Residents {residents.Count}/{cache.EstimatedCount}, weight {weight}/{policy.WeightedSize}, hits {hits}/{stats.Hits}, misses {misses}/{stats.Misses}, expired {stats.ExpiredRemovals}, faults {stats.MaintenanceFaults}, backlog {stats.WriteBufferBacklog}."
+         );
+     Console.WriteLine(
+-        $"{round},{hits},{misses},{sum},{residents.Count},{weight},{stats.DroppedReadEvents},{stats.ExpiredRemovals},{elapsed:F0},{extraDrains}"
++        $"{round},{hits},{misses},{sum},{residents.Count},{weight},{stats.DroppedReadEvents},{stats.ExpiredRemovals},{elapsed:F0},{extraDrains},{cost:F0}"
+     );
+ }
